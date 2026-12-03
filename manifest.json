@@ -1,11 +1,12 @@
 {
-  "display_name": "鲜虾鱼板面",
+  "display_name": "剧情手账",
   "loading_order": 10,
   "requires": [],
   "optional": [],
   "js": "index.js",
   "css": "style.css",
-  "author": "鲜虾鱼板面",
-  "version": "10.5",
-  "license": "UNLICENSED"
+  "author": "OpenAI",
+  "version": "0.1.0",
+  "homePage": "https://github.com/",
+  "auto_update": false
 }

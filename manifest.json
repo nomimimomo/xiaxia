@@ -1,12 +1,13 @@
 {
-  "display_name": "剧情手账",
-  "loading_order": 10,
+  "display_name": "往事手账",
+  "loading_order": 50,
   "requires": [],
   "optional": [],
   "js": "index.js",
   "css": "style.css",
-  "author": "OpenAI",
-  "version": "0.1.0",
+  "author": "Story Journal",
+  "version": "1.0.0",
   "homePage": "https://github.com/",
-  "auto_update": false
+  "auto_update": false,
+  "generate_interceptor": "storyJournalHandoff"
 }

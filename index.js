@@ -1,3 +1,5 @@
+import { summarizeCompleted } from "./src/automatic.js";
+import { filterWorldEntries } from "./src/native-delivery.js";
 import { guardNote } from "./src/mirrors.js";
 import { currentStoryDate } from "./src/model.js";
 import { handoff } from "./src/handoff.js";
@@ -39,7 +41,8 @@ const sync = () => {
     if (epoch !== journal.epoch || journal.busy || journal.generation) return;
     try {
       await journal.refresh();
-      if (journal.db.settings.autoExtract) await journal.extractRange();
+      if (journal.db.settings.summaryMode === "extract")
+        await journal.extractRange();
       else {
         await journal.save();
         await journal.hide();
@@ -48,6 +51,7 @@ const sync = () => {
       const now = currentStoryDate(journal.db, journal.src);
       if (journal.db.settings.autoMetabolism && now)
         await journal.metabolize(now, true);
+      ui.notifyDates();
       if (ui.root.open) ui.render();
     } catch (e) {
       ui.error = e.message;
@@ -65,7 +69,6 @@ listen("CHAT_CHANGED", async () => {
   if (ui.root.open) ui.render();
 });
 for (const name of [
-  "MESSAGE_RECEIVED",
   "MESSAGE_SENT",
   "MESSAGE_EDITED",
   "MESSAGE_UPDATED",
@@ -73,22 +76,41 @@ for (const name of [
   "MESSAGE_SWIPED",
 ])
   listen(name, sync);
-listen("GENERATION_STARTED", () => {
-  journal.generation = true;
+let completedIds = new Set(),
+  normalGeneration = false;
+listen("MESSAGE_RECEIVED", async (index) => {
+  await journal.refresh();
+  const source = journal.src.find((x) => x.index === index);
+  if (source && normalGeneration) completedIds.add(source.id);
+  sync();
 });
-listen("GENERATION_ENDED", () => {
+listen("GENERATION_STARTED", (type) => {
+  journal.generation = true;
+  normalGeneration = type === "normal";
+  completedIds.clear();
+});
+listen("GENERATION_ENDED", async () => {
   journal.generation = false;
+  const ids = [...completedIds];
+  completedIds.clear();
+  normalGeneration = false;
+  await summarizeCompleted(journal, ids);
   sync();
 });
 listen("GENERATION_STOPPED", () => {
+  completedIds.clear();
+  normalGeneration = false;
   journal.generation = false;
   sync();
 });
 listen("GENERATION_AFTER_COMMANDS", async (type, params, dryRun) => {
-  if (type === "quiet" || dryRun || journal.busy) return;
+  journal.suppressNative =
+    ["quiet", "impersonate"].includes(type) || journal.busy;
+  if (journal.suppressNative || dryRun) return;
   await guardNote(journal);
   await journal.inject();
 });
+listen("WORLDINFO_ENTRIES_LOADED", (data) => filterWorldEntries(journal, data));
 await journal.load();
 if (getContext().chatId) await journal.inject();
 

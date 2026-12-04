@@ -22,13 +22,16 @@ export const defaults = {
   injectMode: "slot",
   autoHide: false,
   autoExtract: true,
+  summaryMode: "extract",
+  displayCount: 30,
+  deliveryMode: "independent",
+  archivePromptIds: [],
+  promptOverrides: {},
   autoMetabolism: false,
   timeAnchor: "",
   timeTag: "",
   timePattern: "",
   hideExempt: [],
-  panelWidth: 100,
-  panelHeight: 96,
   monthAge: 3,
   yearAge: 24,
   remind: 50,
@@ -59,7 +62,8 @@ export const defaults = {
 export function fresh(owner) {
   return {
     schema: 1,
-    bookId:uid(),owner,
+    bookId: uid(),
+    owner,
     revision: 0,
     records: [],
     archives: [],
@@ -225,7 +229,10 @@ export function reconcile(db, src) {
         !a.sources.some((s) => s.id === r.id),
     );
   for (const e of db.events)
-    e.valid = !e.retired && e.sources.length > 0 && e.sources.every((id) => valid.has(id));
+    e.valid =
+      !e.retired &&
+      e.sources.length > 0 &&
+      e.sources.every((id) => valid.has(id));
   for (const a of db.anniversaries)
     a.valid =
       (!a.eventId || db.events.some((e) => e.id === a.eventId && e.valid)) &&
@@ -505,7 +512,26 @@ export function retire(db, plan) {
     r.text = "";
     r.retired = true;
   }
-  for(const event of db.events){if(event.retired||event.manual||event.protected||event.importance>=3||db.anniversaries.some(a=>a.valid&&a.eventId===event.id))continue;if(event.sources.length&&event.sources.every(id=>db.records.some(r=>r.id===id&&r.retired))){event.text='';event.retired=true;event.valid=false;}}
+  for (const event of db.events) {
+    if (
+      event.retired ||
+      event.manual ||
+      event.protected ||
+      event.importance >= 3 ||
+      db.anniversaries.some((a) => a.valid && a.eventId === event.id)
+    )
+      continue;
+    if (
+      event.sources.length &&
+      event.sources.every((id) =>
+        db.records.some((r) => r.id === id && r.retired),
+      )
+    ) {
+      event.text = "";
+      event.retired = true;
+      event.valid = false;
+    }
+  }
 }
 export function exportBook(db) {
   const records = db.records.filter((r) => r.valid && !r.retired);
@@ -531,7 +557,7 @@ export function exportBook(db) {
   return {
     format: "story-journal",
     schema: 1,
-    owner: db.bookId??db.owner,
+    owner: db.bookId ?? db.owner,
     records,
     provenance,
     archives,
@@ -664,8 +690,10 @@ export async function chooseLayers(db, src, count, available = null) {
       }
   }
   if (db.settings.anniversaryInject)
-    for (const a of db.anniversaries.filter((a) => a.valid)) {
-      const line = `纪念日：${a.date} ${a.name}\n`;
+    for (const a of db.anniversaries.filter(
+      (a) => a.valid && anniversaryNear(a, now, db.settings.anniversaryDays),
+    )) {
+      const line = `重要日期：${a.date} ${a.name}\n`;
       const n = await count(text + line);
       if (n <= db.settings.budget) {
         text += line;
@@ -703,13 +731,33 @@ export function pruneRecovery(db, now = Date.now()) {
 }
 
 export function currentStoryDate(db, src = []) {
-  for (const s of [...src].reverse()) {
-    const d = dateInfo(s.raw);
-    if (d.value && !d.conflict) return d.value;
+  for (const source of [...src].reverse()) {
+    const r = db.records.find(
+      (r) =>
+        r.valid &&
+        !r.imported &&
+        r.sourceId === source.id &&
+        r.hash === source.hash,
+    );
+    if (r) {
+      if (r.date.value && !r.date.conflict && !r.date.anchorInvalid)
+        return r.date.value;
+      continue;
+    }
+    if (/计划|打算|愿望|回忆|想起|曾经/.test(source.raw)) continue;
+    const date = dateInfo(source.raw);
+    if (date.value && !date.conflict) return date.value;
   }
   return (
     db.records
-      .filter((r) => r.valid && !r.imported && r.date.value && !r.date.conflict)
+      .filter(
+        (r) =>
+          r.valid &&
+          !r.imported &&
+          r.date.value &&
+          !r.date.conflict &&
+          !r.date.anchorInvalid,
+      )
       .sort((a, b) => b.index - a.index)[0]?.date.value ?? ""
   );
 }

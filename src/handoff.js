@@ -19,7 +19,10 @@ export async function handoff(j, chat, contextSize, type) {
     // Unknown generation types and macro mode never remove visible source
     // text. Macro expansion can happen later, so its presence cannot safely
     // authorize deleting a source at this point in the lifecycle.
-    const canReplace = type === "normal" && s.injectMode !== "macro";
+    const canReplace =
+      type === "normal" &&
+      s.injectMode !== "macro" &&
+      (!s.deliveryMode || s.deliveryMode === "independent");
     const available = new Set();
     if (canReplace)
       for (const message of chat) {
@@ -52,7 +55,10 @@ export async function handoff(j, chat, contextSize, type) {
     // Register the replacement memory before touching the request copies.
     c.setExtensionPrompt(
       KEY,
-      s.injectMode === "macro" ? "" : plan.text,
+      s.injectMode === "macro" ||
+        (s.deliveryMode && s.deliveryMode !== "independent")
+        ? ""
+        : plan.text,
       s.position,
       s.depth,
       false,

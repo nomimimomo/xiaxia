@@ -359,4 +359,25 @@ test("近期纪念日按剧情日期判断跨年，导出仍保留全部有效�
   assert.equal(M.exportBook(j.db).anniversaries.length, 1);
 });
 
-test('普通事件正文随全部来源细节退出，不在事件索引里无限保留副本',async()=>{const {j}=await fixture(1),r=M.upsert(j.db,j.src[0],'普通日常');j.db.archives.push({id:'a',period:'2030-01',text:'长期梗概',sources:[{id:r.id,revision:r.revision}],valid:true});j.db.events.push({id:'e',title:'日常',text:'普通细节副本',importance:1,sources:[r.id],valid:true});M.retire(j.db,[{id:r.id,action:'retire',reason:'有效归档已承接'}]);assert.equal(j.db.events[0].text,'');assert.equal(j.db.events[0].retired,true);});
+test("普通事件正文随全部来源细节退出，不在事件索引里无限保留副本", async () => {
+  const { j } = await fixture(1),
+    r = M.upsert(j.db, j.src[0], "普通日常");
+  j.db.archives.push({
+    id: "a",
+    period: "2030-01",
+    text: "长期梗概",
+    sources: [{ id: r.id, revision: r.revision }],
+    valid: true,
+  });
+  j.db.events.push({
+    id: "e",
+    title: "日常",
+    text: "普通细节副本",
+    importance: 1,
+    sources: [r.id],
+    valid: true,
+  });
+  M.retire(j.db, [{ id: r.id, action: "retire", reason: "有效归档已承接" }]);
+  assert.equal(j.db.events[0].text, "");
+  assert.equal(j.db.events[0].retired, true);
+});

@@ -74,11 +74,17 @@ export async function mirrorWorld(j, name) {
 export async function worldBackup(j, name) {
   const book = await readWorld(j, name);
   const entries = Object.values(book.entries).filter(
-    (e) => e.storyJournalOwner,
+    (e) => e.storyJournalOwner || e.storyJournalData,
   );
   return entries.map((e) => ({
     name: e.comment,
-    pack: validateBook(JSON.parse(e.content)),
+    pack: validateBook(
+      e.storyJournalData
+        ? e.storyJournalData.format
+          ? e.storyJournalData
+          : exportBook(e.storyJournalData)
+        : JSON.parse(e.content),
+    ),
   }));
 }
 const begin = "<!-- story-journal:start -->",
@@ -108,9 +114,9 @@ async function noteParts(j) {
 }
 export async function mirrorNote(j) {
   j.assert();
-  if (j.db.settings.inject)
+  if (j.db.settings.inject && j.db.settings.deliveryMode !== "note")
     throw Error("请先关闭默认和宏注入，再同步作者注释，避免重复发送");
-  await j.inject();
+  if (j.db.settings.deliveryMode !== "note") await j.inject();
   const parts = await noteParts(j),
     c = j.context(),
     epoch = j.epoch;
@@ -123,11 +129,16 @@ export async function mirrorNote(j) {
       .map((r) => ({ id: r.id, revision: r.revision, hash: r.hash })),
     chosen: j.preview?.chosen ?? [],
   };
+  if (parts.region === region) return;
   c.chatMetadata.note_prompt = parts.outside + region;
   j.db.noteMirrorHash = await fingerprint(region);
   j.db.noteMirrorSources = snapshot;
   try {
     await j.save();
+    const field = globalThis.document?.querySelector(
+      "#extension_floating_prompt",
+    );
+    if (field) field.value = c.chatMetadata.note_prompt;
     await j.refreshAuthorsNote?.();
   } catch (e) {
     if (epoch === j.epoch) {
@@ -136,7 +147,9 @@ export async function mirrorNote(j) {
     }
     throw e;
   }
-  const input = document.querySelector("#extension_floating_prompt");
+  const input = globalThis.document?.querySelector(
+    "#extension_floating_prompt",
+  );
   if (input) input.value = c.chatMetadata.note_prompt;
 }
 export async function removeNote(j) {
@@ -147,8 +160,14 @@ export async function removeNote(j) {
   delete j.db.noteMirrorHash;
   delete j.db.noteMirrorSources;
   await j.save();
+  const field = globalThis.document?.querySelector(
+    "#extension_floating_prompt",
+  );
+  if (field) field.value = parts.outside;
   await j.refreshAuthorsNote?.();
-  const input = document.querySelector("#extension_floating_prompt");
+  const input = globalThis.document?.querySelector(
+    "#extension_floating_prompt",
+  );
   if (input) input.value = parts.outside;
 }
 export async function guardNote(j) {
@@ -175,5 +194,6 @@ export async function guardNote(j) {
             r.revision === v.revision,
         ),
     );
-  if (stale || j.db.settings.inject) await removeNote(j);
+  if (stale || (j.db.settings.inject && j.db.settings.deliveryMode !== "note"))
+    await removeNote(j);
 }

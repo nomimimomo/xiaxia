@@ -1,4 +1,4 @@
-import { KEY } from "./model.js";
+import { datesOn, holidaysOn } from "./important-dates.js";
 const el = (tag, text) => {
   const n = document.createElement(tag);
   if (text !== undefined) n.textContent = text;
@@ -86,6 +86,19 @@ export function calendar(ui, parent) {
       );
       if (ui.calendarDay === date) b.classList.add("sj-selected");
       if (n) b.classList.add("sj-has-story");
+      const names = [
+        ...datesOn(ui.j.db, date).map((a) => a.name),
+        ...holidaysOn(date),
+      ];
+      if (names.length) {
+        b.append(el("small", names.join(" / ")));
+        b.title = names.join("、");
+        b.setAttribute(
+          "aria-label",
+          b.getAttribute("aria-label") + "，" + names.join("、"),
+        );
+        b.classList.add("sj-important-day");
+      }
     }
     box.append(grid);
   }
@@ -100,7 +113,7 @@ export function calendar(ui, parent) {
     ui.calendarDay = "";
     ui.calendarFilter = latest;
   });
-  ui.button(buttons, "连续时间线", () => {
+  ui.button(buttons, "未归档摘要", () => {
     ui.calendarFilter = "";
     ui.calendarDay = "";
   });

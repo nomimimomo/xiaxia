@@ -1,3 +1,12 @@
+import { configuration, summaryConfiguration } from "./configuration.js";
+import {
+  importantCandidates,
+  unarchivedRecords,
+  bindLongPress,
+  importantWords,
+  datesOn,
+  holidaysOn,
+} from "./important-dates.js";
 import { validDate } from "./time.js";
 import { bindPanelViewport } from "./viewport.js";
 import { calendar, calendarMatch } from "./calendar.js";
@@ -21,8 +30,23 @@ export class JournalUI {
     this.root = E("dialog", undefined, "sj-book");
     this.root.id = "sj-journal";
     document.body.append(this.root);
-    this.viewport = bindPanelViewport(this.root, () => j.db?.settings ?? {});
-    j.onUpdate = () => this.render();
+    this.viewport = bindPanelViewport(this.root, () => ({}));
+    j.onUpdate = () => {
+      this.notifyDates();
+      if (this.root.open) this.render();
+    };
+  }
+  notifyDates() {
+    const candidates = importantCandidates(this.j.db);
+    const key = this.j.owner + ":" + candidates.map((x) => x.id).join(",");
+    if (!candidates.length || this.dateNoticeKey === key) return;
+    this.dateNoticeKey = key;
+    if (!this.root.open)
+      globalThis.toastr?.info(
+        "发现可能值得记录的重要日期，点此到手账确认。",
+        "往事手账",
+        { onclick: () => this.run(() => this.open()), timeOut: 8000 },
+      );
   }
   button(parent, text, fn) {
     const b = E("button", text);
@@ -80,6 +104,10 @@ export class JournalUI {
       this.render();
   }
   async open() {
+    this.view = "timeline";
+    this.calendarFilter = "";
+    this.calendarDay = "";
+    this.calendarCollapsed = false;
     if (!this.j.db) await this.j.load();
     await this.j.refresh();
     if (!this.root.open) this.root.showModal();
@@ -131,8 +159,14 @@ export class JournalUI {
       this.calendarFilter = "";
       this.calendarDay = "";
       this.query = "";
+      this.archiveDrafts = [];
+      this.anniversarySeed = null;
+      this.anniversaryEvent = "";
+      this.dateNoticeKey = "";
     }
     const { db } = this.j;
+    if (this.view === "timeline" && this.limit === 80)
+      this.limit = db?.settings.displayCount ?? 30;
     if (!db) return;
     const r = this.root,
       focus = r.querySelector(":focus")?.dataset.focus;
@@ -147,12 +181,11 @@ export class JournalUI {
     r.append(head);
     const nav = E("nav");
     for (const [v, t] of [
-      ["timeline", "剧情时间线"],
-      ["anniversary", "纪念日"],
-      ["tasks", "摘要任务"],
-      ["transfer", "导入导出"],
-      ["settings", "设置"],
-      ["diagnostics", "诊断与日志"],
+      ["timeline", "手账"],
+      ["tasks", "整理"],
+      ["search", "回看与查找"],
+      ["anniversary", "重要日期"],
+      ["settings", "连接与保存"],
     ])
       this.button(nav, t, () => {
         this.view = v;
@@ -180,112 +213,122 @@ export class JournalUI {
   }
   timeline(p) {
     const db = this.j.db;
-    const layout = E("div", undefined, "sj-timeline-layout"),
-      sidebar = E("aside", undefined, "sj-calendar-pane"),
-      story = E("section", undefined, "sj-story-pane");
-    layout.append(sidebar, story);
-    p.append(layout);
-    calendar(this, sidebar);
-    p = story;
-    const title = E("div", undefined, "sj-story-heading");
-    title.append(
-      E("span", "THE STORY SO FAR", "sj-eyebrow"),
-      E(
-        "h2",
-        this.calendarDay
-          ? this.calendarDay.replaceAll("-", " / ")
-          : this.calendarFilter === "unknown"
-            ? "时间未定的往事"
-            : "沿着时间，重读故事",
-      ),
-    );
-    p.append(title);
-    const search = this.field(p, "查找过去的经历", this.query);
-    search.dataset.focus = "search";
-    search.onchange = () => {
-      this.query = search.value;
-      this.render();
-    };
-    this.button(p, "回到最近剧情", () => {
-      this.query = "";
-      this.limit = 80;
-      p.scrollTop = 0;
-    });
-    this.button(p, "撤销上次编辑", () => this.j.undo());
-    const rs = db.records
+    calendar(this, p);
+    if (this.calendarDay) {
+      const names = [
+        ...datesOn(db, this.calendarDay).map((a) => a.name),
+        ...holidaysOn(this.calendarDay),
+      ];
+      if (names.length) p.append(E("aside", names.join(" · ")));
+    }
+    const candidates = importantCandidates(db);
+    if (candidates.length) {
+      const notice = E("details");
+      notice.append(
+        E(
+          "summary",
+          candidates.length + " 条剧情可能值得记为重要日期，是否收录？",
+        ),
+      );
+      for (const r of candidates.slice(0, 10)) {
+        const row = E("article");
+        row.append(E("p", r.date.value + " · " + r.text));
+        this.button(row, "加入重要日期", () => this.seedImportant(r));
+        this.button(row, "不再询问这条", () =>
+          this.j.change(() => {
+            db.settings.dismissedDates ??= [];
+            db.settings.dismissedDates.push(r.id);
+          }, "略过日期候选"),
+        );
+        notice.append(row);
+      }
+      p.append(notice);
+    }
+    if (!this.calendarFilter) {
+      p.append(E("h2", "尚未归档的剧情"));
+      const rows = unarchivedRecords(db);
+      for (const r of rows.slice(-this.limit)) this.record(p, r);
+      if (rows.length > this.limit)
+        this.button(p, "多看一些摘要", () => {
+          this.limit += db.settings.displayCount;
+        });
+      if (!rows.length)
+        p.append(E("p", "暂无未归档摘要，可到「整理」提取或生成。"));
+    } else {
+      p.append(E("h2", this.calendarDay || this.calendarFilter));
+      const rows = db.records
+        .filter((r) => r.valid && calendarMatch(this, r))
+        .sort((a, b) => a.index - b.index);
+      for (const r of rows.slice(0, this.limit)) this.record(p, r);
+      if (rows.length > this.limit)
+        this.button(p, "继续翻阅", () => {
+          this.limit += db.settings.displayCount;
+        });
+    }
+    const archives = db.archives
       .filter(
-        (x) =>
-          calendarMatch(this, x) &&
-          (!this.query ||
-            x.text.includes(this.query) ||
-            x.date.value.includes(this.query) ||
-            db.events.some(
+        (a) =>
+          a.valid &&
+          (!this.calendarFilter ||
+            a.period.startsWith(this.calendarMonth?.slice(0, 4) ?? "")),
+      )
+      .sort((a, b) => a.period.localeCompare(b.period));
+    if (archives.length) {
+      const d = E("details");
+      d.open = !!this.calendarFilter;
+      d.append(E("summary", "按月与按年整理的往事"));
+      for (const a of archives) {
+        d.append(E("h3", a.period));
+        this.archiveCard(d, a.period);
+      }
+      p.append(d);
+    }
+  }
+  search(p) {
+    const input = this.field(p, "查找剧情、日期、人物或物品", this.query);
+    this.button(p, "查找", () => {
+      this.query = input.value;
+      this.render();
+    });
+    const matches = this.j.db.records
+      .filter(
+        (r) =>
+          r.valid &&
+          (r.text.includes(this.query) ||
+            r.date.value.includes(this.query) ||
+            this.j.db.events.some(
               (e) =>
-                e.sources.includes(x.id) &&
-                (e.title.includes(this.query) ||
-                  e.text.includes(this.query) ||
-                  e.keywords?.includes(this.query)),
+                e.sources.includes(r.id) &&
+                (e.title + e.text + e.keywords).includes(this.query),
             )),
       )
-      .sort(
-        (a, b) => b.date.value.localeCompare(a.date.value) || b.index - a.index,
-      );
-    if (!rs.length)
-      p.append(
-        E(
-          "p",
-          "这本手账还没有记录。打开「摘要任务」，先提取聊天中已有的摘要，或主动生成缺失摘要。",
-          "sj-empty",
-        ),
-      );
-    const groups = new Map();
-    for (const r of rs) {
-      const y = r.date.value.slice(0, 4) || "未知年份";
-      if (!groups.has(y)) groups.set(y, new Map());
-      const m = r.date.value.slice(5, 7) || "未知月份";
-      if (!groups.get(y).has(m)) groups.get(y).set(m, []);
-      groups.get(y).get(m).push(r);
+      .sort((a, b) => a.index - b.index);
+    for (const r of matches.slice(0, this.limit)) this.record(p, r);
+    for (const a of this.j.db.archives.filter(
+      (a) =>
+        a.valid &&
+        (a.text.includes(this.query) || a.period.includes(this.query)),
+    )) {
+      p.append(E("h3", a.period));
+      this.archiveCard(p, a.period);
     }
-    let shown = 0;
-    for (const [year, months] of groups) {
-      const yd = E("details");
-      yd.open = this.query !== "" || year === [...groups.keys()][0];
-      yd.append(E("summary", year === "未知年份" ? year : year + " 年"));
-      this.archiveCard(yd, year);
-      for (const [month, rows] of months) {
-        const md = E("details");
-        md.open = yd.open && month === [...months.keys()][0];
-        md.append(E("summary", month === "未知月份" ? month : month + " 月"));
-        const period = year + "-" + month;
-        if (month !== "未知月份") this.archiveCard(md, period);
-        const renderRows = () => {
-          if (md.dataset.loaded) return;
-          md.dataset.loaded = "1";
-          for (const rec of rows.slice(0, this.limit)) {
-            this.record(md, rec);
-            shown++;
-          }
-          if (rows.length > this.limit)
-            this.button(md, "继续翻阅", () => {
-              this.limit += 80;
-              this.render();
-            });
-        };
-        md.ontoggle = () => {
-          if (md.open) renderRows();
-        };
-        if (md.open) renderRows();
-        yd.append(md);
-      }
-      p.append(yd);
-    }
-    if (M.pending(db, this.j.src).length >= db.settings.remind)
-      p.prepend(
-        E(
-          "aside",
-          `已有 ${M.pending(db, this.j.src).length} 楼待处理，可到摘要任务整理。`,
-        ),
-      );
+    if (matches.length > this.limit)
+      this.button(p, "继续查阅", () => {
+        this.limit += 80;
+      });
+    this.button(p, "撤销上次编辑", () => this.j.undo());
+  }
+  seedImportant(record, event) {
+    this.anniversarySeed = {
+      name:
+        event?.title ?? record?.text.match(importantWords)?.[0] ?? "重要日期",
+      date: event?.date?.value ?? record?.date.value ?? "",
+      sources: event?.sources ?? record.sources ?? [record.id],
+      eventId: event?.id ?? "",
+    };
+    this.anniversaryEvent = event?.id ?? "";
+    this.view = "anniversary";
+    this.render();
   }
   archiveCard(p, period) {
     const a = this.j.db.archives.find((x) => x.period === period);
@@ -380,8 +423,10 @@ export class JournalUI {
       this.draft(c, draft.text, () => this.j.adoptFloorDraft(draft));
     });
     this.button(c, "关联事件", () => this.eventEditor(c, r));
+    this.button(c, "加入重要日期", () => this.seedImportant(r));
     for (const e of this.j.db.events.filter((e) => e.sources.includes(r.id))) {
       const d = E("details");
+      d.dataset.recordId = e.id;
       d.append(
         E(
           "summary",
@@ -390,10 +435,9 @@ export class JournalUI {
       );
       this.editable(d, e, "events");
       this.button(d, "修改关联与重要性", () => this.eventEditor(d, r, e));
-      this.button(d, "设为纪念日", () => {
-        this.view = "anniversary";
-        this.anniversaryEvent = e.id;
-      });
+      this.button(d, "加入重要日期", () => this.seedImportant(r, e));
+      if (e.importance >= 3)
+        bindLongPress(d, () => this.run(() => this.seedImportant(r, e)));
       this.button(d, "拆分事件", () => this.splitEvent(d, e));
       this.button(d, "删除事件", () =>
         this.j.change((db) => {
@@ -563,7 +607,12 @@ export class JournalUI {
       title = this.field(form, "拆分出的事件名称", ""),
       text = this.field(form, "拆分出的实际经过", "", "textarea"),
       chosen = new Set();
-    const retained=this.field(form,"保留在原事件中的经过（请核对来源）",event.text,"textarea");
+    const retained = this.field(
+      form,
+      "保留在原事件中的经过（请核对来源）",
+      event.text,
+      "textarea",
+    );
     for (const id of event.sources) {
       const r = this.j.db.records.find((x) => x.id === id);
       if (!r) continue;
@@ -580,7 +629,8 @@ export class JournalUI {
       this.j.change((db) => {
         if (
           !title.value.trim() ||
-          !text.value.trim() || !retained.value.trim() ||
+          !text.value.trim() ||
+          !retained.value.trim() ||
           !chosen.size ||
           chosen.size === event.sources.length
         )
@@ -595,7 +645,9 @@ export class JournalUI {
           sources: [...chosen],
           manual: true,
         });
-        old.sources = old.sources.filter((id) => !chosen.has(id));old.text=retained.value.trim();old.manual=true;
+        old.sources = old.sources.filter((id) => !chosen.has(id));
+        old.text = retained.value.trim();
+        old.manual = true;
       }, "拆分事件"),
     );
     p.append(form);
@@ -608,6 +660,7 @@ export class JournalUI {
     p.append(d);
   }
   tasks(p) {
+    summaryConfiguration(this, p);
     const db = this.j.db,
       j = this.j;
     const from = this.field(p, "起始楼层", 0, "number"),
@@ -682,13 +735,68 @@ export class JournalUI {
       }
       p.append(d);
     }
-    const period = this.field(p, "整理月份或年份（YYYY-MM / YYYY）", "");
+    this.button(p, "按剧情年月整理总结草稿（调用 API）", async () => {
+      const now = M.currentStoryDate(db, j.src),
+        monthNumber = (v) =>
+          Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7) || 1);
+      const periods = [
+        ...new Set(
+          db.records
+            .filter(
+              (r) =>
+                r.valid &&
+                r.date.value.length >= 7 &&
+                !r.date.conflict &&
+                !r.date.anchorInvalid,
+            )
+            .map((r) =>
+              now &&
+              monthNumber(now) - monthNumber(r.date.value) >=
+                db.settings.yearAge
+                ? r.date.value.slice(0, 4)
+                : r.date.value.slice(0, 7),
+            ),
+        ),
+      ].sort();
+      for (const value of periods) {
+        const old = db.archives.find((a) => a.period === value);
+        if (old?.manual || old?.protected) continue;
+        const draft = await j.archive(value);
+        db.archiveDrafts ??= [];
+        db.archiveDrafts = db.archiveDrafts
+          .filter((x) => x.id !== draft.id)
+          .slice(-19);
+        db.archiveDrafts.push(draft);
+        await j.save();
+        this.render();
+      }
+      if (!periods.length)
+        throw Error("尚无可按年月整理的可靠剧情日期，请先生成摘要并核对日期");
+    });
+    const period = this.field(p, "单独整理某月或某年（可选）", "");
     this.button(p, "生成归档草稿（调用 API）", async () => {
       if (!/^\d{4}(-\d{2})?$/.test(period.value))
         throw Error("请填写月份或年份");
       const a = await j.archive(period.value);
-      this.draft(p, a.text, () => j.adoptArchive(a));
+      db.archiveDrafts ??= [];
+      db.archiveDrafts = db.archiveDrafts
+        .filter((x) => x.id !== a.id)
+        .slice(-19);
+      db.archiveDrafts.push(a);
+      await j.save();
+      this.render();
     });
+    for (const draft of db.archiveDrafts ?? []) {
+      const box = E("section");
+      box.append(E("h3", draft.period));
+      this.draft(box, draft.text, () => j.adoptArchive(draft));
+      this.button(box, "丢弃这份总结草稿", () =>
+        j.change(() => {
+          db.archiveDrafts = db.archiveDrafts.filter((x) => x.id !== draft.id);
+        }, "丢弃总结草稿"),
+      );
+      p.append(box);
+    }
     const now = this.field(
       p,
       "代谢预览：当前剧情年月",
@@ -731,7 +839,17 @@ export class JournalUI {
           a?.date ?? seed.date ?? "",
         ),
         people = this.field(f, "相关人物", a?.people ?? ""),
-        source = this.field(f, "来源楼层", a?.source ?? seed.source ?? ""),
+        source = this.field(
+          f,
+          "来源楼层",
+          a?.sources
+            ?.map((id) => this.j.db.records.find((r) => r.id === id))
+            .filter((r) => r && !r.imported)
+            .map((r) => r.index)
+            .join(",") ??
+            seed.source ??
+            "",
+        ),
         event = this.select(
           f,
           "关联事件",
@@ -742,7 +860,7 @@ export class JournalUI {
           ["year", "每年"],
           ["once", "一次"],
         ]);
-      this.button(f, "保存纪念日", () =>
+      this.button(f, "保存重要日期", () =>
         this.j.change(() => {
           if (!name.value.trim() || !validDate(date.value))
             throw Error("请填写名称和合法日期，保留实际精度");
@@ -763,18 +881,22 @@ export class JournalUI {
                 );
                 if (!r) throw Error("来源楼层无效：" + x);
                 return r.id;
-              }),
+              })
+              .concat(a?.sources ?? seed.sources ?? [])
+              .filter((id, i, all) => all.indexOf(id) === i),
             eventId: event.value,
             repeat: repeat.value,
             valid: true,
           };
           if (a) Object.assign(a, x);
           else db.anniversaries.push(x);
+          this.anniversarySeed = null;
         }),
       );
       p.append(f);
     };
-    this.button(p, "新增纪念日", () => editor());
+    this.button(p, "新增重要日期", () => editor());
+    if (this.anniversarySeed) editor(null, this.anniversarySeed);
     for (const a of db.anniversaries) {
       const d = E("article");
       d.append(
@@ -794,11 +916,11 @@ export class JournalUI {
         (r) => r.valid && /生日|相识|求婚|结婚|离别|忌日/.test(r.text),
       )) {
         p.append(E("p", `${r.date.value || "日期未知"} · ${r.text}`));
-        this.button(p, "确认候选并填写纪念日", () =>
+        this.button(p, "确认候选并填写重要日期", () =>
           editor(null, {
             name:
               (r.text.match(/生日|相识|求婚|结婚|离别|忌日/)?.[0] ?? "往事") +
-              "纪念日",
+              "重要日期",
             date: r.date.value,
             source: r.imported ? "" : String(r.index),
             eventId:
@@ -829,7 +951,7 @@ export class JournalUI {
     p.append(
       E(
         "p",
-        "导出不包括淘汰正文、密钥和任务缓存。待摘要可到摘要任务补齐，导出不会自动调用 API。导入以往期历史追加，不覆盖当前记录。",
+        "导出不包括淘汰正文、密钥和任务缓存。待摘要可到「整理」补齐，导出不会自动调用 API。导入以往期历史追加，不覆盖当前记录。",
       ),
     );
     this.button(p, "导出当前有效手账", () =>
@@ -843,16 +965,6 @@ export class JournalUI {
     this.button(p, "同步世界书备份", async () => {
       await mirrorWorld(this.j, world.value);
     });
-    this.button(p, "同步到作者注释专属区域", async () => {
-      await this.j.inject();
-      await mirrorNote(this.j);
-    });
-    p.append(
-      E(
-        "p",
-        "聊天元数据为正式手账。世界书是额外备份；作者注释同步的是预算内记忆文本，会按原有注释设置参与注入，请先在设置关闭默认记忆注入以免重复。",
-      ),
-    );
     this.button(p, "移除手账注释区域（保留其他文字）", () =>
       removeNote(this.j),
     );
@@ -893,318 +1005,7 @@ export class JournalUI {
     });
   }
   settings(p) {
-    const j = this.j,
-      s = j.db.settings,
-      fields = {};
-    p.append(E("h2", "面板显示"));
-    fields.panelWidth = this.field(
-      p,
-      "面板宽度（可视区域百分比，50–100）",
-      s.panelWidth ?? 100,
-      "number",
-    );
-    fields.panelHeight = this.field(
-      p,
-      "面板高度（可视区域百分比，50–100）",
-      s.panelHeight ?? 96,
-      "number",
-    );
-    this.button(p, "恢复居中尺寸", () => {
-      fields.panelWidth.value = "100";
-      fields.panelHeight.value = "96";
-    });
-    p.append(E("h2", "摘要与正文范围"));
-    for (const [key, label] of [
-      ["window", "近期完整正文 N"],
-      ["batch", "每批楼层上限"],
-      ["inputBudget", "输入 Token 预算"],
-      ["outputBudget", "摘要输出 Token 上限"],
-      ["remind", "待处理提醒 M（楼层数）"],
-      ["monthAge", "月份整理建议距离（月）"],
-      ["yearAge", "年份整理建议距离（月）"],
-    ])
-      fields[key] = this.field(p, label, s[key], "number");
-    for (const [key, label] of [
-      [
-        "autoMetabolism",
-        "自动执行无需 API 的普通旧细节代谢（有有效归档才处理）",
-      ],
-      ["autoExtract", "自动提取已有摘要（无额外 API）"],
-      ["autoHide", "成功保存后自动隐藏窗口外正文"],
-      ["inject", "启用记忆注入"],
-      ["injectFloors", "注入窗口外楼层摘要"],
-      ["injectMonths", "注入月份归档"],
-      ["injectYears", "注入年份归档"],
-      ["injectEvents", "注入有意义事件细节"],
-      ["anniversaryInject", "注入有效纪念日"],
-    ])
-      fields[key] = this.field(p, label, s[key], "checkbox");
-    fields.timeTag = this.field(
-      p,
-      "状态栏日期标签（可选，不含尖括号）",
-      s.timeTag ?? "",
-    );
-    fields.timePattern = this.field(
-      p,
-      "状态栏日期正则（可选，第一捕获组为日期文本）",
-      s.timePattern ?? "",
-    );
-    fields.timeAnchor = this.field(
-      p,
-      "剧情时间锚点（仅在已知时填写 YYYY-MM-DD / YYYY-MM / YYYY）",
-      s.timeAnchor ?? "",
-    );
-    fields.keepTag = this.field(p, "只保留正文标签（留空为全文）", s.keepTag);
-    fields.excludeTags = this.field(
-      p,
-      "排除辅助标签（逗号分隔）",
-      s.excludeTags,
-    );
-    const excluded = this.field(
-      p,
-      "排除非剧情楼层（逗号分隔）",
-      s.excludedSourceIds
-        ? j.src
-            .filter((x) => s.excludedSourceIds.includes(x.id))
-            .map((x) => x.index)
-            .join(",")
-        : s.excluded.join(","),
-    );
-    let profiles = [];
-    try {
-      profiles = j
-        .context()
-        .ConnectionManagerRequestService.getSupportedProfiles();
-    } catch {}
-    fields.profile = this.select(p, "摘要连接", s.profile, [
-      ["", "跟随当前酒馆 API"],
-      ...profiles.map((x) => [x.id, x.name]),
-    ]);
-    fields.promptMode = this.select(p, "提示词来源", s.promptMode, [
-      ["builtin", "内置"],
-      ["custom", "自定义"],
-      ["follow", "跟随当前预设条目"],
-      ["preset", "其他已保存预设条目"],
-    ]);
-    fields.presetApi = this.select(
-      p,
-      "独立提示词预设所属 API",
-      s.presetApi ?? "",
-      [
-        ["", "当前 API"],
-        ["openai", "Chat Completion"],
-        ["textgenerationwebui", "Text Completion"],
-        ["kobold", "Kobold"],
-        ["novel", "NovelAI"],
-      ],
-    );
-    fields.preset = this.field(p, "指定预设名称", s.preset);
-    const ids = this.field(
-      p,
-      "选中提示词条目标识（逗号分隔）",
-      s.promptIds.join(","),
-    );
-    this.button(p, "读取预设提示词列表", () => {
-      const pm = j
-        .context()
-        .getPresetManager(fields.presetApi.value || undefined);
-      const preset = pm.getCompletionPresetByName(
-        fields.preset.value || pm.getSelectedPresetName(),
-      );
-      if (!preset?.prompts) throw Error("当前 API 预设无可读提示词列表");
-      for (const item of preset.prompts) {
-        const check = this.field(
-          p,
-          item.name || item.identifier,
-          s.promptIds.includes(item.identifier),
-          "checkbox",
-        );
-        check.onchange = () => {
-          const set = new Set(ids.value.split(",").filter(Boolean));
-          if (check.checked) set.add(item.identifier);
-          else set.delete(item.identifier);
-          ids.value = [...set].join(",");
-        };
-        p.append(E("small", item.content));
-      }
-    });
-    for (const [key, label] of [
-      ["prompt", "楼层摘要提示词"],
-      ["monthPrompt", "月份整理提示词"],
-      ["yearPrompt", "年份整理提示词"],
-    ])
-      fields[key] = this.field(p, label, s[key], "textarea");
-    p.append(E("h2", "摘要提取规则"));
-    const binding = this.field(
-      p,
-      "规则绑定预设名（留空为全局默认）",
-      j.preset(),
-    );
-    const initial = j.rule(),
-      controls = E("section");
-    p.append(controls);
-    let reference = initial.reference;
-    const type = this.select(controls, "摘要格式", initial.type, [
-      ["tag", "标签内容"],
-      ["markers", "起止标记"],
-      ["regex", "自定义或已有正则"],
-    ]);
-    const tag = this.field(
-        controls,
-        "摘要标签（不含尖括号）",
-        initial.tag ?? "summary",
-      ),
-      start = this.field(controls, "起始标记", initial.start ?? ""),
-      end = this.field(controls, "结束标记", initial.end ?? ""),
-      pattern = this.field(controls, "正则表达式", initial.pattern ?? ""),
-      flags = this.field(controls, "正则标志（如 i、s）", initial.flags ?? ""),
-      group = this.field(controls, "捕获组序号", initial.group ?? 1, "number"),
-      multiple = this.select(
-        controls,
-        "同一楼匹配到多份时",
-        initial.multiple ?? "review",
-        [
-          ["review", "等待人工核对"],
-          ["first", "使用第一份"],
-          ["last", "使用最后一份"],
-          ["join", "按原顺序合并"],
-        ],
-      );
-    const rule = { value: "" };
-    const syncRule = () => {
-      rule.value = JSON.stringify({
-        type: type.value,
-        tag: tag.value,
-        start: start.value,
-        end: end.value,
-        pattern: pattern.value,
-        flags: flags.value,
-        group: Number(group.value),
-        multiple: multiple.value,
-        reference,
-      });
-      tag.parentElement.hidden = type.value !== "tag";
-      start.parentElement.hidden = end.parentElement.hidden =
-        type.value !== "markers";
-      pattern.parentElement.hidden =
-        flags.parentElement.hidden =
-        group.parentElement.hidden =
-          type.value !== "regex";
-    };
-    for (const control of [
-      type,
-      tag,
-      start,
-      end,
-      pattern,
-      flags,
-      group,
-      multiple,
-    ]) {
-      control.addEventListener("input", syncRule);
-      control.addEventListener("change", syncRule);
-    }
-    syncRule();
-    this.button(p, "读取酒馆已有正则候选", async () => {
-      const scripts = await j.regexScripts?.();
-      if (!scripts) throw Error("正则接口不可读取");
-      for (const script of scripts)
-        this.button(p, "采用候选：" + script.scriptName, () => {
-          const match = script.findRegex.match(/^\/(.*)\/([dgimsuvy]*)$/s);
-          type.value = "regex";
-          pattern.value = match ? match[1] : script.findRegex;
-          flags.value = match ? match[2] : "";
-          reference = script.id;
-          syncRule();
-        });
-    });
-    const testFloor = this.field(p, "测试提取的原始楼层号", 0, "number");
-    this.button(p, "预览提取（不调用 API）", () => {
-      const source = j.src.find((x) => x.index === Number(testFloor.value));
-      if (!source) throw Error("测试楼层不存在");
-      p.append(E("pre", M.extract(source.raw, JSON.parse(rule.value))));
-    });
-    this.button(p, "扫描聊天与预设标签候选", () => {
-      const tags = new Set(),
-        pm = j.context().getPresetManager(),
-        preset = pm?.getCompletionPresetByName(pm.getSelectedPresetName());
-      for (const raw of [
-        ...j.src.slice(-30).map((x) => x.raw),
-        ...(preset?.prompts ?? []).map((x) => x.content),
-      ])
-        for (const match of raw.matchAll(/<([\w\u4e00-\u9fff]+)>/g))
-          tags.add(match[1]);
-      p.append(E("p", "候选（尚未采用）：" + [...tags].join("、")));
-    });
-    p.append(E("h2", "上下文注入"));
-    fields.injectMode = this.select(p, "注入方式", s.injectMode ?? "slot", [
-      ["slot", "扩展注入槽"],
-      ["macro", "仅预设宏 {{story_memory}}"],
-    ]);
-    for (const [key, label] of [
-      ["budget", "注入 Token 预算"],
-      ["anniversaryDays", "近期纪念日范围（剧情日前后天数）"],
-      ["depth", "注入深度"],
-    ])
-      fields[key] = this.field(p, label, s[key], "number");
-    fields.position = this.select(p, "位置", String(s.position), [
-      ["1", "Chat History"],
-      ["0", "After Story String"],
-      ["2", "Before Story String"],
-    ]);
-    fields.role = this.select(p, "角色", String(s.role), [
-      ["0", "System"],
-      ["1", "User"],
-      ["2", "Assistant"],
-    ]);
-    this.button(p, "保存设置", () =>
-      j.change(() => {
-        for (const [key, f] of Object.entries(fields)) {
-          if (typeof s[key] === "number") {
-            const n = Number(f.value);
-            if (
-              !Number.isInteger(n) ||
-              n < 0 ||
-              (["batch", "inputBudget", "outputBudget"].includes(key) &&
-                n === 0)
-            )
-              throw Error("数值设置无效：" + key);
-            s[key] = n;
-          } else s[key] = f.type === "checkbox" ? f.checked : f.value;
-        }
-        if (s.timePattern) new RegExp(s.timePattern);
-        if (s.timeAnchor && !validDate(s.timeAnchor))
-          throw Error("剧情时间锚点无效");
-        if (
-          s.panelWidth < 50 ||
-          s.panelWidth > 100 ||
-          s.panelHeight < 50 ||
-          s.panelHeight > 100
-        )
-          throw Error("面板尺寸须在 50–100 之间");
-        s.batch = Math.min(s.batch, 50);
-        s.excluded = excluded.value.split(",").filter(Boolean).map(Number);
-        s.excludedSourceIds = s.excluded.map((index) => {
-          const source = j.src.find((x) => x.index === index);
-          if (!source) throw Error("排除楼层无效");
-          return source.id;
-        });
-        s.promptIds = ids.value.split(",").filter(Boolean);
-        const r = JSON.parse(rule.value);
-        if (!["tag", "markers", "regex"].includes(r.type))
-          throw Error("规则类型无效");
-        if (r.type === "regex") new RegExp(r.pattern, r.flags ?? "");
-        const ruleKey = binding.value
-          ? (j.context().mainApi ?? "current") + ":" + binding.value
-          : "default";
-        r.version = (s.rules[ruleKey]?.version ?? 0) + 1;
-        s.rules[
-          binding.value
-            ? (j.context().mainApi ?? "current") + ":" + binding.value
-            : "default"
-        ] = r;
-      }, "设置"),
-    );
+    configuration(this, p);
   }
   async copyText(text, parent) {
     if (navigator.clipboard?.writeText) {

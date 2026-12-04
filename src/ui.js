@@ -1,3 +1,12 @@
+import {Journal} from './journal.js';
+import {listBooks,readBook,openBookChat} from './library.js';
+import {memoryRows,searchMemories} from './reading.js';
+import {FloorSelection} from './selection.js';
+import {reminderItems} from './reminders.js';
+import {countdownDates} from './important-dates.js';
+import {growthProfiles} from './growth.js';
+import {taskView} from "./task-view.js";
+import {sourceDates} from "./new-date.js";
 import { configuration, summaryConfiguration } from "./configuration.js";
 import {
   importantCandidates,
@@ -20,19 +29,19 @@ const E = (tag, text, cls) => {
 };
 export class JournalUI {
   constructor(j) {
-    this.j = j;
+    this.j = j;this.liveJournal=j;this.selection=new FloorSelection(this);this.books=[];this.notices=new Set();
     this.drafts = new Map();
     this.openEditors = new Set();
     this.renderEpoch = j.epoch;
     this.limit = 80;
     this.query = "";
-    this.view = "timeline";
+    this.view = "shelf";
     this.root = E("dialog", undefined, "sj-book");
     this.root.id = "sj-journal";
     document.body.append(this.root);
     this.viewport = bindPanelViewport(this.root, () => ({}));
     j.onUpdate = () => {
-      this.notifyDates();
+      if(this.j===j){this.notifyDates();this.notifyReminders();}
       if (this.root.open) this.render();
     };
   }
@@ -103,22 +112,35 @@ export class JournalUI {
     )
       this.render();
   }
-  async open() {
-    this.view = "timeline";
-    this.calendarFilter = "";
-    this.calendarDay = "";
-    this.calendarCollapsed = false;
-    if (!this.j.db) await this.j.load();
-    await this.j.refresh();
-    if (!this.root.open) this.root.showModal();
-    this.render();
-    this.viewport.update();
+  isReadonly(){return !!this.j.context().readOnly;}
+  async open(){
+    this.j=this.liveJournal;this.view='shelf';this.calendarFilter='';this.calendarDay='';this.calendarMonth=undefined;this.error='';
+    if(!this.root.open)this.root.showModal();
+    if(!this.j.db||this.j.identity()!==this.j.owner)await this.j.load();
+    this.render();await this.refreshShelf();
   }
+  async refreshShelf(){
+    this.loadingShelf=true;this.render();
+    try{this.books=await listBooks(this.liveJournal.context());}
+    catch(e){this.error='书架暂时未能读取：'+e.message;this.books=[];}
+    finally{this.loadingShelf=false;this.render();}
+  }
+  async openBook(book){
+    const current=this.liveJournal.context();this.activeBook=book;
+    const same=current.chatId===book.chatId&&(book.kind==='group'?String(current.groupId)===String(book.groupId):current.characters?.[current.characterId]?.avatar===book.avatar);
+    if(same){this.j=this.liveJournal;if(this.j.identity()!==this.j.owner)await this.j.load();await this.j.refresh();}
+    else {const context=await readBook(current,book);this.j=new Journal(()=>context);await this.j.load();}
+    this.view='memories';this.query='';this.calendarMonth=undefined;this.calendarFilter='';this.calendarDay='';this.selection.selected.clear();this.render();
+  }
+  async openCurrent(){const j=this.liveJournal;if(!j.db||j.identity()!==j.owner)await j.load();if(!j.context().chatId)throw Error('请先选择一本存档');await j.refresh();this.j=j;this.activeBook=null;this.view='memories';this.render();}
+  async activateBook(){await openBookChat(this.liveJournal.context(),this.activeBook);await this.liveJournal.load();await this.openCurrent();}
+  notifyReminders(){if(!this.j.db||this.isReadonly())return;for(const item of reminderItems(this.j)){const key=this.j.owner+':'+item.key;if(this.notices.has(key))continue;this.notices.add(key);globalThis.toastr?.info(item.text,'往事手账',{timeOut:7000,onclick:()=>this.run(async()=>{if(!this.root.open)this.root.showModal();this.view=item.view;this.render();})});}}
+  selectSources(p){this.selection.picker(p);}
   field(parent, label, value, type = "text") {
     const l = E("label", label),
       i = E(type === "textarea" ? "textarea" : "input");
     if (type !== "textarea") i.type = type;
-    if (type === "checkbox") i.checked = !!value;
+    if (type === "checkbox") {i.checked=!!value;l.className="sj-check-row";i.setAttribute("role","switch");}
     else i.value = value ?? "";
     const scope = parent.closest("[data-record-id]")?.dataset.recordId ?? "",
       key = this.view + ":" + scope + ":" + label;
@@ -150,66 +172,57 @@ export class JournalUI {
     parent.append(l);
     return s;
   }
-  render() {
-    if (this.renderEpoch !== this.j.epoch) {
-      this.drafts.clear();
-      this.openEditors.clear();
-      this.renderEpoch = this.j.epoch;
-      this.calendarMonth = undefined;
-      this.calendarFilter = "";
-      this.calendarDay = "";
-      this.query = "";
-      this.archiveDrafts = [];
-      this.anniversarySeed = null;
-      this.anniversaryEvent = "";
-      this.dateNoticeKey = "";
+  render(){
+    this.observer?.disconnect();
+    if(this.renderBook!==this.j.db?.bookId||this.renderEpoch!==this.j.epoch){this.drafts.clear();this.openEditors.clear();this.renderBook=this.j.db?.bookId;this.renderEpoch=this.j.epoch;}
+    const db=this.j.db;if(!db)return;const r=this.root;r.dataset.view=this.view;r.replaceChildren();
+    const head=E('header');
+    const heading=E('div');heading.append(E('small',this.view==='shelf'?'故事都在这里':this.activeBook?.characterName??this.j.context().name2??'剧情存档'),E('h1',this.view==='shelf'?'我的书架':this.activeBook?.title??this.j.context().chatId??'往事手账'));head.append(heading);
+    if(this.view!=='shelf')this.button(head,'返回书架',async()=>{this.j=this.liveJournal;this.view='shelf';await this.refreshShelf();});
+    this.button(head,'合上手账',()=>r.close());r.append(head);
+    if(this.view!=='shelf'){
+      const nav=E('nav');for(const [view,label]of [['memories','记忆'],['handbook','手账'],['tasks','整理'],['settings','设置']]){const b=this.button(nav,label,()=>{this.view=view;});b.classList.toggle('sj-active',view===this.view);if(this.isReadonly()&&['tasks','settings'].includes(view))b.disabled=true;}r.append(nav);
     }
-    const { db } = this.j;
-    if (this.view === "timeline" && this.limit === 80)
-      this.limit = db?.settings.displayCount ?? 30;
-    if (!db) return;
-    const r = this.root,
-      focus = r.querySelector(":focus")?.dataset.focus;
-    r.replaceChildren();
-    const head = E("header");
-    head.append(
-      E("span", "STORY JOURNAL · 剧情档案", "sj-eyebrow"),
-      E("h1", "往事手账"),
-      E("p", "把走过的故事，留在时间里。", "sj-tagline"),
-    );
-    this.button(head, "合上手账", () => r.close());
-    r.append(head);
-    const nav = E("nav");
-    for (const [v, t] of [
-      ["timeline", "手账"],
-      ["tasks", "整理"],
-      ["search", "回看与查找"],
-      ["anniversary", "重要日期"],
-      ["settings", "连接与保存"],
-    ])
-      this.button(nav, t, () => {
-        this.view = v;
-        this.limit = 80;
-      }).classList.toggle("sj-active", v === this.view);
-    r.append(nav);
-    if (this.error) {
-      const e = E("aside", this.error, "sj-error");
-      this.button(e, "关闭", () => (this.error = ""));
-      r.append(e);
+    if(this.error){const a=E('aside',this.error,'sj-error');this.button(a,'关闭',()=>{this.error='';});r.append(a);}
+    if(this.isReadonly()){const hint=E('aside','正在翻阅存档，原聊天保持不变。','sj-readonly');this.button(hint,'打开聊天以整理',()=>this.activateBook());r.append(hint);}
+    const main=E('main');r.append(main);
+    if(this.view==='shelf')this.shelf(main);else this[this.view](main);
+    r.append(E('footer',this.view==='shelf'?this.books.length+' 本存档':this.isReadonly()?'存档阅读 · 来源可追溯':this.j.saved?'已保存并核验':'来源保持完整 · 保存状态见诊断'));
+    this.viewport.update();this.selection.paint();
+  }
+  shelf(p){
+    const bar=E('div',undefined,'sj-shelf-bar');const query=this.field(bar,'查找存档',this.shelfQuery??'');query.onchange=()=>{this.shelfQuery=query.value;this.render();};this.button(bar,'刷新书架',()=>this.refreshShelf());p.append(bar);
+    if(this.loadingShelf)p.append(E('p','正在读取存档…','sj-empty'));
+    const list=E('div',undefined,'sj-shelf');p.append(list);
+    for(const book of this.books.filter(b=>[b.title,b.characterName].join(' ').includes(this.shelfQuery??''))){const card=E('button',undefined,'sj-book-card');card.type='button';card.setAttribute('aria-label','翻开 '+book.title);const cover=E('div',undefined,'sj-cover');if(book.avatar){const img=E('img');img.src='/characters/'+encodeURIComponent(book.avatar);img.alt='';img.loading='lazy';img.onerror=()=>img.remove();cover.append(img);}cover.append(E('span',book.characterName||'剧情存档'));card.append(cover,E('strong',book.title),E('small',book.kind==='group'?'群组存档':book.characterName??'聊天存档'));card.onclick=()=>this.run(()=>this.openBook(book));list.append(card);}
+    if(!this.loadingShelf&&!this.books.length)p.append(E('p','暂未找到存档。已有聊天仍可从下方进入；也可以刷新重试。','sj-empty'));
+    if(this.liveJournal.context().chatId)this.button(p,'进入当前存档',()=>this.openCurrent());
+  }
+  rows(p,rows){
+    let index=0;const render=()=>{for(const item of rows.slice(index,index+60)){if(item.kind==='record')this.record(p,item.value);else this.archiveCard(p,item.value);}index+=60;};render();
+    if(index>=rows.length)return;const sentinel=E('div','继续向前翻阅…','sj-loading');p.append(sentinel);
+    if(globalThis.IntersectionObserver){this.observer=new IntersectionObserver(entries=>{if(!entries.some(e=>e.isIntersecting))return;sentinel.remove();render();if(index<rows.length)p.append(sentinel);else this.observer.disconnect();},{root:this.root.querySelector('main'),rootMargin:'400px'});this.observer.observe(sentinel);}
+    else this.button(sentinel,'继续翻阅',()=>{sentinel.remove();render();if(index<rows.length)p.append(sentinel);});
+  }
+  memories(p){
+    const rows=memoryRows(this.j.db);p.append(E('h2','最近的故事'));
+    if(rows.length)this.rows(p,rows);else{p.append(E('p','这本存档还没有整理过记忆，可在「手账」按日期重温原文。','sj-empty'));if(!this.isReadonly())this.button(p,'开始整理',()=>{this.view='tasks';});}
+  }
+  handbook(p){
+    const db=this.j.db;calendar(this,p);
+    const reading=E('section',undefined,'sj-day-memories');p.append(reading);
+    if(this.calendarFilter){reading.append(E('h2',this.calendarDay||(this.calendarFilter==='unknown'?'日期待确认':this.calendarFilter)));
+      const rows=db.records.filter(r=>r.valid&&calendarMatch(this,r)).sort((a,b)=>b.index-a.index);for(const rec of rows)this.record(reading,rec);
+      for(const source of sourceDates(db,this.j.src).filter(s=>calendarMatch(this,s)&&!rows.some(r=>r.sourceId===s.id))){const c=E('article',undefined,'sj-entry');c.append(E('small',(source.date.value||'日期待确认')+' · 第 '+source.index+' 楼'),E('p',source.raw.replace(/<[^>]+>/g,' ').slice(0,180),'sj-narrative'));this.button(c,'阅读原文',()=>this.source(c,{sourceId:source.id,hash:source.hash,index:source.index}));reading.append(c);}
     }
-    const main = E("main");
-    r.append(main);
-    if (!this.j.context().chatId) {
-      main.append(E("p", "请先打开已保存的聊天，手账将随存档保存。"));
-      return;
-    }
-    this[this.view](main);
-    const foot = E(
-      "footer",
-      `当前存档独立保存 · ${this.j.saved ? "最近写入已服务端读回确认" : "有待保存或尚未核验"} · 楼层从 0 编号`,
-    );
-    r.append(foot);
-    this.viewport.update();
+    const search=E('section');search.append(E('h2','搜索记忆'));const input=this.field(search,'人物、地点、物品或经历',this.query);this.button(search,'搜索',()=>{this.query=input.value;this.render();});p.append(search);
+    if(this.query){const found=E('div');p.append(found);const result=searchMemories(db,this.query);found.append(E('small',result.length+' 条相关记忆'));this.rows(found,result);}
+    const dates=E('section');dates.id='sj-important-dates';dates.append(E('h2','重要日期'));p.append(dates);
+    const now=M.currentStoryDate(db,this.j.src);const countdowns=countdownDates(db,now);
+    for(const a of countdowns.slice(0,12)){const item=E('article',undefined,'sj-date-row');item.append(E('strong',a.name),E('span',a.label??(a.daysLeft===null?'剧情日期待确认':a.daysLeft===0?'就在今天':a.daysLeft>0?'离'+a.name+'还有'+a.daysLeft+'天':'已经过去'+Math.abs(a.daysLeft)+'天')));dates.append(item);}
+    this.anniversary(dates);
+    const profiles=growthProfiles(db,this.j.src,this.j.context());if(profiles.length){const growth=E('details');growth.append(E('summary','人物与成长'));for(const profile of profiles){growth.append(E('p',profile.name+' · '+(profile.currentAge===null?'年龄待确认':profile.currentAge+' 岁')));for(const change of profile.changes??[])growth.append(E('small',typeof change==='string'?change:change.text??change.label??''));}p.append(growth);}
+    if(!this.isReadonly()){const candidates=importantCandidates(db);if(candidates.length){const d=E('details');d.append(E('summary',candidates.length+' 条重要日期线索待确认'));for(const candidate of candidates){d.append(E('p',candidate.date.value+' · '+candidate.text));this.button(d,'收录这条日期',()=>this.seedImportant(candidate));}p.append(d);}}
   }
   timeline(p) {
     const db = this.j.db;
@@ -250,19 +263,19 @@ export class JournalUI {
       for (const r of rows.slice(-this.limit)) this.record(p, r);
       if (rows.length > this.limit)
         this.button(p, "多看一些摘要", () => {
-          this.limit += db.settings.displayCount;
+          this.limit += 80;
         });
       if (!rows.length)
         p.append(E("p", "暂无未归档摘要，可到「整理」提取或生成。"));
     } else {
-      p.append(E("h2", this.calendarDay || this.calendarFilter));
+      p.append(E("h2", this.calendarDay || (this.calendarFilter==="unknown"?"日期待确认":this.calendarFilter)));
       const rows = db.records
         .filter((r) => r.valid && calendarMatch(this, r))
         .sort((a, b) => a.index - b.index);
       for (const r of rows.slice(0, this.limit)) this.record(p, r);
       if (rows.length > this.limit)
         this.button(p, "继续翻阅", () => {
-          this.limit += db.settings.displayCount;
+          this.limit += 80;
         });
     }
     const archives = db.archives
@@ -327,11 +340,11 @@ export class JournalUI {
       eventId: event?.id ?? "",
     };
     this.anniversaryEvent = event?.id ?? "";
-    this.view = "anniversary";
+    this.view = "handbook";
     this.render();
   }
   archiveCard(p, period) {
-    const a = this.j.db.archives.find((x) => x.period === period);
+    const a = typeof period==="object"?period:this.j.db.archives.find((x) => x.period === period);
     if (!a) return;
     const card = E("article", undefined, "sj-archive");
     card.dataset.recordId = a.id;
@@ -345,6 +358,7 @@ export class JournalUI {
           : "来源已变化 · 暂不注入",
       ),
     );
+    card.prepend(E("h3",a.period));
     this.editable(card, a, "archives");
     this.button(card, "阅读关联剧情", async () => {
       for (const source of a.sources) {
@@ -357,6 +371,7 @@ export class JournalUI {
   editable(p, rec, collection) {
     const text = E("div", rec.text, "sj-narrative");
     p.append(text);
+    if(this.isReadonly())return;
     const edit = () => {
       this.openEditors.add(rec.id);
       text.replaceChildren();
@@ -385,6 +400,7 @@ export class JournalUI {
   record(p, r) {
     const c = E("article", undefined, "sj-entry");
     c.dataset.recordId = r.id;
+    if(!this.isReadonly()&&!r.imported)this.selection.attach(c,r.sourceId);
     c.append(
       E(
         "small",
@@ -400,6 +416,7 @@ export class JournalUI {
         ),
       );
     else this.editable(c, r, "records");
+    if(!this.isReadonly()){
     this.button(c, "校正日期", () => {
       const d = this.field(
         c,
@@ -424,6 +441,8 @@ export class JournalUI {
     });
     this.button(c, "关联事件", () => this.eventEditor(c, r));
     this.button(c, "加入重要日期", () => this.seedImportant(r));
+    }
+    if(this.isReadonly())this.button(c,"原文来源",()=>this.source(c,r));
     for (const e of this.j.db.events.filter((e) => e.sources.includes(r.id))) {
       const d = E("details");
       d.dataset.recordId = e.id;
@@ -434,6 +453,7 @@ export class JournalUI {
         ),
       );
       this.editable(d, e, "events");
+      if(this.isReadonly()){c.append(d);continue;}
       this.button(d, "修改关联与重要性", () => this.eventEditor(d, r, e));
       this.button(d, "加入重要日期", () => this.seedImportant(r, e));
       if (e.importance >= 3)
@@ -458,16 +478,18 @@ export class JournalUI {
     }
     actions.append(more);
     c.append(actions);
+    const narrative=c.querySelector(".sj-narrative");if(narrative){narrative.tabIndex=0;narrative.setAttribute("role","button");narrative.title="阅读对应原文";narrative.onclick=()=>this.run(()=>this.source(c,r));narrative.onkeydown=e=>{if(e.key==="Enter")this.run(()=>this.source(c,r));};}
     p.append(c);
   }
   async source(p, r) {
+    p.querySelector("[data-source-reader]")?.remove();
     const source = await this.j.readSource(r);
     if (!source) {
       p.append(E("p", "原文不可用：导入历史或来源已删除。"));
       return;
     }
     const d = E("details");
-    d.open = true;
+    d.open = true;d.dataset.sourceReader="1";
     d.append(
       E(
         "summary",
@@ -479,7 +501,7 @@ export class JournalUI {
       ),
       E("pre", source.raw),
     );
-    this.button(d, "跳转正文", async () => {
+    if(!this.isReadonly())this.button(d, "跳转正文", async () => {
       await this.j.refresh();
       const now = this.j.src.find((x) => x.id === r.sourceId);
       if (!now) throw Error("原楼层已删除");
@@ -491,7 +513,7 @@ export class JournalUI {
       this.root.close();
       target.scrollIntoView({ block: "center", behavior: "smooth" });
     });
-    if (source.owned)
+    if (source.owned&&!this.isReadonly())
       this.button(d, "恢复此楼层显示", async () => {
         await this.j.restoreSource(source.id);
         const target = document.querySelector(
@@ -659,175 +681,7 @@ export class JournalUI {
     this.button(d, "取消", () => d.remove());
     p.append(d);
   }
-  tasks(p) {
-    summaryConfiguration(this, p);
-    const db = this.j.db,
-      j = this.j;
-    const from = this.field(p, "起始楼层", 0, "number"),
-      to = this.field(p, "结束楼层", Math.max(0, j.src.length - 1), "number");
-    p.append(
-      E(
-        "p",
-        `待摘要 ${M.pending(db, j.src).length} 楼 · ${j.busy ? "正在处理" : "没有运行中任务"} · 提取失败不会自动调用 API`,
-      ),
-    );
-    this.button(p, "提取已有摘要（不调用 API）", () =>
-      j.extractRange(+from.value, +to.value),
-    );
-    this.button(p, "多楼独立批量生成（调用 API）", () =>
-      j.batch(+from.value, +to.value),
-    );
-    this.button(p, "逐楼生成 / 补齐失败（调用 API）", () =>
-      j.batch(+from.value, +to.value, true),
-    );
-    this.button(p, "应用自动隐藏规则（不调用 API）", async () => {
-      await j.save();
-      await j.hide();
-    });
-    this.button(p, "恢复全部插件隐藏（保留原有手动隐藏）", () =>
-      j.restoreAllHidden(),
-    );
-    const estimate = E("p");
-    const updateEstimate = () => {
-      const count = M.pending(db, j.src, +from.value, +to.value).length;
-      estimate.textContent =
-        "选定范围待处理 " +
-        count +
-        " 楼，预计至少 " +
-        Math.ceil(count / Math.max(1, db.settings.batch)) +
-        " 次多楼请求；输入较长时会缩小批次。";
-    };
-    from.addEventListener("input", updateEstimate);
-    to.addEventListener("input", updateEstimate);
-    updateEstimate();
-    p.append(estimate);
-    this.button(p, "批量重做已有摘要草稿（调用 API）", () =>
-      j.batch(+from.value, +to.value, false, true),
-    );
-    this.button(p, "停止后续请求", () => {
-      j.stopped = true;
-    });
-    for (const t of db.tasks) {
-      const d = E("details");
-      d.append(
-        E(
-          "summary",
-          `${t.status} · ${t.done.length}/${t.targets.length} · 失败 ${t.failed.length}`,
-        ),
-        E("pre", JSON.stringify(t.failed, null, 2)),
-        E("pre", t.raw),
-      );
-      if (t.status !== "done") {
-        this.button(d, "继续此任务（使用原提示词）", () => j.resumeTask(t.id));
-        this.button(d, "失败项改为逐楼重试", () => j.resumeTask(t.id, true));
-      }
-      for (const draft of (t.drafts ?? [])
-        .filter((d) => !d.accepted)
-        .slice(0, 50)) {
-        const card = E("section");
-        card.append(E("p", draft.text));
-        this.button(
-          card,
-          draft.manual ? "采用草稿，替换人工版本并保护" : "采用这条重做草稿",
-          () => j.adoptSummaryDraft(t.id, draft.sourceId),
-        );
-        d.append(card);
-      }
-      p.append(d);
-    }
-    this.button(p, "按剧情年月整理总结草稿（调用 API）", async () => {
-      const now = M.currentStoryDate(db, j.src),
-        monthNumber = (v) =>
-          Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7) || 1);
-      const periods = [
-        ...new Set(
-          db.records
-            .filter(
-              (r) =>
-                r.valid &&
-                r.date.value.length >= 7 &&
-                !r.date.conflict &&
-                !r.date.anchorInvalid,
-            )
-            .map((r) =>
-              now &&
-              monthNumber(now) - monthNumber(r.date.value) >=
-                db.settings.yearAge
-                ? r.date.value.slice(0, 4)
-                : r.date.value.slice(0, 7),
-            ),
-        ),
-      ].sort();
-      for (const value of periods) {
-        const old = db.archives.find((a) => a.period === value);
-        if (old?.manual || old?.protected) continue;
-        const draft = await j.archive(value);
-        db.archiveDrafts ??= [];
-        db.archiveDrafts = db.archiveDrafts
-          .filter((x) => x.id !== draft.id)
-          .slice(-19);
-        db.archiveDrafts.push(draft);
-        await j.save();
-        this.render();
-      }
-      if (!periods.length)
-        throw Error("尚无可按年月整理的可靠剧情日期，请先生成摘要并核对日期");
-    });
-    const period = this.field(p, "单独整理某月或某年（可选）", "");
-    this.button(p, "生成归档草稿（调用 API）", async () => {
-      if (!/^\d{4}(-\d{2})?$/.test(period.value))
-        throw Error("请填写月份或年份");
-      const a = await j.archive(period.value);
-      db.archiveDrafts ??= [];
-      db.archiveDrafts = db.archiveDrafts
-        .filter((x) => x.id !== a.id)
-        .slice(-19);
-      db.archiveDrafts.push(a);
-      await j.save();
-      this.render();
-    });
-    for (const draft of db.archiveDrafts ?? []) {
-      const box = E("section");
-      box.append(E("h3", draft.period));
-      this.draft(box, draft.text, () => j.adoptArchive(draft));
-      this.button(box, "丢弃这份总结草稿", () =>
-        j.change(() => {
-          db.archiveDrafts = db.archiveDrafts.filter((x) => x.id !== draft.id);
-        }, "丢弃总结草稿"),
-      );
-      p.append(box);
-    }
-    const now = this.field(
-      p,
-      "代谢预览：当前剧情年月",
-      M.currentStoryDate(db, j.src).slice(0, 7),
-    );
-    this.button(p, "预览意义驱动代谢", () => {
-      if (!/^\d{4}-\d{2}$/.test(now.value)) throw Error("请输入当前剧情年月");
-      const plan = M.metabolism(db, now.value);
-      const d = E("section");
-      for (const item of plan) {
-        const record = db.records.find((r) => r.id === item.id);
-        d.append(
-          E(
-            "p",
-            "第 " +
-              record.index +
-              " 楼：" +
-              { keep: "保留", compress: "由归档承接", retire: "退出普通细节" }[
-                item.action
-              ] +
-              " · " +
-              item.reason,
-          ),
-        );
-      }
-      this.button(d, "采用以上代谢结果", () =>
-        j.change((db) => M.retire(db, plan), "代谢"),
-      );
-      p.append(d);
-    });
-  }
+  tasks(p){taskView(this,p);}
   anniversary(p) {
     const db = this.j.db;
     const editor = (a, seed = {}) => {
@@ -895,13 +749,12 @@ export class JournalUI {
       );
       p.append(f);
     };
+    if(this.isReadonly())return;
     this.button(p, "新增重要日期", () => editor());
     if (this.anniversarySeed) editor(null, this.anniversarySeed);
     for (const a of db.anniversaries) {
       const d = E("article");
-      d.append(
-        E("h3", `${a.name} · ${a.date}${a.valid ? "" : " · 来源待核对"}`),
-      );
+      d.append(E("small",a.name+" · "+a.date));
       this.button(d, "编辑", () => editor(a));
       this.button(d, "删除", () =>
         this.j.change(
@@ -945,9 +798,7 @@ export class JournalUI {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   transfer(p) {
-    p.append(
-      E("pre", JSON.stringify(M.health(this.j.db, this.j.src), null, 2)),
-    );
+
     p.append(
       E(
         "p",
@@ -957,31 +808,6 @@ export class JournalUI {
     this.button(p, "导出当前有效手账", () =>
       this.download("story-journal.json", M.exportBook(this.j.db)),
     );
-    const world = this.field(
-      p,
-      "同步至 User 世界书名称（禁用的专属备份条目）",
-      this.j.db.worldMirrorName ?? "",
-    );
-    this.button(p, "同步世界书备份", async () => {
-      await mirrorWorld(this.j, world.value);
-    });
-    this.button(p, "移除手账注释区域（保留其他文字）", () =>
-      removeNote(this.j),
-    );
-    this.button(p, "核验世界书备份并预览恢复", async () => {
-      const entries = await worldBackup(this.j, world.value);
-      if (!entries.length) throw Error("没有手账专属备份条目");
-      for (const item of entries) {
-        const section = E("section");
-        section.append(
-          E("p", item.name + " · " + item.pack.records.length + " 条往期记录"),
-        );
-        this.button(section, "追加恢复此备份", () =>
-          this.j.change((db) => M.importBook(db, item.pack), "恢复世界书备份"),
-        );
-        p.append(section);
-      }
-    });
     const file = this.field(p, "选择手账 JSON", "", "file");
     file.accept = ".json";
     this.button(p, "核验导入文件", async () => {

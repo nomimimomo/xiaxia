@@ -1,0 +1,13 @@
+import {pending,currentStoryDate,anniversaryNear} from './model.js';
+import {holidaysOn} from './important-dates.js';
+export function reminderItems(j){
+  const s=j.db.settings,items=[],now=currentStoryDate(j.db,j.src);
+  if(s.reminderManual!==false&&s.summaryMode!=='auto'){const n=pending(j.db,j.src).length;if(n>=Math.max(1,s.remind??5))items.push({key:'manual:'+Math.floor(n/5),text:`有 ${n} 楼剧情待整理，可到「整理」生成摘要。`,view:'tasks'});}
+  if(s.reminderContext!==false&&(j.preview?.omitted?.some(x=>/预算|长度/.test(x.reason))||(j.preview?.capacity&&j.preview.tokens>=j.preview.capacity.availableForMemory*.85&&j.preview.tokens>0)))items.push({key:'context:'+Math.floor((j.preview?.tokens??0)/1000),text:'历史记忆较多，建议整理成总结。',view:'tasks'});
+  if(s.reminderDates!==false&&now.length===10){
+    const names=j.db.anniversaries.filter(a=>a.valid&&anniversaryNear(a,now,7)).map(a=>a.name);
+    for(let i=0;i<=7;i++){const dt=new Date(now+'T12:00:00Z');dt.setUTCDate(dt.getUTCDate()+i);for(const name of holidaysOn(dt.toISOString().slice(0,10)))names.push(name);}
+    if(names.length)items.push({key:'dates:'+now,text:'临近的重要日子：'+[...new Set(names)].join('、'),view:'handbook'});
+  }
+  return items;
+}

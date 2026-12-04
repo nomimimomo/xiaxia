@@ -1,3 +1,4 @@
+import {contextPlan} from "./auto-context.js";
 import { KEY, chooseLayers } from "./model.js";
 
 export async function handoff(j, chat, contextSize, type) {
@@ -31,12 +32,7 @@ export async function handoff(j, chat, contextSize, type) {
       }
     for (const source of j.src)
       if (source.owned && source.system) available.add(source.id);
-    const plan = await chooseLayers(
-      j.db,
-      j.src,
-      (t) => c.getTokenCountAsync(t),
-      available,
-    );
+    const plan = await contextPlan(j,available);
     if (j.epoch !== epoch || j.identity() !== j.owner) return;
     if (canReplace && plan.sourceIds.length && !c.symbols?.ignore)
       throw Error("当前酒馆缺少请求副本忽略标记，未进行替换");

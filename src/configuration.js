@@ -383,8 +383,6 @@ export function configuration(ui, p) {
   ])
     more[key] = ui.field(advanced, label, s[key], "number");
   for (const [key, label] of [
-    ["autoHide", "保存核验后自动隐藏旧正文"],
-    ["autoMetabolism", "有归档承接后自动清理普通旧细节"],
     ["injectFloors", "提供近期摘要"],
     ["injectMonths", "提供月份总结"],
     ["injectYears", "提供年份总结"],

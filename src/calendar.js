@@ -1,3 +1,4 @@
+import {sourceDates} from "./new-date.js";
 import { datesOn, holidaysOn } from "./important-dates.js";
 const el = (tag, text) => {
   const n = document.createElement(tag);
@@ -7,12 +8,13 @@ const el = (tag, text) => {
 export function calendar(ui, parent) {
   const records = ui.j.db.records.filter((r) => r.valid);
   const dated = records.filter((r) => /^\d{4}-\d{2}/.test(r.date.value));
+  const rawLatest=sourceDates(ui.j.db,ui.j.src).filter(x=>x.date.value.length>=7&&!x.date.conflict&&!x.date.anchorInvalid).at(-1)?.date.value.slice(0,7)??"";
   const latest =
     dated
       .slice()
       .sort((a, b) => b.index - a.index)[0]
-      ?.date.value.slice(0, 7) ?? "";
-  if (ui.calendarMonth === undefined) ui.calendarMonth = latest;
+      ?.date.value.slice(0, 7) || rawLatest;
+  if (ui.calendarMonth === undefined || !ui.calendarMonth) ui.calendarMonth = latest;
   const box = el("section");
   box.className = "sj-calendar";
   box.dataset.collapsed = String(!!ui.calendarCollapsed);

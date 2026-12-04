@@ -1,0 +1,18 @@
+// Reading order is independent of the model's context selection.
+export function memoryRows(db) {
+  const archives=db.archives.filter(a=>a.valid);
+  const top=archives.filter(a=>!archives.some(parent=>parent!==a&&parent.period.length<a.period.length&&a.period.startsWith(parent.period)&&a.sources.every(s=>parent.sources.some(p=>p.id===s.id&&p.revision===s.revision))));
+  const covered=new Set(top.flatMap(a=>a.sources.map(s=>s.id)));
+  const protectedSources=new Set([
+    ...db.events.filter(e=>e.valid&&(e.protected||e.importance>=3)).flatMap(e=>e.sources),
+    ...db.anniversaries.filter(a=>a.valid).flatMap(a=>a.sources??[])
+  ]);
+  const records=db.records.filter(r=>r.valid&&(!covered.has(r.id)||r.manual||r.protected||protectedSources.has(r.id)));
+  const indexOf=a=>Math.max(-1,...a.sources.map(s=>db.records.find(r=>r.id===s.id)?.index??-1));
+  return [...top.map(a=>({kind:'archive',value:a,index:indexOf(a),date:a.period})),...records.map(r=>({kind:'record',value:r,index:r.imported?-1:r.index,date:r.date.value}))].sort((a,b)=>b.index-a.index||b.date.localeCompare(a.date));
+}
+export function searchMemories(db,query) {
+  const term=query.trim().toLocaleLowerCase();if(!term)return [];
+  const linked=new Set(db.events.filter(e=>e.valid&&[e.title,e.text,e.keywords].join(' ').toLocaleLowerCase().includes(term)).flatMap(e=>e.sources));
+  return [...db.records.filter(r=>r.valid&&([r.text,r.date.value].join(' ').toLocaleLowerCase().includes(term)||linked.has(r.id))).map(r=>({kind:'record',value:r,index:r.index,date:r.date.value})),...db.archives.filter(a=>a.valid&&[a.text,a.period].join(' ').toLocaleLowerCase().includes(term)).map(a=>({kind:'archive',value:a,index:-1,date:a.period}))].sort((a,b)=>b.index-a.index||b.date.localeCompare(a.date));
+}

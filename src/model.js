@@ -1,3 +1,4 @@
+import {detectStoryDate} from "./new-date.js";
 import { mergeBook, validateBook } from "./transfer.js";
 import { randomId, digest } from "./crypto.js";
 import { recognizeDate } from "./time.js";
@@ -20,14 +21,13 @@ export const defaults = {
   injectEvents: true,
   anniversaryDays: 7,
   injectMode: "slot",
-  autoHide: false,
+  autoHide: true,
   autoExtract: true,
   summaryMode: "extract",
   displayCount: 30,
   deliveryMode: "independent",
   archivePromptIds: [],
   promptOverrides: {},
-  autoMetabolism: false,
   timeAnchor: "",
   timeTag: "",
   timePattern: "",
@@ -262,7 +262,7 @@ export function upsert(db, s, text, extra = {}) {
     )
     .sort((a, b) => b.index - a.index)[0];
   const anchor = previous?.date.value ?? db.settings.timeAnchor ?? "";
-  let date = dateInfo(s.raw, anchor);
+  let date = detectStoryDate(s.raw,text,anchor);
   if (date.inferred) {
     if (
       /计划|打算|希望|愿望|承诺|约定/.test(s.raw) &&

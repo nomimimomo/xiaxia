@@ -48,9 +48,7 @@ const sync = () => {
         await journal.hide();
         await journal.inject();
       }
-      const now = currentStoryDate(journal.db, journal.src);
-      if (journal.db.settings.autoMetabolism && now)
-        await journal.metabolize(now, true);
+
       ui.notifyDates();
       if (ui.root.open) ui.render();
     } catch (e) {

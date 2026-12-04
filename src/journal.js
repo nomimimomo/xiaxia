@@ -50,6 +50,8 @@ export class Journal {
     if (previousSettings.summaryMode === undefined)
       this.db.settings.summaryMode =
         previousSettings.autoExtract === false ? "manual" : "extract";
+    if(!this.db.settings.summaryHidePolicy){this.db.settings.autoHide=true;this.db.settings.summaryHidePolicy=1;}
+    delete this.db.settings.autoMetabolism;
     delete this.db.settings.panelWidth;
     delete this.db.settings.panelHeight;
     this.db.owner = this.owner;

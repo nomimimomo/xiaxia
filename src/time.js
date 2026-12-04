@@ -24,7 +24,7 @@ function numeral(raw) {
   return digits.indexOf(raw);
 }
 export function recognizeDate(text, anchor = "") {
-  text = String(text ?? "");
+  text = String(text ?? "").replace(/[０-９]/g,c=>String(c.charCodeAt(0)-65296)).replace(/(\d{4})\s*年\s*/g,"$1年").replace(/(\d{1,2})\s*月\s*/g,"$1月");
   // Match full ISO dates before year-only candidates; month precision has no
   // requirement for a trailing separator, unlike the earlier implementation.
   const regex =
@@ -47,10 +47,10 @@ export function recognizeDate(text, anchor = "") {
   }
   if (candidates.length)
     return {
-      ...candidates[0],
+      ...candidates.slice().sort((a,b)=>b.value.length-a.value.length)[0],
       candidates,
       conflict:
-        new Set(candidates.map((x) => x.value + (x.season ?? ""))).size > 1,
+        candidates.some(a=>candidates.some(b=>!(a.value.startsWith(b.value)||b.value.startsWith(a.value))||(a.season&&b.season&&a.season!==b.season))),
     };
   if (!validDate(anchor)) return unknownDate();
   const yearRel = text.match(/([一二两三四五六七八九十\d]+)年([前后])/);

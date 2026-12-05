@@ -4,7 +4,7 @@ import {organize,consolidate} from './organize.js';
 const E=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
 const details=(p,title)=>{const d=E('details');d.append(E('summary',title));p.append(d);return d;};
 export function taskView(ui,p){
-  const j=ui.j,db=j.db;const prefs=details(p,'摘要方式与显示');summaryConfiguration(ui,prefs);
+  const j=ui.j,db=j.db;const prefs=details(p,'摘要方式');summaryConfiguration(ui,prefs);
   p.append(E('p',`待整理 ${M.pending(db,j.src).length} 楼${j.busy?' · 正在整理':''}`));
   p.append(E('small',db.settings.summaryMode==='extract'?'整理摘要会读取正文已有摘要，不调用模型；整理成总结会调用所选连接。':'整理摘要和总结会调用所选连接。已有摘要不会自动重做。'));
   const actions=E('div');actions.className='sj-primary-actions';p.append(actions);

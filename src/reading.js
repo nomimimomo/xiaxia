@@ -8,7 +8,7 @@ export function memoryRows(db) {
     ...db.anniversaries.filter(a=>a.valid).flatMap(a=>a.sources??[])
   ]);
   const records=db.records.filter(r=>r.valid&&(!covered.has(r.id)||r.manual||r.protected||protectedSources.has(r.id)));
-  const indexOf=a=>Math.max(-1,...a.sources.map(s=>db.records.find(r=>r.id===s.id)?.index??-1));
+  const indexOf=a=>Math.max(-1,...a.sources.map(s=>((r)=>r&&!r.imported?r.index:-1)(db.records.find(r=>r.id===s.id))));
   return [...top.map(a=>({kind:'archive',value:a,index:indexOf(a),date:a.period})),...records.map(r=>({kind:'record',value:r,index:r.imported?-1:r.index,date:r.date.value}))].sort((a,b)=>b.index-a.index||b.date.localeCompare(a.date));
 }
 export function searchMemories(db,query) {

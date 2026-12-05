@@ -209,7 +209,7 @@ export class JournalUI {
     if(rows.length)this.rows(p,rows);else{p.append(E('p','这本存档还没有整理过记忆，可在「手账」按日期重温原文。','sj-empty'));if(!this.isReadonly())this.button(p,'开始整理',()=>{this.view='tasks';});}
   }
   handbook(p){
-    const db=this.j.db;calendar(this,p);
+    const db=this.j.db;const profiles=growthProfiles(db,this.j.src,this.j.context());this.growthProfiles=profiles;calendar(this,p);
     const reading=E('section',undefined,'sj-day-memories');p.append(reading);
     if(this.calendarFilter){reading.append(E('h2',this.calendarDay||(this.calendarFilter==='unknown'?'日期待确认':this.calendarFilter)));
       const rows=db.records.filter(r=>r.valid&&calendarMatch(this,r)).sort((a,b)=>b.index-a.index);for(const rec of rows)this.record(reading,rec);
@@ -218,118 +218,11 @@ export class JournalUI {
     const search=E('section');search.append(E('h2','搜索记忆'));const input=this.field(search,'人物、地点、物品或经历',this.query);this.button(search,'搜索',()=>{this.query=input.value;this.render();});p.append(search);
     if(this.query){const found=E('div');p.append(found);const result=searchMemories(db,this.query);found.append(E('small',result.length+' 条相关记忆'));this.rows(found,result);}
     const dates=E('section');dates.id='sj-important-dates';dates.append(E('h2','重要日期'));p.append(dates);
-    const now=M.currentStoryDate(db,this.j.src);const countdowns=countdownDates(db,now);
+    const now=M.currentStoryDate(db,this.j.src);const countdowns=countdownDates(db,now,{profiles});
     for(const a of countdowns.slice(0,12)){const item=E('article',undefined,'sj-date-row');item.append(E('strong',a.name),E('span',a.label??(a.daysLeft===null?'剧情日期待确认':a.daysLeft===0?'就在今天':a.daysLeft>0?'离'+a.name+'还有'+a.daysLeft+'天':'已经过去'+Math.abs(a.daysLeft)+'天')));dates.append(item);}
     this.anniversary(dates);
-    const profiles=growthProfiles(db,this.j.src,this.j.context());if(profiles.length){const growth=E('details');growth.append(E('summary','人物与成长'));for(const profile of profiles){growth.append(E('p',profile.name+' · '+(profile.currentAge===null?'年龄待确认':profile.currentAge+' 岁')));for(const change of profile.changes??[])growth.append(E('small',typeof change==='string'?change:change.text??change.label??''));}p.append(growth);}
+    if(profiles.length){const growth=E('details');growth.append(E('summary','人物与成长'));for(const profile of profiles){growth.append(E('p',profile.name+' · '+(profile.currentAge===null?'年龄待确认':profile.currentAge+' 岁')));for(const change of profile.changes??[])growth.append(E('small',typeof change==='string'?change:change.text??change.label??''));}p.append(growth);}
     if(!this.isReadonly()){const candidates=importantCandidates(db);if(candidates.length){const d=E('details');d.append(E('summary',candidates.length+' 条重要日期线索待确认'));for(const candidate of candidates){d.append(E('p',candidate.date.value+' · '+candidate.text));this.button(d,'收录这条日期',()=>this.seedImportant(candidate));}p.append(d);}}
-  }
-  timeline(p) {
-    const db = this.j.db;
-    calendar(this, p);
-    if (this.calendarDay) {
-      const names = [
-        ...datesOn(db, this.calendarDay).map((a) => a.name),
-        ...holidaysOn(this.calendarDay),
-      ];
-      if (names.length) p.append(E("aside", names.join(" · ")));
-    }
-    const candidates = importantCandidates(db);
-    if (candidates.length) {
-      const notice = E("details");
-      notice.append(
-        E(
-          "summary",
-          candidates.length + " 条剧情可能值得记为重要日期，是否收录？",
-        ),
-      );
-      for (const r of candidates.slice(0, 10)) {
-        const row = E("article");
-        row.append(E("p", r.date.value + " · " + r.text));
-        this.button(row, "加入重要日期", () => this.seedImportant(r));
-        this.button(row, "不再询问这条", () =>
-          this.j.change(() => {
-            db.settings.dismissedDates ??= [];
-            db.settings.dismissedDates.push(r.id);
-          }, "略过日期候选"),
-        );
-        notice.append(row);
-      }
-      p.append(notice);
-    }
-    if (!this.calendarFilter) {
-      p.append(E("h2", "尚未归档的剧情"));
-      const rows = unarchivedRecords(db);
-      for (const r of rows.slice(-this.limit)) this.record(p, r);
-      if (rows.length > this.limit)
-        this.button(p, "多看一些摘要", () => {
-          this.limit += 80;
-        });
-      if (!rows.length)
-        p.append(E("p", "暂无未归档摘要，可到「整理」提取或生成。"));
-    } else {
-      p.append(E("h2", this.calendarDay || (this.calendarFilter==="unknown"?"日期待确认":this.calendarFilter)));
-      const rows = db.records
-        .filter((r) => r.valid && calendarMatch(this, r))
-        .sort((a, b) => a.index - b.index);
-      for (const r of rows.slice(0, this.limit)) this.record(p, r);
-      if (rows.length > this.limit)
-        this.button(p, "继续翻阅", () => {
-          this.limit += 80;
-        });
-    }
-    const archives = db.archives
-      .filter(
-        (a) =>
-          a.valid &&
-          (!this.calendarFilter ||
-            a.period.startsWith(this.calendarMonth?.slice(0, 4) ?? "")),
-      )
-      .sort((a, b) => a.period.localeCompare(b.period));
-    if (archives.length) {
-      const d = E("details");
-      d.open = !!this.calendarFilter;
-      d.append(E("summary", "按月与按年整理的往事"));
-      for (const a of archives) {
-        d.append(E("h3", a.period));
-        this.archiveCard(d, a.period);
-      }
-      p.append(d);
-    }
-  }
-  search(p) {
-    const input = this.field(p, "查找剧情、日期、人物或物品", this.query);
-    this.button(p, "查找", () => {
-      this.query = input.value;
-      this.render();
-    });
-    const matches = this.j.db.records
-      .filter(
-        (r) =>
-          r.valid &&
-          (r.text.includes(this.query) ||
-            r.date.value.includes(this.query) ||
-            this.j.db.events.some(
-              (e) =>
-                e.sources.includes(r.id) &&
-                (e.title + e.text + e.keywords).includes(this.query),
-            )),
-      )
-      .sort((a, b) => a.index - b.index);
-    for (const r of matches.slice(0, this.limit)) this.record(p, r);
-    for (const a of this.j.db.archives.filter(
-      (a) =>
-        a.valid &&
-        (a.text.includes(this.query) || a.period.includes(this.query)),
-    )) {
-      p.append(E("h3", a.period));
-      this.archiveCard(p, a.period);
-    }
-    if (matches.length > this.limit)
-      this.button(p, "继续查阅", () => {
-        this.limit += 80;
-      });
-    this.button(p, "撤销上次编辑", () => this.j.undo());
   }
   seedImportant(record, event) {
     this.anniversarySeed = {
@@ -521,7 +414,7 @@ export class JournalUI {
         );
         target?.setAttribute("is_system", "false");
       });
-    p.append(d);
+    p.append(d);d.scrollIntoView({block:"nearest"});
   }
   eventEditor(p, r, e) {
     const form = E("section");
@@ -682,107 +575,16 @@ export class JournalUI {
     p.append(d);
   }
   tasks(p){taskView(this,p);}
-  anniversary(p) {
-    const db = this.j.db;
-    const editor = (a, seed = {}) => {
-      const f = E("section");
-      const name = this.field(f, "名称", a?.name ?? seed.name ?? ""),
-        date = this.field(
-          f,
-          "日期（保留实际精度）",
-          a?.date ?? seed.date ?? "",
-        ),
-        people = this.field(f, "相关人物", a?.people ?? ""),
-        source = this.field(
-          f,
-          "来源楼层",
-          a?.sources
-            ?.map((id) => this.j.db.records.find((r) => r.id === id))
-            .filter((r) => r && !r.imported)
-            .map((r) => r.index)
-            .join(",") ??
-            seed.source ??
-            "",
-        ),
-        event = this.select(
-          f,
-          "关联事件",
-          a?.eventId ?? seed.eventId ?? this.anniversaryEvent ?? "",
-          [["", "无"], ...db.events.map((e) => [e.id, e.title])],
-        ),
-        repeat = this.select(f, "重复方式", a?.repeat ?? "year", [
-          ["year", "每年"],
-          ["once", "一次"],
-        ]);
-      this.button(f, "保存重要日期", () =>
-        this.j.change(() => {
-          if (!name.value.trim() || !validDate(date.value))
-            throw Error("请填写名称和合法日期，保留实际精度");
-          const x = {
-            id: a?.id ?? M.uid(),
-            name: name.value,
-            date: date.value,
-            precision: M.dateInfo(date.value).precision,
-            people: people.value,
-            source: source.value,
-            sources: source.value
-              .split(",")
-              .map((x) => x.trim())
-              .filter(Boolean)
-              .map((x) => {
-                const r = db.records.find(
-                  (r) => r.valid && r.index === Number(x) && !r.imported,
-                );
-                if (!r) throw Error("来源楼层无效：" + x);
-                return r.id;
-              })
-              .concat(a?.sources ?? seed.sources ?? [])
-              .filter((id, i, all) => all.indexOf(id) === i),
-            eventId: event.value,
-            repeat: repeat.value,
-            valid: true,
-          };
-          if (a) Object.assign(a, x);
-          else db.anniversaries.push(x);
-          this.anniversarySeed = null;
-        }),
-      );
-      p.append(f);
+  anniversary(p){
+    if(this.isReadonly())return;const db=this.j.db;
+    const editor=(a,seed={})=>{const form=E('section');form.dataset.recordId=a?.id??'important-date';
+      const name=this.field(form,'名称',a?.name??seed.name??''),date=this.field(form,'日期',a?.date??seed.date??''),repeat=this.select(form,'重复',a?.repeat??'year',[['once','仅一次'],['year','每年']]);
+      const events=this.select(form,'关联事件',a?.eventId??seed.eventId??'',[['','不指定'],...db.events.filter(x=>x.valid).map(x=>[x.id,x.title])]);
+      this.button(form,'保存重要日期',()=>this.j.change(()=>{if(!name.value.trim()||!validDate(date.value))throw Error('请填写名称和有效日期');const event=db.events.find(e=>e.id===events.value);const item={id:a?.id??M.uid(),name:name.value.trim(),date:date.value,precision:M.dateInfo(date.value).precision,repeat:repeat.value,eventId:events.value,sources:[...new Set([...(a?.sources??seed.sources??[]),...(event?.sources??[])])],valid:true};if(a)Object.assign(a,item);else db.anniversaries.push(item);this.anniversarySeed=null;},'保存重要日期'));
+      this.button(form,'取消',()=>{this.anniversarySeed=null;form.remove();});p.prepend(form);form.scrollIntoView({block:'nearest'});
     };
-    if(this.isReadonly())return;
-    this.button(p, "新增重要日期", () => editor());
-    if (this.anniversarySeed) editor(null, this.anniversarySeed);
-    for (const a of db.anniversaries) {
-      const d = E("article");
-      d.append(E("small",a.name+" · "+a.date));
-      this.button(d, "编辑", () => editor(a));
-      this.button(d, "删除", () =>
-        this.j.change(
-          () =>
-            (db.anniversaries = db.anniversaries.filter((x) => x.id !== a.id)),
-        ),
-      );
-      p.append(d);
-    }
-    this.button(p, "查找候选（不自动采用）", () => {
-      for (const r of db.records.filter(
-        (r) => r.valid && /生日|相识|求婚|结婚|离别|忌日/.test(r.text),
-      )) {
-        p.append(E("p", `${r.date.value || "日期未知"} · ${r.text}`));
-        this.button(p, "确认候选并填写重要日期", () =>
-          editor(null, {
-            name:
-              (r.text.match(/生日|相识|求婚|结婚|离别|忌日/)?.[0] ?? "往事") +
-              "重要日期",
-            date: r.date.value,
-            source: r.imported ? "" : String(r.index),
-            eventId:
-              db.events.find((e) => e.valid && e.sources.includes(r.id))?.id ??
-              "",
-          }),
-        );
-      }
-    });
+    this.button(p,'新增重要日期',()=>editor());if(this.anniversarySeed)editor(null,this.anniversarySeed);
+    if(db.anniversaries.length){const manage=E('details');manage.append(E('summary','管理已记录日期'));for(const item of db.anniversaries){const row=E('div',undefined,'sj-date-row');row.append(E('span',item.name+' · '+item.date));this.button(row,'编辑',()=>editor(item));this.button(row,'删除',()=>this.j.change(()=>{db.anniversaries=db.anniversaries.filter(x=>x.id!==item.id);},'删除重要日期'));manage.append(row);}p.append(manage);}
   }
   download(name, value) {
     const url = URL.createObjectURL(

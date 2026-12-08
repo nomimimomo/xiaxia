@@ -49,7 +49,7 @@ const sync = () => {
     try {
       await journal.refresh();
       if (journal.db.settings.summaryMode === "extract")
-        await journal.extractRange();
+        await journal.extractRange(0, journal.src.length - 1, { silent: true });
       else {
         await journal.save();
         await journal.hide();
@@ -66,6 +66,9 @@ const sync = () => {
 };
 listen("CHAT_CHANGED", async () => {
   clearTimeout(scheduled);
+  completedIds.clear();
+  normalGeneration = false;
+  journal.generation = false;
   await journal.load();
   if (hasActiveChat(getContext())) {
     await journal.inject();

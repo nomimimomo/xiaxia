@@ -20,6 +20,7 @@ export async function runSummaryTask(
     regenerate = false,
   } = {},
 ) {
+  j.assertNotBusy?.();
   if (j.busy || j.generation) throw Error("请先等待当前摘要或正文生成结束");
   await j.refresh();
   const epoch = j.epoch,
@@ -86,6 +87,16 @@ export async function runSummaryTask(
   j.busy = true;
   j.context().deactivateSendButtons?.();
   j.stopped = false;
+  j.setTaskState?.({
+    running: true,
+    kind: "summary",
+    phase: `正在准备整理（0/${task.targets.length}）…`,
+    done: task.done.length,
+    total: task.targets.length,
+    failed: task.failed.length,
+    outcome: "running",
+    message: `正在整理 ${task.targets.length} 楼剧情摘要…`,
+  });
   const fail = (id, reason) => {
     task.failed = task.failed.filter((x) => x.id !== id);
     task.failed.push({ id, reason });
@@ -155,6 +166,16 @@ export async function runSummaryTask(
       }
       if (!group.length) continue;
       assert();
+      j.setTaskState?.({
+        running: true,
+        kind: "summary",
+        phase: `正在请求模型（已完成 ${task.done.length}/${task.targets.length}）…`,
+        done: task.done.length,
+        total: task.targets.length,
+        failed: task.failed.length,
+        outcome: "running",
+        message: `正在处理第 ${group[0].index}${group.length > 1 ? `–${group.at(-1).index}` : ""} 楼…`,
+      });
       try {
         const raw = await j.request(input, s);
         assert();
@@ -224,6 +245,12 @@ export async function runSummaryTask(
         log(j.db, "摘要", e.message);
       }
       assert();
+      j.setTaskState?.({
+        phase: `正在保存并核验（${task.done.length}/${task.targets.length}）…`,
+        done: task.done.length,
+        total: task.targets.length,
+        failed: task.failed.length,
+      });
       await j.save();
       await j.hide();
       j.onUpdate?.();
@@ -235,11 +262,50 @@ export async function runSummaryTask(
         : "done";
     await j.save();
     await j.inject();
+    const failSummary = task.failed.length
+      ? [...new Set(task.failed.map((f) => f.reason))].join("；")
+      : "";
+    j.setTaskState?.({
+      running: false,
+      kind: "summary",
+      phase: "",
+      done: task.done.length,
+      total: task.targets.length,
+      failed: task.failed.length,
+      outcome:
+        task.status === "done"
+          ? "success"
+          : task.status === "stopped"
+            ? "stopped"
+            : task.done.length > 0
+              ? "partial"
+              : "error",
+      message:
+        task.status === "done"
+          ? task.regenerate
+            ? `重做完成：已生成 ${task.done.length} 份摘要草稿，请在下方审阅采用。`
+            : `整理完成：成功生成并保存 ${task.done.length} 楼摘要。`
+          : task.status === "stopped"
+            ? `已停止整理：本次已完成 ${task.done.length}/${task.targets.length} 楼，可随时继续。`
+            : `整理结束：成功 ${task.done.length} 楼，失败 ${task.failed.length} 楼（${failSummary || "请查看任务详情"}）。`,
+    });
   } catch (e) {
-    if (epoch === j.epoch && owner === j.owner) task.status = "interrupted";
+    if (epoch === j.epoch && owner === j.owner) {
+      task.status = "interrupted";
+      j.setTaskState?.({
+        running: false,
+        kind: "summary",
+        phase: "",
+        done: task.done.length,
+        total: task.targets.length,
+        failed: task.failed.length,
+        outcome: "error",
+        message: "整理中断：" + e.message,
+      });
+    }
     throw e;
   } finally {
-    j.busy = false;
+    if (j.epoch === epoch) j.busy = false;
     if (j.epoch === epoch && !j.generation) j.context().activateSendButtons?.();
     j.onUpdate?.();
   }

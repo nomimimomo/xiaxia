@@ -28,17 +28,64 @@ export function taskView(ui, p) {
   );
 
   const actions = E("div", undefined, "sj-primary-actions");
+  const locked = j.busy || j.generation;
   ui.button(actions, "整理摘要", () => organize(j, 0, j.src.length - 1)).disabled =
-    j.busy || !j.src.length;
+    locked || !j.src.length;
   ui.button(actions, "整理成总结", () => consolidate(j)).disabled =
-    j.busy || !db.records.some((r) => r.valid);
+    locked || !db.records.some((r) => r.valid);
   summarySection.append(actions);
 
-  if (j.busy) {
-    const stopBtn = ui.button(summarySection, "停止整理", () => {
+  const ts = j.taskState;
+  if (j.generation && !j.busy) {
+    const genBox = E("div", undefined, "sj-task-status");
+    genBox.dataset.outcome = "running";
+    genBox.append(
+      E("p", "当前检测到酒馆正文正在生成中，整理按钮已暂停。若正文已结束但按钮仍被锁定，可点击下方解除等待状态。"),
+    );
+    ui.button(genBox, "解除等待状态", () => j.forceUnlockTask());
+    summarySection.append(genBox);
+  } else if (ts && ts.outcome !== "idle" && ts.message) {
+    const statusBox = E("div", undefined, "sj-task-status");
+    statusBox.dataset.outcome = ts.outcome;
+    const title =
+      ts.outcome === "running"
+        ? ts.phase || "正在执行整理…"
+        : ts.outcome === "success"
+          ? "整理已完成"
+          : ts.outcome === "partial"
+            ? "部分完成"
+            : ts.outcome === "empty"
+              ? "本次未新增摘要"
+              : ts.outcome === "stopped"
+                ? "任务已停止"
+                : "整理遇到问题";
+    statusBox.append(E("strong", title), E("p", ts.message));
+    const ctrlRow = E("div", undefined, "sj-inline-row");
+    if (j.busy) {
+      const stopBtn = ui.button(ctrlRow, "停止整理", () => {
+        j.stopped = true;
+        j.setTaskState({
+          phase: "正在停止，等待当前请求结束…",
+          message: "已发出停止指令；若连接长时间无响应，可点击「强制解除锁定」。",
+        });
+      });
+      stopBtn.className = "sj-btn-accent";
+      if (j.stopped) {
+        ui.button(ctrlRow, "强制解除锁定", () => j.forceUnlockTask());
+      }
+    } else {
+      ui.button(ctrlRow, "知道了", () => j.clearTaskFeedback());
+    }
+    statusBox.append(ctrlRow);
+    summarySection.append(statusBox);
+  } else if (j.busy) {
+    const stopRow = E("div", undefined, "sj-inline-row");
+    const stopBtn = ui.button(stopRow, "停止整理", () => {
       j.stopped = true;
     });
     stopBtn.className = "sj-btn-accent";
+    ui.button(stopRow, "强制解除锁定", () => j.forceUnlockTask());
+    summarySection.append(stopRow);
   }
   p.append(summarySection);
 

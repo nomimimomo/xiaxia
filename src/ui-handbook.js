@@ -1,8 +1,12 @@
 import * as M from "./model.js";
 import { formatDateLabel, validDate } from "./time.js";
-import { sourceDates } from "./new-date.js";
+import { sourceDates, isUserInputSource } from "./new-date.js";
 import { searchMemories } from "./reading.js";
-import { growthProfiles, saveGrowthCorrection } from "./growth.js";
+import {
+  growthProfiles,
+  saveGrowthCorrection,
+  extractCardImportantDates,
+} from "./growth.js";
 import { countdownDates, importantCandidates } from "./important-dates.js";
 import { calendar, calendarMatch } from "./calendar.js";
 import { E, disclosure } from "./ui-dom.js";
@@ -29,8 +33,15 @@ export function renderHandbook(ui, parent) {
         : formatDateLabel(ui.calendarFilter));
     reading.append(E("h2", heading));
 
+    const srcById = new Map((ui.j.src ?? []).map((s) => [s.id, s]));
+    const isUndatedView = ui.calendarFilter === "undated";
     const matchedRecords = (db.records ?? [])
-      .filter((r) => r.valid && calendarMatch(ui, r))
+      .filter((r) => {
+        if (!r.valid || !calendarMatch(ui, r)) return false;
+        if (isUndatedView && !r.imported && isUserInputSource(srcById.get(r.sourceId)))
+          return false;
+        return true;
+      })
       .sort((a, b) => b.index - a.index);
     for (const rec of matchedRecords) renderRecordCard(ui, reading, rec);
 
@@ -38,6 +49,8 @@ export function renderHandbook(ui, parent) {
       .filter(
         (s) =>
           !s.excluded &&
+          !(s.system && !s.owned) &&
+          !(isUndatedView && s.isUserInput) &&
           calendarMatch(ui, s) &&
           !matchedRecords.some((r) => !r.imported && r.sourceId === s.id),
       )
@@ -112,14 +125,21 @@ export function renderHandbook(ui, parent) {
   if (now) {
     datesBox.append(E("small", `按当前剧情日期 ${formatDateLabel(now)} 计算`));
   }
-  const countdowns = countdownDates(db, now, { profiles });
+  const cardDates = extractCardImportantDates(ui.j.context(), profiles);
+  const countdowns = countdownDates(db, now, { profiles, cardDates });
   if (countdowns.length) {
     for (const item of countdowns.slice(0, 16)) {
       const row = E("article", undefined, "sj-date-row");
       const left = E("div");
+      const detail = [
+        item.date ? formatDateLabel(item.date) : "",
+        item.source ? item.source : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
       left.append(
         E("strong", item.name),
-        E("small", " " + (item.date ? formatDateLabel(item.date) : "")),
+        detail ? E("small", " " + detail) : "",
       );
       row.append(left, E("span", item.label));
       datesBox.append(row);

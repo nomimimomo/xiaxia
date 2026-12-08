@@ -17,6 +17,7 @@ import {
   renderDraftBox,
 } from "./ui-memories.js";
 import { renderHandbook } from "./ui-handbook.js";
+import { APP_VERSION } from "./version.js";
 import * as M from "./model.js";
 
 export class JournalUI {
@@ -33,6 +34,9 @@ export class JournalUI {
     this.query = "";
     this.shelfQuery = "";
     this.view = "shelf";
+    this.hasOpened = false;
+    this.lastLiveOwner = null;
+    this.userChoseShelf = false;
     this.root = E("dialog", undefined, "sj-book");
     this.root.id = "sj-journal";
     document.body.append(this.root);
@@ -119,6 +123,12 @@ export class JournalUI {
       [
         this.j.db?.revision,
         this.j.db?.bookId,
+        this.j.db?.records?.length,
+        this.j.db?.tasks?.length,
+        this.j.busy,
+        this.j.generation,
+        this.j.taskState?.outcome,
+        this.j.taskState?.updatedAt,
         this.view,
         this.query,
         this.error,
@@ -146,15 +156,50 @@ export class JournalUI {
   }
 
   async open() {
+    if (!this.root.open) this.root.showModal();
+    const currentOwner = this.liveJournal.identity();
+    const hasChat = this.liveJournal.hasActiveChat();
+    if (!this.liveJournal.db || this.liveJournal.owner !== currentOwner) {
+      await this.liveJournal.load();
+    }
+
+    const sameLiveChat =
+      this.hasOpened && this.lastLiveOwner === currentOwner;
+    this.lastLiveOwner = currentOwner;
+    this.hasOpened = true;
+
+    // 1) Reopen with unchanged host chat: preserve the user's last view / book state.
+    if (sameLiveChat) {
+      if (this.view !== "shelf" && this.j?.db) {
+        if (this.j === this.liveJournal && hasChat && !this.j.busy) {
+          await this.j.refresh();
+        }
+        this.render();
+        return;
+      }
+      if (this.view === "shelf" && (!hasChat || this.userChoseShelf)) {
+        this.render();
+        await this.refreshShelf();
+        return;
+      }
+    }
+
+    // 2) First open or host chat switched: land directly in active chat if open, else shelf.
     this.j = this.liveJournal;
     this.activeBook = null;
-    this.view = "shelf";
-    this.resetCalendarState();
+    this.userChoseShelf = false;
     this.error = "";
-    if (!this.root.open) this.root.showModal();
-    if (!this.j.db || this.j.identity() !== this.j.owner) await this.j.load();
-    this.render();
-    await this.refreshShelf();
+    this.resetCalendarState();
+
+    if (hasChat) {
+      this.view = "memories";
+      if (!this.j.busy) await this.j.refresh();
+      this.render();
+    } else {
+      this.view = "shelf";
+      this.render();
+      await this.refreshShelf();
+    }
   }
 
   resetCalendarState() {
@@ -193,6 +238,7 @@ export class JournalUI {
       await this.j.load();
     }
     this.view = "memories";
+    this.userChoseShelf = false;
     this.query = "";
     this.resetCalendarState();
     this.selection.selected.clear();
@@ -203,9 +249,10 @@ export class JournalUI {
     const j = this.liveJournal;
     if (!j.db || j.identity() !== j.owner) await j.load();
     if (!j.hasActiveChat()) throw Error("当前未打开聊天，请先从书架选择一本存档");
-    await j.refresh();
+    if (!j.busy) await j.refresh();
     this.j = j;
     this.activeBook = null;
+    this.userChoseShelf = false;
     this.view = "memories";
     this.query = "";
     this.resetCalendarState();
@@ -349,8 +396,15 @@ export class JournalUI {
 
   diagnostics(p) {
     p.append(
-      E("h3", "健康检查（只读）"),
-      E("pre", JSON.stringify(M.health(this.j.db, this.j.src), null, 2)),
+      E("h3", `健康检查（只读 · v${APP_VERSION}）`),
+      E(
+        "pre",
+        JSON.stringify(
+          { 版本: APP_VERSION, ...M.health(this.j.db, this.j.src) },
+          null,
+          2,
+        ),
+      ),
     );
     const bar = E("div", undefined, "sj-inline-row");
     this.button(bar, "重新核验", () => this.j.refresh());
@@ -454,6 +508,7 @@ export class JournalUI {
       this.button(head, "返回书架", async () => {
         this.j = this.liveJournal;
         this.activeBook = null;
+        this.userChoseShelf = true;
         this.view = "shelf";
         this.selection.selected.clear();
         await this.refreshShelf();
@@ -500,6 +555,22 @@ export class JournalUI {
       r.append(hint);
     }
 
+    if (
+      this.view !== "shelf" &&
+      this.view !== "tasks" &&
+      (this.j.busy || this.j.taskState?.running)
+    ) {
+      const banner = E(
+        "aside",
+        this.j.taskState?.phase || "整理任务正在后台运行中…",
+        "sj-task-banner",
+      );
+      this.button(banner, "查看进度", () => {
+        this.view = "tasks";
+      });
+      r.append(banner);
+    }
+
     const main = E("main");
     r.append(main);
     if (this.view === "shelf") renderShelf(this, main);
@@ -510,12 +581,12 @@ export class JournalUI {
 
     const footerText =
       this.view === "shelf"
-        ? `共 ${this.books.length} 本存档`
+        ? `v${APP_VERSION} · 共 ${this.books.length} 本存档`
         : this.isReadonly()
-          ? "只读翻阅 · 来源可追溯"
+          ? `v${APP_VERSION} · 只读翻阅 · 来源可追溯`
           : this.j.saved
-            ? "已保存并完成读回核验"
-            : "原文保持完整 · 保存状态见诊断";
+            ? `v${APP_VERSION} · 已保存并完成读回核验`
+            : `v${APP_VERSION} · 原文保持完整 · 保存状态见诊断`;
     r.append(E("footer", footerText));
     this.viewport.update();
     this.selection.paint();

@@ -514,6 +514,17 @@
   border-color: var(--sj-accent);
   margin: 0;
 }
+#sj-journal .sj-task-status {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--sj-line);
+  border-inline-start: 3px solid var(--sj-accent);
+  border-radius: 9px;
+  background: var(--sj-paper);
+  font-size: 13px;
+}
+#sj-journal .sj-task-status strong { display: block; margin-bottom: 4px; }
+#sj-journal .sj-task-status p { margin: 4px 0 8px; }
 
 /* Calendar (Month & Year Modes) */
 #sj-journal .sj-calendar { margin-top: 0; }

@@ -28,6 +28,20 @@ import {
 } from "./host-bridge.js";
 import * as M from "./model.js";
 
+function idleTaskState() {
+  return {
+    running: false,
+    kind: "",
+    phase: "",
+    done: 0,
+    total: 0,
+    failed: 0,
+    outcome: "idle",
+    message: "",
+    updatedAt: 0,
+  };
+}
+
 export class Journal {
   constructor(getContext) {
     this.context = getContext;
@@ -38,6 +52,46 @@ export class Journal {
     this.hasChat = false;
     this.epoch = 0;
     this.queue = Promise.resolve();
+    this.taskState = idleTaskState();
+  }
+
+  setTaskState(patch) {
+    this.taskState = {
+      ...this.taskState,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    this.onUpdate?.();
+  }
+
+  clearTaskFeedback() {
+    if (!this.busy) {
+      this.taskState = idleTaskState();
+      this.onUpdate?.();
+    }
+  }
+
+  assertNotBusy() {
+    if (this.busy) {
+      const detail = this.taskState?.phase ? `（${this.taskState.phase}）` : "";
+      throw Error(`已有整理任务正在运行中${detail}，请等待完成或点击「停止整理」`);
+    }
+    if (this.generation) {
+      throw Error("正文正在生成中，请等正文输出完成后再执行整理");
+    }
+  }
+
+  forceUnlockTask() {
+    this.stopped = true;
+    this.busy = false;
+    this.generation = false;
+    this.context()?.activateSendButtons?.();
+    this.setTaskState({
+      running: false,
+      outcome: "stopped",
+      phase: "",
+      message: "已手动解除任务等待状态，可重新发起整理。",
+    });
   }
 
   identity(c = this.context()) {
@@ -80,6 +134,9 @@ export class Journal {
     const epoch = ++this.epoch;
     this.preview = null;
     this.stopped = true;
+    this.busy = false;
+    this.generation = false;
+    this.taskState = idleTaskState();
     const c = this.context();
     if (!c.readOnly) c.setExtensionPrompt?.(M.KEY, "", 1, 0);
     this.owner = this.identity(c);
@@ -394,24 +451,130 @@ export class Journal {
     );
   }
 
-  async extractRange(start = 0, end = this.src.length - 1) {
+  async extractRange(
+    start = 0,
+    end = this.src.length - 1,
+    { silent = false } = {},
+  ) {
     this.assertWritable();
-    if (this.busy) throw Error("摘要任务正在运行");
-    await this.refresh();
-    this.hydratePreset();
-    const rule = M.clone(this.rule());
-    for (const s of M.pending(this.db, this.src, start, end)) {
-      try {
-        M.upsert(this.db, s, M.extract(s.raw, rule), {
-          rule: { ...rule, preset: this.preset() },
-        });
-      } catch (e) {
-        M.log(this.db, "提取", `第 ${s.index} 楼：${e.message}`);
-      }
+    this.assertNotBusy();
+    const epoch = this.epoch;
+    this.busy = true;
+    if (!silent) {
+      this.setTaskState({
+        running: true,
+        kind: "extract",
+        phase: "正在从正文提取已有摘要…",
+        done: 0,
+        total: 0,
+        failed: 0,
+        outcome: "running",
+        message: "正在扫描并提取正文中的已有摘要…",
+      });
     }
-    await this.save();
-    await this.hide();
-    await this.inject();
+    try {
+      await this.refresh();
+      this.hydratePreset();
+      const rule = M.clone(this.rule());
+      const targets = M.pending(this.db, this.src, start, end);
+      let extracted = 0,
+        failed = 0;
+      const reasonSet = new Set();
+      if (!silent) {
+        this.setTaskState({
+          running: true,
+          kind: "extract",
+          phase: `正在提取正文摘要（0/${targets.length}）…`,
+          done: 0,
+          total: targets.length,
+          failed: 0,
+          outcome: "running",
+          message: targets.length
+            ? `正在扫描 ${targets.length} 楼正文摘要…`
+            : "选定范围没有待提取的新楼层。",
+        });
+      }
+      for (const s of targets) {
+        try {
+          const ok = M.upsert(this.db, s, M.extract(s.raw, rule), {
+            rule: { ...rule, preset: this.preset() },
+          });
+          if (ok) extracted++;
+        } catch (e) {
+          failed++;
+          reasonSet.add(e.message);
+          M.log(this.db, "提取", `第 ${s.index} 楼：${e.message}`);
+        }
+      }
+      if (!silent && targets.length) {
+        this.setTaskState({
+          phase: "正在保存并读回核验…",
+          done: extracted,
+          failed,
+        });
+      }
+      await this.save();
+      await this.hide();
+      await this.inject();
+      const reasons = [...reasonSet];
+      if (!silent && epoch === this.epoch) {
+        if (!targets.length) {
+          this.setTaskState({
+            running: false,
+            phase: "",
+            done: 0,
+            total: 0,
+            failed: 0,
+            outcome: "empty",
+            message: "选定范围没有待提取的新楼层。",
+          });
+        } else if (extracted > 0 && failed === 0) {
+          this.setTaskState({
+            running: false,
+            phase: "",
+            done: extracted,
+            total: targets.length,
+            failed: 0,
+            outcome: "success",
+            message: `正文提取完成：成功提取 ${extracted} 楼摘要并完成保存核验。`,
+          });
+        } else if (extracted > 0) {
+          this.setTaskState({
+            running: false,
+            phase: "",
+            done: extracted,
+            total: targets.length,
+            failed,
+            outcome: "partial",
+            message: `正文提取完成：成功 ${extracted} 楼，另有 ${failed} 楼未提取（${reasons.join("；")}）。`,
+          });
+        } else {
+          this.setTaskState({
+            running: false,
+            phase: "",
+            done: 0,
+            total: targets.length,
+            failed,
+            outcome: "empty",
+            message: `正文提取未匹配到有效摘要（共扫描 ${targets.length} 楼：${reasons.join("；")}）。若正文不含自带摘要，请在下方「摘要方式」切换为手动或自动摘要，或在「设置」中校正提取规则。`,
+          });
+        }
+      }
+      return { attempted: targets.length, extracted, failed, reasons };
+    } catch (e) {
+      if (!silent && epoch === this.epoch) {
+        this.setTaskState({
+          running: false,
+          phase: "",
+          outcome: "error",
+          message: "正文提取失败：" + e.message,
+        });
+      }
+      throw e;
+    } finally {
+      if (epoch === this.epoch) this.busy = false;
+      this.onUpdate?.();
+    }
   }
 
   prompts(kind = "floor") {
@@ -430,6 +593,21 @@ export class Journal {
     const useProfile =
       settings.apiMode === "profile" ||
       (settings.apiMode !== "follow" && !!settings.profile);
+
+    const timeoutMs = Number(settings.requestTimeoutMs) || 120000;
+    const withTimeout = (promise) => {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+      let timer;
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(Error("摘要请求超时，已自动释放任务锁；请检查连接后重试")),
+            timeoutMs,
+          );
+        }),
+      ]).finally(() => clearTimeout(timer));
+    };
 
     return withMaskedFloatingPrompt(
       !!this.db.noteMirrorHash,
@@ -452,24 +630,28 @@ export class Journal {
                 : "所选独立连接已不存在或不可用，请在设置中重新选择",
             );
           }
-          const r = await svc.sendRequest(
-            settings.profile,
-            prompt,
-            settings.outputBudget,
-            {
-              stream: false,
-              extractData: true,
-              includePreset: true,
-              includeInstruct: true,
-            },
+          const r = await withTimeout(
+            svc.sendRequest(
+              settings.profile,
+              prompt,
+              settings.outputBudget,
+              {
+                stream: false,
+                extractData: true,
+                includePreset: true,
+                includeInstruct: true,
+              },
+            ),
           );
           return typeof r === "string" ? r : r.content;
         }
-        return await c.generateRaw({
-          prompt,
-          responseLength: settings.outputBudget,
-          trimNames: false,
-        });
+        return await withTimeout(
+          c.generateRaw({
+            prompt,
+            responseLength: settings.outputBudget,
+            trimNames: false,
+          }),
+        );
       },
       () => this.identity() === this.owner,
     );

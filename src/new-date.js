@@ -4,8 +4,15 @@ const FUTURE_PLAN_RE = /计划|打算|希望|愿望|承诺|约定|预言|期待|
 const FUTURE_OFFSET_RE = /后|明天|下个月|明年|将来|未来|以后/;
 const RECALL_RE = /回忆|想起|记得|曾经|当年|从前/;
 
+export function isUserInputSource(source) {
+  if (!source) return false;
+  if (source.user === true) return true;
+  const raw = String(source.raw ?? "").trim();
+  return /^<user[_-]?input\b[^>]*>[\s\S]*<\/user[_-]?input>$/i.test(raw);
+}
+
 export function detectStoryDate(raw, summary = "", anchor = "") {
-  const text = String(raw ?? "");
+  const text = String(raw ?? "").replace(/<\/?user[_-]?input\b[^>]*>/gi, " ");
   const blocks = [
     ...text.matchAll(
       /<(?:time|date|datetime|status|状态栏|日期|时间|当前时间|剧情时间)[^>]*>([\s\S]*?)<\/(?:time|date|datetime|status|状态栏|日期|时间|当前时间|剧情时间)>/gi,
@@ -32,7 +39,7 @@ export function detectStoryDate(raw, summary = "", anchor = "") {
   const explicit = values.filter((x) => !x.inferred);
   const options = explicit.length ? explicit : values;
   const most = options.slice().sort((a, b) => b.value.length - a.value.length)[0];
-  let result = {
+  const result = {
     ...most,
     conflict: options.some(
       (x) =>
@@ -82,17 +89,25 @@ export function sourceDates(db, src = []) {
       !date.anchorInvalid
     )
       anchor = date.value;
-    return { ...source, date, excluded: excluded.has(source.id) };
+    return {
+      ...source,
+      date,
+      excluded: excluded.has(source.id),
+      isUserInput: isUserInputSource(source),
+    };
   });
 }
 
 // Aggregates BOTH valid records and un-summarized source messages so the calendar
-// works before any summary exists AND supports year-only precision without faking a month.
+// works before any summary exists, supports year-only precision without faking a month,
+// and filters undated userinput/system floors out of "日期待确认" to avoid noise.
 export function storyCalendarIndex(db, src = []) {
+  const srcById = new Map((src ?? []).map((s) => [s.id, s]));
   const records = (db?.records ?? []).filter((r) => r.valid);
   const rawSources = sourceDates(db, src).filter(
     (s) =>
       !s.excluded &&
+      !(s.system && !s.owned) &&
       !records.some((r) => !r.imported && r.sourceId === s.id),
   );
 
@@ -102,12 +117,14 @@ export function storyCalendarIndex(db, src = []) {
       index: r.imported ? -1 : r.index,
       date: r.date ?? unknownDate(),
       item: r,
+      isUserInput: !r.imported && isUserInputSource(srcById.get(r.sourceId)),
     })),
     ...rawSources.map((s) => ({
       kind: "source",
       index: s.index,
       date: s.date ?? unknownDate(),
       item: s,
+      isUserInput: s.isUserInput,
     })),
   ];
 
@@ -120,9 +137,12 @@ export function storyCalendarIndex(db, src = []) {
 
   for (const entry of entries) {
     const value = entry.date?.value ?? "";
-    const reliable = Boolean(value && !entry.date?.conflict && !entry.date?.anchorInvalid);
+    const reliable = Boolean(
+      value && !entry.date?.conflict && !entry.date?.anchorInvalid,
+    );
     if (!value) {
-      undatedCount++;
+      // Do not flood "日期待确认" with ordinary undated userinput floors.
+      if (!entry.isUserInput) undatedCount++;
       continue;
     }
     const year = value.slice(0, 4);

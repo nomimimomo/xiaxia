@@ -151,6 +151,7 @@ export function countdownDates(db, now = "", options = {}) {
     kind = "anniversary",
     eventId = "",
     sources = [],
+    source = "",
   }) => {
     const cleanDate = String(date ?? "").trim();
     const md =
@@ -188,6 +189,7 @@ export function countdownDates(db, now = "", options = {}) {
       kind,
       eventId,
       sources,
+      source,
       daysLeft,
       label: formatCountdownLabel(name, daysLeft),
     });
@@ -223,6 +225,27 @@ export function countdownDates(db, now = "", options = {}) {
       date: profile.birthday,
       repeat: "year",
       kind: "birthday",
+      source: "角色设定",
+    });
+  }
+
+  for (const cardDate of options.cardDates ?? []) {
+    if (!cardDate?.name || !cardDate?.date) continue;
+    const md = cardDate.date.length === 10 ? cardDate.date.slice(5) : cardDate.date;
+    const alreadyInAnniversaries = (db?.anniversaries ?? []).some(
+      (a) =>
+        a.valid &&
+        a.name === cardDate.name &&
+        ((a.date?.length === 10 && a.date.slice(5) === md) || a.date === md),
+    );
+    if (alreadyInAnniversaries) continue;
+    evaluate({
+      id: cardDate.id,
+      name: cardDate.name,
+      date: cardDate.date,
+      repeat: cardDate.repeat ?? "year",
+      kind: cardDate.kind ?? "card",
+      source: cardDate.source ?? "角色设定",
     });
   }
 

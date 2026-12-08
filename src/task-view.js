@@ -45,6 +45,11 @@ function renderStructuredDetails(ui, parent, task, db) {
       card.append(
         E("p", `失败原因：${item.reason || "处理未完成"}`, "sj-help"),
       );
+      if (item.rawOutput) {
+        const rawBox = E("details", undefined, "sj-raw-output");
+        rawBox.append(E("summary", "查看模型原始返回"), E("pre", item.rawOutput));
+        card.append(rawBox);
+      }
     } else if (item.status === "deleted") {
       card.append(
         E(
@@ -74,9 +79,16 @@ function renderStructuredDetails(ui, parent, task, db) {
       );
       card.append(bodyWrap);
 
+      if (item.rawOutput) {
+        const rawBox = E("details", undefined, "sj-raw-output");
+        rawBox.append(E("summary", "查看模型原始返回"), E("pre", item.rawOutput));
+        card.append(rawBox);
+      }
+
       if (!ui.isReadonly() && item.hasActiveRecord && item.recordId) {
         const actRow = E("div", undefined, "sj-inline-row");
         const redoBtn = ui.button(actRow, "重新摘", async () => {
+          ui.openTaskDetails?.add(task.id);
           const draft = await j.generateFloorDraft(item.recordId);
           if (draft) {
             ui.floorDrafts.set(item.recordId, draft);
@@ -87,6 +99,7 @@ function renderStructuredDetails(ui, parent, task, db) {
 
         const delKey = `detail:${task.id}:${item.recordId}`;
         const delBtn = ui.button(actRow, "删除摘要", () => {
+          ui.openTaskDetails?.add(task.id);
           ui.confirmDeleteKey = delKey;
           ui.render();
         });
@@ -174,7 +187,7 @@ export function taskView(ui, p) {
     ),
     E(
       "small",
-      "按 RP 回合计量（第 0 楼开场白单算，其余「前一条 userinput + 紧随其后的 char」为 1 回合，跳过手动插入的总结楼层，不因楼层隐藏漏摘）。仅自动推进走「摘要」，手动选范围与分批统一走「总结」。",
+      "按 RP 回合计量（第 0 楼开场白单算，其余「前一条 userinput + 紧随其后的 char」为 1 回合，跳过手动插入的总结楼层，不因楼层隐藏漏摘）。已取消多回合打包切分：自动推进逐回合走「摘要」链路，手动选范围/多选统一逐回合顺序走「总结」链路，累计达到 M 条单回合摘要后再进入阶段大总结。",
       "sj-help",
     ),
   );
@@ -292,8 +305,8 @@ export function taskView(ui, p) {
   }
   p.append(summarySection);
 
-  // 2. 长篇存档分批总结（按 RP 回合切分，楼层编号严格与酒馆 0-based 一致，隐藏楼层不漏摘）
-  const chunks = computeBatchChunks(db, j.src, s.batch, latestBranchTask);
+  // 2. 逐回合整理列表（取消每批打包切分，逐回合独立列出与顺序执行，隐藏楼层不漏摘）
+  const chunks = computeBatchChunks(db, j.src, 1, latestBranchTask);
   if (chunks.length) {
     ui.selectedBatches ??= new Set();
     const validChunkIds = new Set(chunks.map((c) => c.chunkId));
@@ -303,19 +316,19 @@ export function taskView(ui, p) {
 
     const batchBox = disclosure(
       p,
-      `长篇分批总结（共 ${chunks.length} 批 · 每批 ${Math.max(1, Number(s.batch) || 10)} 回合）`,
-      chunks.length > 1 || chunks.some((c) => c.status === "failed"),
+      `逐回合整理列表（共 ${chunks.length} 回合 · 顺序逐回合执行）`,
+      chunks.length > 0 && (chunks.some((c) => c.status === "failed") || chunks.length <= 20),
     );
     batchBox.append(
       E(
         "small",
-        "按完整 RP 回合切分并基于完整聊天消息序列取数（楼层号与酒馆一致，自第 0 楼起算，不会因隐藏楼层漏摘）；勾选批次统一走「总结」链路，已整理批次可点击「重新摘」生成草稿审阅替换。",
+        "已取消多回合打包切分：每个完整 RP 回合独立列出（楼层号与酒馆一致，自第 0 楼起算，不会因隐藏楼层漏摘）；勾选多个回合后将按顺序逐回合依次执行「总结」，每完成 1 回合立即保存核验。",
         "sj-help",
       ),
     );
 
     const toolbar = E("div", undefined, "sj-inline-row");
-    ui.button(toolbar, "全选待整理批次", () => {
+    ui.button(toolbar, "全选待整理回合", () => {
       ui.selectedBatches.clear();
       for (const c of chunks) {
         if (c.status === "pending" || c.status === "failed")
@@ -327,27 +340,29 @@ export function taskView(ui, p) {
       ui.selectedBatches.clear();
       ui.render();
     });
-    const runSelectedBtn = ui.button(toolbar, "连续总结已选批次", () => {
+    const runSelectedBtn = ui.button(toolbar, "顺序总结已选回合", () => {
       const selected = chunks
         .filter((c) => ui.selectedBatches.has(c.chunkId))
         .map((c) => ({ start: c.startIndex, end: c.endIndex }));
-      if (!selected.length) throw Error("请先勾选至少一个批次");
+      if (!selected.length) throw Error("请先勾选至少一个回合");
       return organize(j, selected[0].start, selected.at(-1).end, false, {
         ranges: selected,
-        batchSize: Math.max(1, Number(s.batch) || 10),
+        single: true,
+        batchSize: 1,
       });
     });
     runSelectedBtn.className = "sj-btn-accent";
     runSelectedBtn.disabled = locked;
 
-    const redoSelectedBtn = ui.button(toolbar, "重新摘已选批次（草稿）", () => {
+    const redoSelectedBtn = ui.button(toolbar, "顺序重新摘已选（草稿）", () => {
       const selected = chunks
         .filter((c) => ui.selectedBatches.has(c.chunkId))
         .map((c) => ({ start: c.startIndex, end: c.endIndex }));
-      if (!selected.length) throw Error("请先勾选至少一个批次");
+      if (!selected.length) throw Error("请先勾选至少一个回合");
       return organize(j, selected[0].start, selected.at(-1).end, true, {
         ranges: selected,
-        batchSize: Math.max(1, Number(s.batch) || 10),
+        single: true,
+        batchSize: 1,
       });
     });
     redoSelectedBtn.disabled = locked;
@@ -366,10 +381,14 @@ export function taskView(ui, p) {
       };
       const labelWrap = E("div", undefined, "sj-batch-meta");
       labelWrap.append(
-        E("strong", `第 ${chunk.batchNumber} 批 · ${chunk.displayRange}`),
+        E("strong", chunk.displayRange),
         E(
           "small",
-          `已整理 ${chunk.archivedCount}/${chunk.totalCount} 回合${chunk.error ? ` · ${chunk.error}` : ""}`,
+          chunk.error
+            ? `失败：${chunk.error}`
+            : chunk.status === "done"
+              ? "已归档单回合摘要"
+              : "待整理单回合",
         ),
       );
       left.append(cb, labelWrap);
@@ -382,26 +401,92 @@ export function taskView(ui, p) {
       if (chunk.pendingCount > 0) {
         const singleBtn = ui.button(
           right,
-          chunk.status === "failed" ? "重试此批" : "总结此批",
+          chunk.status === "failed" ? "重试此回合" : "总结此回合",
           () =>
             organize(j, chunk.startIndex, chunk.endIndex, false, {
               ranges: [{ start: chunk.startIndex, end: chunk.endIndex }],
-              batchSize: Math.max(1, Number(s.batch) || 10),
+              single: true,
+              batchSize: 1,
             }),
         );
         singleBtn.disabled = locked;
       } else if (chunk.archivedCount > 0) {
-        const redoBtn = ui.button(right, "重新摘（草稿）", () =>
-          organize(j, chunk.startIndex, chunk.endIndex, true, {
-            ranges: [{ start: chunk.startIndex, end: chunk.endIndex }],
-            batchSize: Math.max(1, Number(s.batch) || 10),
-          }),
-        );
+        const redoBtn = ui.button(right, "重新摘", async () => {
+          if (chunk.hasActiveRecord && chunk.recordId) {
+            const draft = await j.generateFloorDraft(chunk.recordId);
+            if (draft) {
+              ui.floorDrafts.set(chunk.recordId, draft);
+              ui.render();
+            }
+          } else {
+            await organize(j, chunk.startIndex, chunk.endIndex, true, {
+              ranges: [{ start: chunk.startIndex, end: chunk.endIndex }],
+              single: true,
+              batchSize: 1,
+            });
+          }
+        });
         redoBtn.disabled = locked;
+        if (chunk.hasActiveRecord && chunk.recordId) {
+          const delKey = `turn:${chunk.recordId}`;
+          const delBtn = ui.button(right, "删除摘要", () => {
+            ui.confirmDeleteKey = delKey;
+            ui.render();
+          });
+          delBtn.className = "sj-btn-danger";
+          delBtn.disabled = j.busy;
+        }
       }
 
       row.append(left, right);
       list.append(row);
+
+      if (
+        chunk.hasActiveRecord &&
+        chunk.recordId &&
+        ui.confirmDeleteKey === `turn:${chunk.recordId}`
+      ) {
+        const confirmBox = E("div", undefined, "sj-confirm-box");
+        confirmBox.append(
+          E(
+            "p",
+            `确认删除「${chunk.displayRange}」的插件摘要？（仅删插件记录并恢复为待整理，严禁触碰酒馆原始聊天楼层）`,
+          ),
+        );
+        const cRow = E("div", undefined, "sj-inline-row");
+        const okBtn = ui.button(cRow, "确认删除摘要", async () => {
+          await j.deleteRecord(chunk.recordId);
+          ui.floorDrafts.delete(chunk.recordId);
+          ui.confirmDeleteKey = "";
+        });
+        okBtn.className = "sj-btn-danger";
+        ui.button(cRow, "取消", () => {
+          ui.confirmDeleteKey = "";
+          ui.render();
+        });
+        confirmBox.append(cRow);
+        list.append(confirmBox);
+      }
+
+      const pendingTurnDraft =
+        chunk.hasActiveRecord && chunk.recordId
+          ? ui.floorDrafts?.get(chunk.recordId)
+          : null;
+      if (pendingTurnDraft) {
+        renderDraftBox(
+          ui,
+          list,
+          pendingTurnDraft,
+          async () => {
+            await j.adoptFloorDraft(pendingTurnDraft);
+            ui.floorDrafts.delete(chunk.recordId);
+          },
+          () => {
+            ui.floorDrafts.delete(chunk.recordId);
+            ui.render();
+          },
+        );
+      }
     }
     batchBox.append(list);
   }
@@ -640,7 +725,17 @@ export function taskView(ui, p) {
         card.append(dRow);
         d.append(card);
       }
-      const logBox = disclosure(d, "查看处理详情");
+      const hasOpenDetailState =
+        ui.openTaskDetails?.has(task.id) ||
+        String(ui.confirmDeleteKey ?? "").startsWith(`detail:${task.id}:`) ||
+        (task.details ?? []).some(
+          (item) => item.recordId && ui.floorDrafts?.has(item.recordId),
+        );
+      const logBox = disclosure(d, "查看处理详情", hasOpenDetailState);
+      logBox.addEventListener?.("toggle", () => {
+        if (logBox.open) ui.openTaskDetails?.add(task.id);
+        else ui.openTaskDetails?.delete(task.id);
+      });
       renderStructuredDetails(ui, logBox, task, db);
     }
     p.append(tasksSection);

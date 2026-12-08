@@ -25,11 +25,216 @@ export function makeCompositeKey(
 }
 
 const PLACEHOLDER_VALUE_RE =
-  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|待确认|待定|不详|—+|-+|空)$/i;
+  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|未明确|未说明|未提供|待确认|待定|时间待定|时间待确认|日期待定|日期待确认|地点未知|地点未提及|人物未提及|不详|—+|-+|空)$/i;
+
+export function stripThinkAndReasoning(text) {
+  return String(text ?? "")
+    .replace(/<(?:think|thinking|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thinking|reasoning)\s*>/gi, "")
+    .trim();
+}
+
+export function stripNestedTags(text) {
+  let cur = String(text ?? "");
+  let prev;
+  const pairRe =
+    /<([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5-]{0,31})(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/g;
+  let guard = 0;
+  do {
+    prev = cur;
+    cur = cur.replace(pairRe, "$2");
+    guard++;
+  } while (cur !== prev && guard < 12);
+  return cur.trim();
+}
+
+function repairJsonText(input) {
+  const src = String(input ?? "").trim();
+  if (!src) return "";
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  const stack = [];
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      if (ch === '"') {
+        // Peek ahead past whitespace to determine whether this quote terminates a JSON string
+        // or is an unescaped inner quote inside prose (e.g. "小夏说"你好"").
+        let j = i + 1;
+        while (j < src.length && /\s/.test(src[j])) j++;
+        const next = src[j];
+        if (
+          j >= src.length ||
+          next === "," ||
+          next === "}" ||
+          next === "]" ||
+          next === ":"
+        ) {
+          inString = false;
+          out += '"';
+        } else {
+          out += '\\"';
+        }
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') {
+        inString = true;
+        out += ch;
+      } else if (ch === "{" || ch === "[") {
+        stack.push(ch === "{" ? "}" : "]");
+        out += ch;
+      } else if (ch === "}" || ch === "]") {
+        if (stack.length && stack.at(-1) === ch) stack.pop();
+        out += ch;
+      } else {
+        out += ch;
+      }
+    }
+  }
+
+  if (inString) {
+    if (escaped) out += "\\";
+    out += '"';
+  }
+  // Remove trailing commas before closing brackets/braces or EOF
+  out = out.replace(/,\s*([}\]])/g, "$1").replace(/,\s*$/, "");
+  // Auto-close truncated object/array containers cleanly
+  while (stack.length) {
+    out = out.replace(/,\s*$/, "") + stack.pop();
+  }
+  return out;
+}
+
+function unescapeLooseJsonStr(s) {
+  return String(s ?? "")
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "")
+    .replace(/\\t/g, "\t")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\")
+    .trim();
+}
+
+function extractLooseJsonObjects(raw) {
+  const src = String(raw ?? "");
+  if (!/"(?:id|text|summary|content|time|location|people)"\s*:/.test(src)) {
+    return null;
+  }
+  const chunks = [];
+  // Split around object boundaries that start with {"id" or { ... "text"/"summary"
+  const objectStartRe = /\{\s*"(?:id|sourceId|time|date|location|place|people|characters|text|summary|content)"\s*:/g;
+  const starts = [...src.matchAll(objectStartRe)].map((m) => m.index);
+  if (!starts.length) return null;
+  for (let i = 0; i < starts.length; i++) {
+    const seg = src.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : src.length);
+    const pickStr = (keys) => {
+      for (const k of keys) {
+        // Capture until the next known JSON key delimiter or object end
+        const re = new RegExp(
+          `"${k}"\\s*:\\s*"([\\s\\S]*?)(?="(?:\\s*,\\s*"(?:id|sourceId|time|date|location|place|people|characters|text|summary|content)"\\s*:|\\s*\\}|\\s*$)|$)`,
+          "i",
+        );
+        const m = seg.match(re);
+        if (m && m[1] !== undefined) {
+          return unescapeLooseJsonStr(m[1].replace(/"\s*\}?\s*,?\s*\]?\s*$/, ""));
+        }
+      }
+      return "";
+    };
+    const pickPeople = () => {
+      const arrM = seg.match(/"(?:people|characters)"\s*:\s*\[([^\]]*)\]/i);
+      if (arrM) {
+        return arrM[1]
+          .split(/[,，]+/)
+          .map((x) => unescapeLooseJsonStr(x.replace(/^[\s"']+|[\s"']+$/g, "")))
+          .filter(Boolean);
+      }
+      const strVal = pickStr(["people", "characters"]);
+      return strVal ? sanitizePeopleList(strVal) : [];
+    };
+    const id = pickStr(["id", "sourceId"]);
+    const time = pickStr(["time", "date"]);
+    const location = pickStr(["location", "place"]);
+    const people = pickPeople();
+    const text = pickStr(["text", "summary", "content"]);
+    if (text || id) {
+      chunks.push({ id, time, location, people, text });
+    }
+  }
+  return chunks.length ? chunks : null;
+}
+
+export function tolerantParseJson(raw) {
+  const stripped = stripThinkAndReasoning(raw)
+    .replace(/^\s*```(?:json)?\s*/i, "")
+    .replace(/\s*```\s*$/i, "")
+    .trim();
+  if (!stripped) return null;
+
+  const candidates = [stripped];
+  const arrStart = stripped.indexOf("[");
+  const arrEnd = stripped.lastIndexOf("]");
+  if (arrStart >= 0) {
+    candidates.push(
+      arrEnd > arrStart ? stripped.slice(arrStart, arrEnd + 1) : stripped.slice(arrStart),
+    );
+  }
+  const objStart = stripped.indexOf("{");
+  const objEnd = stripped.lastIndexOf("}");
+  if (objStart >= 0) {
+    candidates.push(
+      objEnd > objStart ? stripped.slice(objStart, objEnd + 1) : stripped.slice(objStart),
+    );
+  }
+
+  for (const cand of candidates) {
+    if (!cand) continue;
+    try {
+      return JSON.parse(cand);
+    } catch {}
+    try {
+      const repaired = repairJsonText(cand);
+      if (repaired) return JSON.parse(repaired);
+    } catch {}
+  }
+
+  const loose = extractLooseJsonObjects(stripped);
+  if (loose && loose.length) {
+    return stripped.trimStart().startsWith("{") && loose.length === 1
+      ? loose[0]
+      : loose;
+  }
+  return null;
+}
 
 function sanitizeStructuredField(value) {
   const clean = String(value ?? "")
-    .replace(/\*\*|__/g, "")
+    .replace(/\*\*|__|`/g, "")
     .trim();
   if (!clean || PLACEHOLDER_VALUE_RE.test(clean)) return "";
   return clean;
@@ -150,7 +355,9 @@ export function parseStructuredSummary(input, fallbackDate = "") {
     time = sanitizeStructuredField(input.time ?? input.date ?? "");
     location = sanitizeStructuredField(input.location ?? input.place ?? "");
     people = sanitizePeopleList(input.people ?? input.characters ?? []);
-    const rawBody = String(input.text ?? input.summary ?? input.content ?? "").trim();
+    const rawBody = stripThinkAndReasoning(
+      input.text ?? input.summary ?? input.content ?? "",
+    );
     if (rawBody && (!time || !location || !people.length)) {
       const fromText = parseLabeledTextFields(rawBody);
       if (!time && fromText.time) time = fromText.time;
@@ -161,21 +368,46 @@ export function parseStructuredSummary(input, fallbackDate = "") {
       text = rawBody;
     }
   } else {
-    let raw = String(input ?? "").trim();
+    let raw = stripThinkAndReasoning(input);
     const fenced = raw
-      .replace(/^\s*```(?:json)?\s*/i, "")
-      .replace(/\s*```\s*$/, "")
+      .replace(/^\s*```(?:json|markdown|md|xml|text)?\s*/i, "")
+      .replace(/\s*```\s*$/i, "")
       .trim();
-    if (fenced.startsWith("{") && fenced.endsWith("}")) {
-      try {
-        const obj = JSON.parse(fenced);
-        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+
+    // 1) Tolerant JSON object/single-item array recovery (handles broken/truncated JSON without crashing)
+    if (
+      fenced.startsWith("{") ||
+      fenced.startsWith("[") ||
+      /"(?:text|summary|content)"\s*:/i.test(fenced)
+    ) {
+      const recovered = tolerantParseJson(fenced);
+      if (recovered && typeof recovered === "object") {
+        const obj = Array.isArray(recovered)
+          ? recovered.find((x) => x && typeof x === "object")
+          : recovered;
+        if (obj && typeof obj === "object") {
           return parseStructuredSummary(obj, fallbackDate);
         }
-      } catch {}
+      }
     }
-    const parsed = parseLabeledTextFields(raw);
-    time = parsed.time;
+
+    // 2) Tagged summary block extraction (inspired by preset tag conventions, including time="..." attribute & nested tag stripping)
+    const tagMatch = fenced.match(
+      /<(summary|anusa_summary|story_summary|recap|plot|摘要|总结|剧情摘要|片段\s*summary|summary\s*片段)([^>]*)>([\s\S]*?)<\/\1\s*>/i,
+    );
+    let attrTime = "";
+    let bodyToParse = fenced;
+    if (tagMatch) {
+      const attrs = tagMatch[2] ?? "";
+      const tm = attrs.match(/\b(?:time|date)\s*=\s*["']([^"']+)["']/i);
+      if (tm && tm[1]) attrTime = sanitizeStructuredField(tm[1]);
+      bodyToParse = stripNestedTags(tagMatch[3]);
+    } else if (/^<([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5-]{0,31})(?:\s[^>]*)?>[\s\S]*<\/\1\s*>$/.test(fenced)) {
+      bodyToParse = stripNestedTags(fenced);
+    }
+
+    const parsed = parseLabeledTextFields(bodyToParse);
+    time = parsed.time || attrTime;
     location = parsed.location;
     people = parsed.people;
     text = parsed.text;
@@ -189,7 +421,7 @@ export function parseStructuredSummary(input, fallbackDate = "") {
 
 export const defaults = {
   window: 5,
-  batch: 10,
+  batch: 1,
   consolidateThreshold: 20,
   inputBudget: 6000,
   outputBudget: 2000,
@@ -252,7 +484,7 @@ export const defaults = {
 export function fresh(owner) {
   return {
     schema: 1,
-    formatVersion: "1.2",
+    formatVersion: "1.3",
     bookId: uid(),
     owner,
     revision: 0,
@@ -285,7 +517,7 @@ export function fresh(owner) {
 
 export function migrateDb(db) {
   if (!db || typeof db !== "object") return db;
-  db.formatVersion = "1.2";
+  db.formatVersion = "1.3";
   db.activeBranchId = db.activeBranchId || DEFAULT_BRANCH_ID;
   if (!Array.isArray(db.branches) || !db.branches.length) {
     db.branches = [
@@ -476,10 +708,11 @@ export async function sources(chat) {
 }
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function extract(raw, rule) {
+  const sourceText = stripThinkAndReasoning(raw);
   let re;
   if (rule.type === "tag") {
     const t = escape(rule.tag);
-    re = new RegExp(`<${t}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${t}>`, "g");
+    re = new RegExp(`<${t}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${t}\\s*>`, "gi");
   } else if (rule.type === "markers")
     re = new RegExp(
       escape(rule.start) + "([\\s\\S]*?)" + escape(rule.end),
@@ -487,8 +720,12 @@ export function extract(raw, rule) {
     );
   else
     re = new RegExp(rule.pattern, (rule.flags ?? "").replace(/g/g, "") + "g");
-  const matches = [...raw.matchAll(re)]
-    .map((m) => m[Number(rule.group ?? 1)]?.trim())
+  const matches = [...sourceText.matchAll(re)]
+    .map((m) => {
+      const inner = m[Number(rule.group ?? 1)]?.trim();
+      if (!inner) return "";
+      return rule.type === "tag" ? stripNestedTags(inner) : inner;
+    })
     .filter(Boolean);
   if (!matches.length) throw Error("没有完整可用摘要");
   if (matches.length > 1 && (rule.multiple ?? "review") === "review")
@@ -1349,42 +1586,133 @@ export function pending(db, src, start = 0, end = src.length - 1) {
   );
 }
 export function validateBatch(raw, targets) {
-  const cleaned = String(raw ?? "")
-    .replace(/^\s*```(?:json)?\s*/i, "")
-    .replace(/\s*```\s*$/, "")
+  const cleaned = stripThinkAndReasoning(raw)
+    .replace(/^\s*```(?:json|markdown|md|xml|text)?\s*/i, "")
+    .replace(/\s*```\s*$/i, "")
     .trim();
-  let parsed;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
-    // Fallback: extract outermost JSON array if wrapped by surrounding prose.
-    const start = cleaned.indexOf("[");
-    const end = cleaned.lastIndexOf("]");
-    if (start >= 0 && end > start) {
-      parsed = JSON.parse(cleaned.slice(start, end + 1));
-    } else {
-      throw Error("批量输出不是合法 JSON 数组");
-    }
+  if (!cleaned) {
+    return { good: [], errors: targets.map((t) => t.id), unknown: [] };
   }
-  if (!Array.isArray(parsed)) {
+
+  let parsed = tolerantParseJson(cleaned);
+
+  // Normalize single object into 1-element array when there is 1 target
+  if (parsed && !Array.isArray(parsed) && typeof parsed === "object") {
     if (
       targets.length === 1 &&
-      parsed &&
-      typeof parsed === "object" &&
-      parsed.id === targets[0].id
+      (!parsed.id || parsed.id === targets[0].id)
     ) {
+      parsed = [{ ...parsed, id: parsed.id || targets[0].id }];
+    } else if (parsed.id) {
       parsed = [parsed];
     } else {
-      throw Error("批量输出必须为数组");
+      parsed = null;
     }
   }
+
+  // Fallback 1: Single target with plain text / tagged block / paragraph output (never hard-fail JSON.parse!)
+  if (!Array.isArray(parsed) && targets.length === 1) {
+    const structured = parseStructuredSummary(cleaned);
+    if (structured.text) {
+      return {
+        good: [
+          {
+            id: targets[0].id,
+            text: structured.text,
+            time: structured.time,
+            location: structured.location,
+            people: structured.people,
+            structured: {
+              time: structured.time,
+              location: structured.location,
+              people: structured.people,
+            },
+          },
+        ],
+        errors: [],
+        unknown: [],
+      };
+    }
+    return { good: [], errors: [targets[0].id], unknown: [] };
+  }
+
+  // Fallback 2: Multi-target plain text / tagged blocks / per-floor sections (zero JSON.parse hard crash!)
+  if (!Array.isArray(parsed)) {
+    const good = [];
+    const errors = [];
+    // Try extracting repeated summary tag blocks matching target count
+    const tagBlocks = [
+      ...cleaned.matchAll(
+        /<(summary|anusa_summary|story_summary|recap|摘要|总结)([^>]*)>([\s\S]*?)<\/\1\s*>/gi,
+      ),
+    ];
+    if (tagBlocks.length === targets.length) {
+      for (let i = 0; i < targets.length; i++) {
+        const s = parseStructuredSummary(tagBlocks[i][0]);
+        if (s.text) {
+          good.push({
+            id: targets[i].id,
+            text: s.text,
+            time: s.time,
+            location: s.location,
+            people: s.people,
+            structured: { time: s.time, location: s.location, people: s.people },
+          });
+        } else {
+          errors.push(targets[i].id);
+        }
+      }
+      return { good, errors, unknown: [] };
+    }
+
+    // Try matching sections containing target IDs or floor headings ("第 X 楼")
+    const sections = cleaned
+      .split(/\n(?=(?:#{1,4}\s*)?(?:【|\[)?(?:第\s*\d+(?:\s*[-–—]\s*\d+)?\s*楼|回合\s*\d+|ID\s*[:：])|---+)/i)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (sections.length > 1) {
+      const used = new Set();
+      for (const t of targets) {
+        let matchIdx = sections.findIndex(
+          (sec, idx) => !used.has(idx) && sec.includes(t.id),
+        );
+        if (matchIdx < 0 && t.index !== undefined && t.index !== null) {
+          const floorRe = new RegExp(`第\\s*${t.index}\\s*楼|第\\s*\\d+\\s*[-–—]\\s*${t.index}\\s*楼`);
+          matchIdx = sections.findIndex((sec, idx) => !used.has(idx) && floorRe.test(sec));
+        }
+        if (matchIdx >= 0) {
+          used.add(matchIdx);
+          const body = sections[matchIdx]
+            .replace(/^(?:#{1,4}\s*)?(?:【|\[)?(?:第\s*\d+(?:\s*[-–—]\s*\d+)?\s*楼[^】\]\n]*(?:】|\])?|回合\s*\d+[^\n]*)\s*/i, "")
+            .trim();
+          const s = parseStructuredSummary(body);
+          if (s.text) {
+            good.push({
+              id: t.id,
+              text: s.text,
+              time: s.time,
+              location: s.location,
+              people: s.people,
+              structured: { time: s.time, location: s.location, people: s.people },
+            });
+            continue;
+          }
+        }
+        errors.push(t.id);
+      }
+      if (good.length) return { good, errors, unknown: [] };
+    }
+
+    return { good: [], errors: targets.map((t) => t.id), unknown: [] };
+  }
+
   const good = [],
     errors = [];
   for (const t of targets) {
     const xs = parsed.filter(
-      (x) => x && typeof x === "object" && x.id === t.id,
+      (x) => x && typeof x === "object" && (x.id === t.id || (targets.length === 1 && !x.id)),
     );
-    const rawText = xs[0]?.text ?? xs[0]?.summary;
+    const rawText = xs[0]?.text ?? xs[0]?.summary ?? xs[0]?.content;
     if (xs.length !== 1 || typeof rawText !== "string" || !rawText.trim()) {
       errors.push(t.id);
     } else {
@@ -1394,6 +1722,7 @@ export function validateBatch(raw, targets) {
       });
       good.push({
         ...xs[0],
+        id: t.id,
         text: structured.text,
         time: structured.time,
         location: structured.location,
@@ -1412,7 +1741,10 @@ export function validateBatch(raw, targets) {
     unknown: parsed
       .filter(
         (x) =>
-          !x || typeof x !== "object" || !targets.some((t) => t.id === x.id),
+          !x ||
+          typeof x !== "object" ||
+          (x.id && !targets.some((t) => t.id === x.id)) ||
+          (!x.id && targets.length > 1),
       )
       .map((x) => x?.id ?? "invalid"),
   };

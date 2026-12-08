@@ -21,15 +21,34 @@ export function isUserInputSource(source) {
 }
 
 const STATUS_BLOCK_RE =
-  /<(?:time|date|datetime|status|status_bar|statusbar|hud|panel|info|meta|btztl|状态栏|日期|时间|当前时间|剧情时间)[^>]*>([\s\S]*?)<\/(?:time|date|datetime|status|status_bar|statusbar|hud|panel|info|meta|btztl|状态栏|日期|时间|当前时间|剧情时间)>/gi;
+  /<(?:time|date|datetime|status|status_bar|statusbar|stat|hud|panel|info|meta|btztl|scene|world_state|current_state|状态栏|状态|当前状态|角色状态|日期|时间|当前时间|剧情时间)[^>]*>([\s\S]*?)<\/(?:time|date|datetime|status|status_bar|statusbar|stat|hud|panel|info|meta|btztl|scene|world_state|current_state|状态栏|状态|当前状态|角色状态|日期|时间|当前时间|剧情时间)\s*>/gi;
 
 const META_PLACEHOLDER_RE =
-  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|待确认|待定|不详|—+|-+|空)$/i;
+  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|未明确|未说明|未提供|待确认|待定|时间待定|时间待确认|日期待定|日期待确认|地点未知|地点未提及|人物未提及|不详|—+|-+|空)$/i;
+
+const LEADING_DECOR_RE =
+  "(?:[-*•▪▸▹►◆◇✦★☆·\\u2600-\\u27BF\\u{1F300}-\\u{1FAFF}]+\\s*)*";
+
+function normalizeStatusBlock(block) {
+  return String(block ?? "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|dd|dt)>/gi, "\n")
+    .replace(/<\/t[dh]>/gi, " | ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+}
 
 function cleanMetaValue(val) {
   const s = String(val ?? "")
     .replace(/\*\*|__|`/g, "")
-    .replace(/^[\s:：|｜\-•*]+/, "")
+    .replace(/^[\s:：=—–|｜\-•*]+/, "")
     .replace(/[\s|｜]+$/, "")
     .trim();
   if (!s || META_PLACEHOLDER_RE.test(s)) return "";
@@ -53,19 +72,29 @@ function splitMetaPeople(val) {
 export function extractRawMetadata(raw, summary = "", anchor = "") {
   const rawText = String(raw ?? "");
   const sumText = String(summary ?? "");
-  const statusBlocks = [...rawText.matchAll(STATUS_BLOCK_RE)].map((x) => x[1]);
+  const statusBlocks = [...rawText.matchAll(STATUS_BLOCK_RE)]
+    .map((x) => normalizeStatusBlock(x[1]))
+    .filter(Boolean);
   const pools = [...statusBlocks, sumText, rawText].filter(Boolean);
 
   let time = "";
   let location = "";
   let people = [];
 
-  const TIME_LABEL_RE =
-    /(?:^|[\n|｜])\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前日期|剧情日期|故事日期|当前时间|剧情时间|日期|时间|Time|Date)(?:】|\])\s*[:：]?|(?:当前日期|剧情日期|故事日期|当前时间|剧情时间|日期|时间|Time|Date)(?:\*\*|__)?\s*[:：])\s*([^\n<>|｜【\]]+)/gim;
-  const LOC_LABEL_RE =
-    /(?:^|[\n|｜])\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前地点|剧情地点|所在地点|地点|位置|场景|Location|Place)(?:】|\])\s*[:：]?|(?:当前地点|剧情地点|所在地点|地点|位置|场景|Location|Place)(?:\*\*|__)?\s*[:：])\s*([^\n<>|｜【\]]+)/gim;
-  const PPL_LABEL_RE =
-    /(?:^|[\n|｜])\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:在场人物|出场人物|相关人物|人物|角色|Characters?|People)(?:】|\])\s*[:：]?|(?:在场人物|出场人物|相关人物|人物|角色|Characters?|People)(?:\*\*|__)?\s*[:：])\s*([^\n<>|｜【\]]+)/gim;
+  const nextFieldStop =
+    "(?=\\s*(?:[|｜\\n<>]|$|(?:【|\\[)(?:当前|剧情|故事|所在|在场|出场|相关|涉及|参与|登场)?(?:日期|时间|地点|位置|场景|场所|人物|角色|天气|心情|好感|状态)))";
+  const TIME_LABEL_RE = new RegExp(
+    `(?:^|[\\n|｜])\\s*${LEADING_DECOR_RE}(?:\\*\\*|__)?(?:(?:【|\\[)(?:当前日期|剧情日期|故事日期|日期时间|日期\\/时间|当前时间|剧情时间|故事时间|时间线|日期|时间|时段|DateTime|Time|Date)(?:】|\\])\\s*[:：=—–-]?|(?:当前日期|剧情日期|故事日期|日期时间|日期\\/时间|当前时间|剧情时间|故事时间|时间线|日期|时间|时段|DateTime|Time|Date)(?:\\*\\*|__)?\\s*[:：=])\\s*(.+?)${nextFieldStop}`,
+    "gimu",
+  );
+  const LOC_LABEL_RE = new RegExp(
+    `(?:^|[\\n|｜])\\s*${LEADING_DECOR_RE}(?:\\*\\*|__)?(?:(?:【|\\[)(?:当前地点|剧情地点|故事地点|所在地点|所在位置|当前位置|地点|位置|场景|场所|Location|Place|Scene)(?:】|\\])\\s*[:：=—–-]?|(?:当前地点|剧情地点|故事地点|所在地点|所在位置|当前位置|地点|位置|场景|场所|Location|Place|Scene)(?:\\*\\*|__)?\\s*[:：=])\\s*(.+?)${nextFieldStop}`,
+    "gimu",
+  );
+  const PPL_LABEL_RE = new RegExp(
+    `(?:^|[\\n|｜])\\s*${LEADING_DECOR_RE}(?:\\*\\*|__)?(?:(?:【|\\[)(?:在场人物|出场人物|相关人物|涉及人物|参与人物|登场人物|人物|角色|Characters?|People|Present)(?:】|\\])\\s*[:：=—–-]?|(?:在场人物|出场人物|相关人物|涉及人物|参与人物|登场人物|人物|角色|Characters?|People|Present)(?:\\*\\*|__)?\\s*[:：=])\\s*(.+?)${nextFieldStop}`,
+    "gimu",
+  );
 
   for (const pool of pools) {
     if (!time) {
@@ -98,15 +127,33 @@ export function extractRawMetadata(raw, summary = "", anchor = "") {
     if (time && location && people.length) break;
   }
 
+  // Fallback for unlabeled date/time lines inside explicit status blocks (e.g., <btztl>2026年5月1日 傍晚 | 咖啡馆</btztl>)
+  if (!time && statusBlocks.length) {
+    const UNLABELED_TIME_RE =
+      /(?:(?<!\d)\d{4}(?:年\d{1,2}月(?:\d{1,2}[日号])?|[-/.]\d{1,2}(?:[-/.]\d{1,2})?)|\d{1,2}月\d{1,2}[日号])(?:[ \t]*(?:星期[一二三四五六日天]|周[一二三四五六日天]|凌晨|清晨|早晨|上午|中午|午后|下午|傍晚|黄昏|晚上|深夜|夜里|\d{1,2}:\d{2}))*/;
+    for (const block of statusBlocks) {
+      const m = block.match(UNLABELED_TIME_RE);
+      if (m && m[0]) {
+        const cand = cleanMetaValue(m[0]);
+        if (cand && cand.length <= 64) {
+          time = cand;
+          break;
+        }
+      }
+    }
+  }
+
   return { time, location, people };
 }
 
 export function detectStoryDate(raw, summary = "", anchor = "") {
   const text = String(raw ?? "").replace(/<\/?user[_-]?input\b[^>]*>/gi, " ");
-  const blocks = [...text.matchAll(STATUS_BLOCK_RE)].map((x) => x[1]);
+  const blocks = [...text.matchAll(STATUS_BLOCK_RE)]
+    .map((x) => normalizeStatusBlock(x[1]))
+    .filter(Boolean);
   const labels = [
     ...text.matchAll(
-      /(?:\*\*|__)?(?:【|\[)?(?:当前日期|剧情日期|故事日期|日期|当前时间|剧情时间|时间)(?:】|\])?(?:\*\*|__)?\s*[:：|｜]\s*([^\n<>|｜]+)/g,
+      /(?:\*\*|__)?(?:【|\[)?(?:当前日期|剧情日期|故事日期|日期|当前时间|剧情时间|时间)(?:】|\])?(?:\*\*|__)?\s*[:：|｜=]\s*([^\n<>|｜]+)/g,
     ),
   ].map((x) => x[1]);
 

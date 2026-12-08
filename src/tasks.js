@@ -7,6 +7,7 @@ import {
   isTurnTombstoned,
   makeCompositeKey,
   parseStructuredSummary,
+  tolerantParseJson,
   clone,
   uid,
   clean,
@@ -15,6 +16,7 @@ import {
   fingerprint,
   log,
 } from "./model.js";
+import { detectStoryDate, extractRawMetadata } from "./new-date.js";
 import { formatDateLabel } from "./time.js";
 
 const protocol =
@@ -58,9 +60,11 @@ export function cleanTurnText(turn, settings) {
 }
 
 export function computeBatchChunks(db, src = [], batchSize = null, latestTask = null) {
+  // v1.3: Default to 1 turn per unit (cancels multi-turn bundling; manual organize lists & runs turns sequentially).
+  // Explicit batchSize > 1 remains supported for programmatic callers.
   const size = Math.max(
     1,
-    Math.min(50, Number(batchSize ?? db?.settings?.batch ?? 10) || 10),
+    Math.min(50, Number(batchSize ?? 1) || 1),
   );
   const turns = buildRpTurns(db, src);
   if (!turns.length) return [];
@@ -132,6 +136,12 @@ export function computeBatchChunks(db, src = [], batchSize = null, latestTask = 
           ? "开场白（第 0 楼）"
           : `第 ${turnStart} 回合`
         : `第 ${turnStart}–${turnEnd} 回合`;
+    const displayRange =
+      slice.length === 1 && slice[0].isOpening
+        ? "开场白 · 第 0 楼"
+        : `${turnLabel} · 第 ${floorRange} 楼`;
+    const singleRecord =
+      slice.length === 1 ? findTurnRecord(db, slice[0], branchId) : null;
 
     chunks.push({
       chunkId: `${startIndex}-${endIndex}`,
@@ -140,7 +150,12 @@ export function computeBatchChunks(db, src = [], batchSize = null, latestTask = 
       endIndex,
       turnStart,
       turnEnd,
-      displayRange: `${turnLabel} · 第 ${floorRange} 楼`,
+      isOpening: slice.length === 1 && !!slice[0].isOpening,
+      isSingleTurn: slice.length === 1,
+      sourceId: slice.length === 1 ? slice[0].primary.id : "",
+      recordId: singleRecord?.id ?? "",
+      hasActiveRecord: !!singleRecord && singleRecord.valid && !singleRecord.retired,
+      displayRange,
       floorRange,
       totalCount: slice.length,
       archivedCount,
@@ -207,33 +222,19 @@ export function formatTaskDetails(task, db = null) {
               : [],
         text: liveRec?.text || item.text || "",
         reason: item.reason || "",
+        rawOutput: item.rawOutput || (task.details.length === 1 ? String(task.raw ?? "") : ""),
       };
     });
   }
 
-  // Fallback parser for legacy tasks that only stored `task.raw` (never expose raw JSON!)
+  // Fallback parser for legacy tasks that only stored `task.raw` (uses tolerant parser, never crashes JSON.parse)
   const indexById = new Map(
     (task.targets ?? []).map((t) => [t.id, t.index]),
   );
   const out = [];
   const raw = String(task.raw ?? "").trim();
   if (raw) {
-    const cleaned = raw
-      .replace(/^\s*```(?:json)?\s*/i, "")
-      .replace(/\s*```\s*$/, "")
-      .trim();
-    let parsed = null;
-    try {
-      parsed = JSON.parse(cleaned);
-    } catch {
-      const start = cleaned.indexOf("[");
-      const end = cleaned.lastIndexOf("]");
-      if (start >= 0 && end > start) {
-        try {
-          parsed = JSON.parse(cleaned.slice(start, end + 1));
-        } catch {}
-      }
-    }
+    const parsed = tolerantParseJson(raw);
     const items = Array.isArray(parsed)
       ? parsed
       : parsed && typeof parsed === "object"
@@ -258,6 +259,7 @@ export function formatTaskDetails(task, db = null) {
           people: s.people,
           text: s.text,
           reason: "",
+          rawOutput: raw,
         });
       }
     } else {
@@ -277,6 +279,7 @@ export function formatTaskDetails(task, db = null) {
         people: s.people,
         text: s.text,
         reason: "",
+        rawOutput: raw,
       });
     }
   }
@@ -295,6 +298,7 @@ export function formatTaskDetails(task, db = null) {
       people: [],
       text: "",
       reason: failItem.reason || "处理失败",
+      rawOutput: raw,
     });
   }
   return out;
@@ -439,7 +443,7 @@ export async function runSummaryTask(
       ? 1
       : Math.max(
           1,
-          Math.min(50, Number(batchSize ?? j.db.settings.batch ?? 10) || 10),
+          Math.min(50, Number(batchSize ?? j.db.settings.batch ?? 1) || 1),
         );
 
     const allTurns = buildRpTurns(j.db, j.src);
@@ -544,7 +548,7 @@ export async function runSummaryTask(
   j.context().deactivateSendButtons?.();
 
   if (!Array.isArray(task.batches) || !task.batches.length) {
-    const bSize = task.single ? 1 : Math.max(1, Math.min(50, Number(s.batch) || 10));
+    const bSize = task.single ? 1 : Math.max(1, Math.min(50, Number(s.batch) || 1));
     const remaining = task.targets.filter((t) => !isTargetDone(task, t));
     task.batches = [];
     for (let i = 0; i < remaining.length; i += bSize) {
@@ -586,7 +590,7 @@ export async function runSummaryTask(
     ]),
   );
 
-  const fail = (targetOrId, reason) => {
+  const fail = (targetOrId, reason, rawOutput = "") => {
     const id = typeof targetOrId === "string" ? targetOrId : targetOrId.id;
     const hash = typeof targetOrId === "object" ? targetOrId.hash : "";
     const targetObj =
@@ -616,6 +620,7 @@ export async function runSummaryTask(
       people: [],
       text: "",
       reason,
+      rawOutput: rawOutput ? String(rawOutput).slice(0, 12000) : "",
     });
   };
 
@@ -687,7 +692,7 @@ export async function runSummaryTask(
             text: x.body,
           }));
           const instructions = task.single
-            ? "请严格遵循上方用户提示词要求，仅处理下方唯一目标回合，输出「时间：…\\n地点：…\\n人物：…\\n摘要：…」或按用户提示词格式返回实际发生的剧情；缺失依据的要素留空不编造，不推演未来，不要输出 JSON。"
+            ? "请严格遵循上方用户提示词要求，仅处理下方唯一目标回合，按用户提示词格式输出已发生剧情（未指定格式时可按「时间：…\\n地点：…\\n人物：…\\n摘要：…」排版）；缺失依据的要素留空不编造，不推演未来。"
             : protocol;
           const candidate =
             task.prompt + "\n" + instructions + "\n" + JSON.stringify(payload);
@@ -724,12 +729,14 @@ export async function runSummaryTask(
           message: `正在请求模型处理第 ${bIdx + 1}/${totalBatches} 批（第 ${rangeLabel} 楼，已完成 ${task.done.length}/${task.targets.length} 回合）…`,
         });
 
+        let lastRaw = "";
         try {
           const raw = j.raceCancel
             ? await j.raceCancel(j.request(input, s))
             : await j.request(input, s);
           assert();
           if (typeof raw !== "string" || !raw.trim()) throw Error("模型返回为空");
+          lastRaw = raw.slice(0, 12000);
           task.raw = raw.slice(0, 30000);
           const result = task.single
             ? (() => {
@@ -768,7 +775,7 @@ export async function runSummaryTask(
               : null;
             if (!currentTurn) {
               if (original) {
-                fail(original.target, "返回前正文发生变化，未提交");
+                fail(original.target, "返回前正文发生变化，未提交", lastRaw);
                 batchHadError = true;
               }
               continue;
@@ -776,6 +783,29 @@ export async function runSummaryTask(
             const cKey = currentTurn.compositeKey;
             if (task.regenerate) {
               const base = findTurnRecord(j.db, currentTurn, branchId);
+              const rawMeta = extractRawMetadata(
+                currentTurn.raw,
+                output.text,
+                j.db.settings.timeAnchor ?? "",
+              );
+              const mergedStructured = {
+                time: output.structured?.time || output.time || rawMeta.time || "",
+                location: output.structured?.location || output.location || rawMeta.location || "",
+                people:
+                  output.structured?.people?.length
+                    ? output.structured.people
+                    : output.people?.length
+                      ? output.people
+                      : rawMeta.people,
+              };
+              const detDate = detectStoryDate(
+                currentTurn.raw,
+                mergedStructured.time ? `${mergedStructured.time} ${output.text}` : output.text,
+                j.db.settings.timeAnchor ?? "",
+              );
+              if (!mergedStructured.time && detDate.value && !detDate.conflict) {
+                mergedStructured.time = detDate.value;
+              }
               task.drafts ??= [];
               task.drafts = task.drafts.filter(
                 (d) => d.sourceId !== currentTurn.primary.id || d.accepted,
@@ -790,11 +820,8 @@ export async function runSummaryTask(
                 recordId: base?.id,
                 revision: base?.revision,
                 text: output.text,
-                structured: output.structured ?? {
-                  time: output.time ?? "",
-                  location: output.location ?? "",
-                  people: output.people ?? [],
-                },
+                structured: mergedStructured,
+                rawOutput: lastRaw,
                 manual: base?.manual || base?.protected,
                 accepted: false,
               });
@@ -808,11 +835,12 @@ export async function runSummaryTask(
                 turnIndex: currentTurn.turnIndex,
                 isOpening: !!currentTurn.isOpening,
                 status: "draft",
-                time: output.time || (base?.date?.value ? formatDateLabel(base.date) : ""),
-                location: output.location || "",
-                people: output.people ?? [],
+                time: mergedStructured.time || (base?.date?.value ? formatDateLabel(base.date) : ""),
+                location: mergedStructured.location || "",
+                people: mergedStructured.people ?? [],
                 text: output.text,
                 reason: "",
+                rawOutput: lastRaw,
               });
               continue;
             }
@@ -842,20 +870,21 @@ export async function runSummaryTask(
                 people: record.structured?.people ?? [],
                 text: record.text,
                 reason: "",
+                rawOutput: lastRaw,
               });
             } else {
-              fail(original.target, "记录已人工保护或退出记忆，未覆盖");
+              fail(original.target, "记录已人工保护或退出记忆，未覆盖", lastRaw);
               batchHadError = true;
             }
           }
           log(
             j.db,
             modeLabel,
-            `第 ${bIdx + 1}/${totalBatches} 批校验成功 ${result.good.length} 项，待核对 ${result.errors.length} 项`,
+            `第 ${bIdx + 1}/${totalBatches} 项校验成功 ${result.good.length} 项，待核对 ${result.errors.length} 项`,
           );
           for (const id of result.errors) {
             const orig = group.find((x) => x.primary.id === id);
-            fail(orig?.target ?? id, "缺失、重复、空摘要或格式不符合协议");
+            fail(orig?.target ?? id, "缺失、重复、空摘要或未匹配目标回合", lastRaw);
             batchHadError = true;
           }
           if (result.unknown.length) log(j.db, "校验", "目标外 ID 已忽略");
@@ -874,8 +903,8 @@ export async function runSummaryTask(
           assert();
           batchHadError = true;
           batch.error = e.message;
-          for (const x of group) fail(x.target, e.message);
-          log(j.db, modeLabel, `第 ${bIdx + 1}/${totalBatches} 批失败：${e.message}`);
+          for (const x of group) fail(x.target, e.message, lastRaw);
+          log(j.db, modeLabel, `第 ${bIdx + 1}/${totalBatches} 项失败：${e.message}`);
         }
         if (j.stopped || j.runToken !== runToken) break;
         assert();

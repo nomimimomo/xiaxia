@@ -53,10 +53,15 @@ export async function organize(
     return extractRedo(j, start, end, hasRanges ? options.ranges : null);
   }
 
-  // All manual range/batch organize & redo operations go through the unified "总结" pipeline!
-  return j.batch(start, end, !!options?.single, redo, {
+  // v1.3: All manual range/batch organize & redo operations go through the unified "总结" pipeline
+  // using sequential 1-turn-per-call execution by default (cancels 5/10-turn bundling).
+  const hasExplicitMultiBatch =
+    Number.isInteger(options?.batchSize) && options.batchSize > 1;
+  const runSingle =
+    options?.single !== undefined ? !!options.single : !hasExplicitMultiBatch;
+  return j.batch(start, end, runSingle, redo, {
     ranges: hasRanges ? options.ranges : null,
-    batchSize: options?.batchSize,
+    batchSize: options?.batchSize ?? 1,
     trigger: "manual",
     promptKind: options?.promptKind ?? "manual",
   });
@@ -254,6 +259,7 @@ export async function consolidate(j) {
   }
 
   let created = 0;
+  const runToken = j.beginRunToken ? j.beginRunToken() : ++j.runToken;
   j.stopped = false;
   j.setTaskState?.({
     running: true,
@@ -267,7 +273,7 @@ export async function consolidate(j) {
   });
   try {
     for (let i = 0; i < pendingPeriods.length; i++) {
-      if (j.stopped) break;
+      if (j.stopped || j.runToken !== runToken) break;
       const period = pendingPeriods[i];
       if (epoch !== j.epoch) throw Error("聊天已切换，停止整理");
       j.setTaskState?.({
@@ -280,6 +286,7 @@ export async function consolidate(j) {
         message: `正在生成 ${period} 的阶段总结草稿…`,
       });
       const draft = await j.archive(period);
+      if (j.stopped || j.runToken !== runToken) break;
       if (epoch !== j.epoch) throw Error("聊天已切换");
       db.archiveDrafts ??= [];
       db.archiveDrafts = db.archiveDrafts
@@ -290,7 +297,7 @@ export async function consolidate(j) {
       created++;
       j.onUpdate?.();
     }
-    if (j.stopped) {
+    if (j.stopped || j.runToken !== runToken) {
       j.setTaskState?.({
         running: false,
         kind: "consolidate",

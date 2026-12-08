@@ -69,10 +69,15 @@ export class Journal {
   }
 
   isPluginDisabled() {
-    return Boolean(
+    if (
       this.db?.settings?.pluginDisabled ||
-        this.db?.settings?.summaryMode === "disabled",
-    );
+      this.db?.settings?.summaryMode === "disabled"
+    ) {
+      return true;
+    }
+    const globalFlag =
+      this.context()?.extensionSettings?.[M.KEY]?.globalDisabled === true;
+    return !this.hasChat && globalFlag;
   }
 
   assertEnabled() {
@@ -84,8 +89,21 @@ export class Journal {
   }
 
   async setPluginDisabled(disabled) {
-    this.assertWritable();
     const next = !!disabled;
+    const c = this.context();
+    if (c?.extensionSettings) {
+      c.extensionSettings[M.KEY] ??= {};
+      c.extensionSettings[M.KEY].globalDisabled = next;
+      c.saveSettingsDebounced?.();
+    }
+    if (!this.hasChat) {
+      if (next && this.busy) {
+        this.cancelTask("已切换为「不启用插件」，当前任务已取消并释放锁定。");
+      }
+      this.onUpdate?.();
+      return;
+    }
+    this.assertWritable();
     if (next && this.busy) {
       this.cancelTask("已切换为「不启用插件」，当前任务已取消并释放锁定。");
     }
@@ -1042,7 +1060,7 @@ export class Journal {
     return runSummaryTask(this, { resumeId: id, single });
   }
 
-  async generateFloorDraft(recordId, { promptKind = "floor" } = {}) {
+  async generateFloorDraft(recordId, { promptKind = null } = {}) {
     this.assertEnabled();
     this.assertWritable();
     this.assertNotBusy();
@@ -1072,7 +1090,13 @@ export class Journal {
       : M.clean(source.raw, settings);
     const combinedRaw = turn ? turn.raw : source.raw;
     const effectiveHash = turn ? turn.contentVersion : source.hash;
-    const activePrompt = this.prompts(promptKind);
+    const effectiveKind =
+      promptKind ||
+      (record.trigger === "manual" &&
+      this.db.settings.promptOverrides?.manual?.trim()
+        ? "manual"
+        : "floor");
+    const activePrompt = this.prompts(effectiveKind);
     const prompt =
       activePrompt +
       "\n请严格遵循上方用户提示词要求，只返回本回合实际发生剧情的叙事摘要（可按「时间：…\\n地点：…\\n人物：…\\n摘要：…」排版，缺失依据的要素留空不编造，不推演未来）。\n" +
@@ -1150,6 +1174,7 @@ export class Journal {
         revision,
         text: parsed.text || text.trim(),
         structured,
+        rawOutput: text.slice(0, 12000),
         date: detectedDate,
         owner: this.owner,
       };
@@ -1282,9 +1307,15 @@ export class Journal {
     )
       throw Error("整理材料超出输入预算，请先整理较小月份或提高预算");
     this.busy = true;
+    const archiveToken = this.runToken;
     this.context().deactivateSendButtons?.();
     try {
-      const text = await this.request(prompt);
+      const text = await this.raceCancel(this.request(prompt));
+      if (this.runToken !== archiveToken || this.stopped) {
+        const err = Error("已取消阶段总结");
+        err.isCancelled = true;
+        throw err;
+      }
       if (typeof text !== "string" || !text.trim()) throw Error("归档返回为空");
       await this.refresh();
       if (
@@ -1307,9 +1338,11 @@ export class Journal {
         owner: this.owner,
       };
     } finally {
-      this.busy = false;
-      if (epoch === this.epoch && !this.isMainGenerating())
-        this.context().activateSendButtons?.();
+      if (epoch === this.epoch && this.runToken === archiveToken) {
+        this.busy = false;
+        if (!this.isMainGenerating())
+          this.context().activateSendButtons?.();
+      }
     }
   }
 

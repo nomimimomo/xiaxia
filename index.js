@@ -6,20 +6,97 @@ import { hasActiveChat } from "./src/host-bridge.js";
 import { handoff } from "./src/handoff.js";
 import { Journal } from "./src/journal.js";
 import { JournalUI } from "./src/ui.js";
+import { APP_VERSION } from "./src/version.js";
 const getContext = () => SillyTavern.getContext();
 const journal = new Journal(getContext);
 const ui = new JournalUI(journal);
-const button = document.createElement("button");
-button.id = "sj-open";
-button.className = "menu_button";
-button.textContent = "往事手账";
-button.title = "打开当前剧情存档的时间线手账";
-button.onclick = () => ui.run(() => ui.open());
+
+// Mount native SillyTavern inline-drawer aligned with neighboring extensions
+document.querySelector("#sj-drawer")?.remove();
+document.querySelector("#sj-open")?.remove();
+const drawer = document.createElement("div");
+drawer.id = "sj-drawer";
+drawer.className = "inline-drawer";
+
+const drawerHeader = document.createElement("div");
+drawerHeader.id = "sj-open";
+drawerHeader.className = "inline-drawer-toggle inline-drawer-header";
+drawerHeader.title = "往事手账 · 点击展开快捷入口与版本信息";
+const drawerTitle = document.createElement("b");
+drawerTitle.textContent = "往事手账";
+const drawerIcon = document.createElement("div");
+drawerIcon.className = "inline-drawer-icon fa-solid fa-circle-chevron-down down";
+drawerHeader.append(drawerTitle, drawerIcon);
+
+const drawerContent = document.createElement("div");
+drawerContent.className = "inline-drawer-content";
+const drawerPanel = document.createElement("div");
+drawerPanel.className = "sj-drawer-panel";
+
+const drawerRow = document.createElement("div");
+drawerRow.className = "sj-drawer-row";
+const openBookBtn = document.createElement("button");
+openBookBtn.id = "sj-open-book";
+openBookBtn.type = "button";
+openBookBtn.className = "menu_button";
+openBookBtn.textContent = "打开往事手账";
+openBookBtn.title = "打开当前剧情存档的时间线手账";
+openBookBtn.onclick = () => ui.run(() => ui.open());
+const versionTag = document.createElement("small");
+versionTag.className = "sj-drawer-version";
+versionTag.textContent = `v${APP_VERSION}`;
+drawerRow.append(openBookBtn, versionTag);
+
+const quickToggleLabel = document.createElement("label");
+quickToggleLabel.className = "checkbox_label sj-drawer-quick-toggle";
+quickToggleLabel.title =
+  "开启后立即暂停自动摘要、手动整理/总结、状态检测拦截与上下文注入";
+const quickDisabledInput = document.createElement("input");
+quickDisabledInput.id = "sj-quick-disabled";
+quickDisabledInput.type = "checkbox";
+const quickToggleText = document.createElement("span");
+quickToggleText.textContent = "不启用插件（暂停摘要与上下文注入）";
+quickToggleLabel.append(quickDisabledInput, quickToggleText);
+quickDisabledInput.onchange = () => {
+  ui.run(async () => {
+    await journal.setPluginDisabled(quickDisabledInput.checked);
+    syncDrawerControls();
+  });
+};
+
+drawerPanel.append(drawerRow, quickToggleLabel);
+drawerContent.append(drawerPanel);
+drawer.append(drawerHeader, drawerContent);
 (
   document.querySelector("#extensions_settings2") ??
   document.querySelector("#extensions_settings") ??
   document.body
-).append(button);
+).append(drawer);
+
+// Optional chat-bar extensions menu shortcut (inspired by quick-access conventions)
+const extMenu = document.querySelector("#extensionsMenu");
+if (extMenu) {
+  document.querySelector("#sj-ext-menu-item")?.remove();
+  const menuItem = document.createElement("div");
+  menuItem.id = "sj-ext-menu-item";
+  menuItem.className = "list-group-item flex-container flexGap5";
+  const menuIcon = document.createElement("div");
+  menuIcon.className = "fa-solid fa-book-open extensionsMenuExtensionButton";
+  const menuText = document.createElement("span");
+  menuText.textContent = "往事手账";
+  menuItem.append(menuIcon, menuText);
+  menuItem.onclick = () => ui.run(() => ui.open());
+  extMenu.append(menuItem);
+}
+
+const syncDrawerControls = () => {
+  quickDisabledInput.checked = !!journal.isPluginDisabled?.();
+};
+const prevOnUpdate = journal.onUpdate;
+journal.onUpdate = () => {
+  syncDrawerControls();
+  prevOnUpdate?.();
+};
 const ctx = getContext();
 const listen = (name, fn) => {
   const type = ctx.eventTypes[name];
@@ -72,7 +149,8 @@ listen("CHAT_CHANGED", async () => {
   journal.generation = false;
   journal.generationStartedAt = 0;
   await journal.load();
-  if (hasActiveChat(getContext())) {
+  syncDrawerControls();
+  if (hasActiveChat(getContext()) && !journal.isPluginDisabled()) {
     await journal.inject();
     sync();
   }
@@ -142,7 +220,9 @@ listen("GENERATION_AFTER_COMMANDS", async (type, params, dryRun) => {
 });
 listen("WORLDINFO_ENTRIES_LOADED", (data) => filterWorldEntries(journal, data));
 await journal.load();
-if (hasActiveChat(getContext())) await journal.inject();
+syncDrawerControls();
+if (hasActiveChat(getContext()) && !journal.isPluginDisabled())
+  await journal.inject();
 
 ctx.registerMacro("story_memory", () =>
   !journal.isPluginDisabled() &&
@@ -168,7 +248,13 @@ journal.navigate = async (index) => {
   if (index < first) await api.showMoreMessages(first - index);
 };
 listen("CHAT_COMPLETION_PROMPT_READY", (data) => {
-  if (data.dryRun || journal.busy || !journal.preview?.text) return;
+  if (
+    journal.isPluginDisabled() ||
+    data.dryRun ||
+    journal.busy ||
+    !journal.preview?.text
+  )
+    return;
   const needle = journal.preview.text.trim();
   journal.preview.requestBuild = {
     stage: "酒馆 Chat Completion 请求构建事件，非网络发送回执",

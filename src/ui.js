@@ -39,6 +39,7 @@ export class JournalUI {
     this.userChoseShelf = false;
     this.selectedBatches = new Set();
     this.floorDrafts = new Map();
+    this.openTaskDetails = new Set();
     this.confirmDeleteKey = "";
     this.promptSaveStatus = "";
     this.cleanSaveStatus = "";
@@ -63,7 +64,7 @@ export class JournalUI {
   }
 
   notifyDates() {
-    if (!this.j.db || this.isReadonly()) return;
+    if (!this.j.db || this.isReadonly() || this.j.isPluginDisabled?.()) return;
     const candidates = importantCandidates(this.j.db);
     const key = this.j.owner + ":" + candidates.map((x) => x.id).join(",");
     if (!candidates.length || this.dateNoticeKey === key) return;
@@ -142,6 +143,9 @@ export class JournalUI {
         this.j.db?.branchAlert?.kind,
         this.j.isPluginDisabled?.(),
         this.floorDrafts.size,
+        [...this.floorDrafts.entries()]
+          .map(([k, d]) => `${k}:${d?.text?.length ?? 0}`)
+          .join(","),
         this.confirmDeleteKey,
         this.promptSaveStatus,
         this.cleanSaveStatus,
@@ -210,6 +214,7 @@ export class JournalUI {
     this.promptSaveStatus = "";
     this.cleanSaveStatus = "";
     this.floorDrafts.clear();
+    this.openTaskDetails.clear();
     this.confirmDeleteKey = "";
     this.selectedBatches.clear();
     this.rangeStateKey = "";
@@ -499,6 +504,7 @@ export class JournalUI {
       this.drafts.clear();
       this.openEditors.clear();
       this.floorDrafts.clear();
+      this.openTaskDetails.clear();
       this.confirmDeleteKey = "";
       this.rangeStateKey = "";
       this.renderBook = this.j.db?.bookId;

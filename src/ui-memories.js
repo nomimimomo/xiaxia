@@ -372,6 +372,7 @@ export function renderDraftBox(ui, parent, textOrDraft, accept, onDiscard) {
   const isObj = textOrDraft && typeof textOrDraft === "object";
   const text = isObj ? textOrDraft.text : String(textOrDraft ?? "");
   const structured = isObj ? textOrDraft.structured : null;
+  const rawOutput = isObj ? String(textOrDraft.rawOutput ?? "") : "";
   const d = E("section", undefined, "sj-draft");
   d.append(E("h3", "重新摘草稿（确认后替换旧摘要）"));
   if (structured) {
@@ -383,6 +384,11 @@ export function renderDraftBox(ui, parent, textOrDraft, accept, onDiscard) {
     if (parts.length) d.append(E("small", parts.join(" · "), "sj-structured-meta"));
   }
   d.append(E("p", text, "sj-narrative"));
+  if (rawOutput) {
+    const rawBox = E("details", undefined, "sj-raw-output");
+    rawBox.append(E("summary", "查看模型原始返回"), E("pre", rawOutput));
+    d.append(rawBox);
+  }
   const row = E("div", undefined, "sj-inline-row");
   const okBtn = ui.button(row, "确认采用替换", accept);
   okBtn.className = "sj-btn-accent";

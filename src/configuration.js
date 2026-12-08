@@ -10,6 +10,7 @@ import {
   deduplicateFloorPromptIds,
   detectMixedSummaryBlocks,
   extractPrimarySummarySegment,
+  scanPresetTags,
   inferRule,
 } from "./presets.js";
 import { mirrorWorld, worldBackup } from "./mirrors.js";
@@ -172,6 +173,7 @@ export function configuration(ui, p) {
   let overrides = { ...(s.promptOverrides ?? {}) };
   let entryEdits = { ...(s.entryOverrides ?? {}) };
   let promptInputs = {};
+  let touchedPrompts = new Set();
   let localRule = null;
 
   const presetNames = [...presetListInfo.names];
@@ -404,6 +406,14 @@ export function configuration(ui, p) {
         "清理重复摘要版本（仅保存首条）",
         async () => {
           const dedupedIds = deduplicateFloorPromptIds([...selectedIds], entries);
+          // Also strip mixed summary segments inside any selected floor entry overrides
+          for (const e of entries) {
+            if (!dedupedIds.includes(e.identifier)) continue;
+            const rawContent = entryEdits[e.identifier] ?? e.content ?? "";
+            if (detectMixedSummaryBlocks(rawContent).isMixed) {
+              entryEdits[e.identifier] = extractPrimarySummarySegment(rawContent);
+            }
+          }
           const liveEdited = String(promptInputs.floor?.value ?? "").trim();
           const candidateFloor =
             liveEdited && liveEdited !== currentFloorPreview
@@ -411,10 +421,21 @@ export function configuration(ui, p) {
               : extractPrimarySummarySegment(
                   joinKind("floor", dedupedIds) || liveEdited || s.prompt,
                 );
-          const monthVal = String(promptInputs.month?.value ?? "").trim();
-          const yearVal = String(promptInputs.year?.value ?? "").trim();
+          const manualVal =
+            touchedPrompts.has("manual") || overrides.manual
+              ? String(promptInputs.manual?.value ?? "").trim()
+              : undefined;
+          const monthVal =
+            touchedPrompts.has("month") || overrides.month
+              ? String(promptInputs.month?.value ?? "").trim()
+              : undefined;
+          const yearVal =
+            touchedPrompts.has("year") || overrides.year
+              ? String(promptInputs.year?.value ?? "").trim()
+              : undefined;
           const res = await j.savePrompts({
             floor: candidateFloor,
+            manual: manualVal,
             month: monthVal || undefined,
             year: yearVal || undefined,
             entryOverrides: entryEdits,
@@ -436,23 +457,32 @@ export function configuration(ui, p) {
     }
 
     promptInputs = {};
+    touchedPrompts = new Set();
     for (const [kind, label, fallback] of [
       ["floor", "楼层摘要提示词（自动滑动窗口摘要使用）", s.prompt],
-      ["month", "剧情总结提示词（手动选范围/分批与月度总结使用）", s.monthPrompt],
-      ["year", "年度总结提示词", s.yearPrompt],
+      [
+        "manual",
+        "手动总结提示词（手动选范围/逐回合总结使用；留空则沿用楼层摘要或预设总结条目）",
+        "",
+      ],
+      ["month", "月度总结提示词（阶段大总结使用）", s.monthPrompt],
+      ["year", "年度总结提示词（阶段大总结使用）", s.yearPrompt],
     ]) {
       const initial =
         (typeof overrides[kind] === "string" && overrides[kind].trim()
           ? overrides[kind]
-          : null) ?? (joinKind(kind) || fallback);
+          : null) ?? (kind === "manual" ? "" : joinKind(kind) || fallback);
       const input = ui.field(edits, label, initial, "textarea");
       promptInputs[kind] = input;
       input.oninput = () => {
-        overrides[kind] = input.value;
+        touchedPrompts.add(kind);
+        if (input.value.trim()) overrides[kind] = input.value;
+        else delete overrides[kind];
       };
       ui.button(edits, "恢复默认" + label.split("（")[0], () => {
-        const resetVal = joinKind(kind) || fallback;
+        const resetVal = kind === "manual" ? "" : joinKind(kind) || fallback;
         input.value = resetVal;
+        touchedPrompts.add(kind);
         delete overrides[kind];
       });
     }
@@ -460,11 +490,22 @@ export function configuration(ui, p) {
     const promptSaveRow = E("div", undefined, "sj-inline-row");
     const savePromptBtn = ui.button(promptSaveRow, "保存提示词", async () => {
       const floorText = String(promptInputs.floor?.value ?? "").trim();
-      const monthText = String(promptInputs.month?.value ?? "").trim();
-      const yearText = String(promptInputs.year?.value ?? "").trim();
       if (!floorText) throw Error("楼层摘要提示词不能为空");
+      const manualText =
+        touchedPrompts.has("manual") || overrides.manual
+          ? String(promptInputs.manual?.value ?? "").trim()
+          : undefined;
+      const monthText =
+        touchedPrompts.has("month") || overrides.month
+          ? String(promptInputs.month?.value ?? "").trim()
+          : undefined;
+      const yearText =
+        touchedPrompts.has("year") || overrides.year
+          ? String(promptInputs.year?.value ?? "").trim()
+          : undefined;
       const res = await j.savePrompts({
         floor: floorText,
+        manual: manualText,
         month: monthText,
         year: yearText,
         entryOverrides: entryEdits,
@@ -473,8 +514,18 @@ export function configuration(ui, p) {
         preset: selectedMode === "preset" ? selectedPreset : "",
       });
       overrides.floor = floorText;
-      if (monthText) overrides.month = monthText;
-      if (yearText) overrides.year = yearText;
+      if (manualText !== undefined) {
+        if (manualText) overrides.manual = manualText;
+        else delete overrides.manual;
+      }
+      if (monthText !== undefined) {
+        if (monthText) overrides.month = monthText;
+        else delete overrides.month;
+      }
+      if (yearText !== undefined) {
+        if (yearText) overrides.year = yearText;
+        else delete overrides.year;
+      }
       clearSettingsDrafts(ui);
       ui.promptSaveStatus = res.verified
         ? `✓ 提示词已保存并完成读回核验（版本 v${res.revision}，楼层摘要提示词 ${res.activeFloorPrompt.length} 字已生效${res.promptMode === "preset" && res.preset ? ` · 固定预设：${res.preset}` : ""}）`
@@ -570,15 +621,27 @@ export function configuration(ui, p) {
         )
         .map((x) => x.identifier);
       const nextOverrides = { ...overrides };
+      const floorLive = promptInputs.floor?.value;
+      if (typeof floorLive === "string" && floorLive.trim()) {
+        nextOverrides.floor = floorLive.trim();
+        s.prompt = floorLive.trim();
+      }
+      if (touchedPrompts.has("manual") || overrides.manual) {
+        const manualLive = String(promptInputs.manual?.value ?? "").trim();
+        if (manualLive) nextOverrides.manual = manualLive;
+        else delete nextOverrides.manual;
+      }
       for (const [kind, settingKey] of [
-        ["floor", "prompt"],
         ["month", "monthPrompt"],
         ["year", "yearPrompt"],
       ]) {
-        const liveVal = promptInputs[kind]?.value;
-        if (typeof liveVal === "string" && liveVal.trim()) {
-          nextOverrides[kind] = liveVal.trim();
-          s[settingKey] = liveVal.trim();
+        if (!touchedPrompts.has(kind) && !overrides[kind]) continue;
+        const liveVal = String(promptInputs[kind]?.value ?? "").trim();
+        if (liveVal) {
+          nextOverrides[kind] = liveVal;
+          s[settingKey] = liveVal;
+        } else {
+          delete nextOverrides[kind];
         }
       }
       s.promptOverrides = nextOverrides;
@@ -649,6 +712,20 @@ export function configuration(ui, p) {
     s.excludeTags ?? M.defaults.excludeTags,
   );
 
+  const toggleTagInTarget = (tag) => {
+    const inp =
+      filterModeSelect.value === "whitelist" ? whitelistInput : excludeTagsInput;
+    const cur = inp.value
+      .split(/[,，]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const next = cur.includes(tag)
+      ? cur.filter((x) => x !== tag)
+      : [...cur, tag];
+    inp.value = next.join(",");
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
   const scannedTags = M.scanChatTags(j.src);
   if (scannedTags.length) {
     const chipWrap = E("div", undefined, "sj-tag-chips");
@@ -661,29 +738,48 @@ export function configuration(ui, p) {
     );
     const chipRow = E("div", undefined, "sj-inline-row");
     for (const item of scannedTags.slice(0, 16)) {
-      const targetInput = () =>
-        filterModeSelect.value === "whitelist" ? whitelistInput : excludeTagsInput;
-      const chipBtn = ui.button(
-        chipRow,
-        `<${item.tag}> (${item.count})`,
-        () => {
-          const inp = targetInput();
-          const cur = inp.value
-            .split(/[,，]+/)
-            .map((x) => x.trim())
-            .filter(Boolean);
-          const next = cur.includes(item.tag)
-            ? cur.filter((x) => x !== item.tag)
-            : [...cur, item.tag];
-          inp.value = next.join(",");
-          inp.dispatchEvent(new Event("input", { bubbles: true }));
-        },
+      const chipBtn = ui.button(chipRow, `<${item.tag}> (${item.count})`, () =>
+        toggleTagInTarget(item.tag),
       );
       chipBtn.className = item.isNoise ? "sj-tag-chip sj-tag-noise" : "sj-tag-chip";
     }
     chipWrap.append(chipRow);
     cleanSection.append(chipWrap);
   }
+
+  const presetScanBox = E("div", undefined, "sj-tag-chips");
+  const renderPresetTagChips = () => {
+    presetScanBox.replaceChildren();
+    const detected = scanPresetTags(entries);
+    if (!detected.length) {
+      presetScanBox.append(
+        E("small", "当前预设中未扫描到明显的正文/摘要标签候选。", "sj-help"),
+      );
+      return;
+    }
+    presetScanBox.append(
+      E(
+        "small",
+        "从当前预设扫描到的标签候选（点击快速加入/移出当前列表）：",
+        "sj-help",
+      ),
+    );
+    const row = E("div", undefined, "sj-inline-row");
+    for (const item of detected.slice(0, 16)) {
+      const kindBadge =
+        item.kind === "summary"
+          ? " · 摘要"
+          : item.kind === "content"
+            ? " · 正文"
+            : "";
+      const btn = ui.button(row, `<${item.tag}>${kindBadge}`, () =>
+        toggleTagInTarget(item.tag),
+      );
+      btn.className = "sj-tag-chip";
+    }
+    presetScanBox.append(row);
+  };
+  cleanSection.append(presetScanBox);
 
   const syncCleanVisibility = () => {
     const isWL = filterModeSelect.value === "whitelist";
@@ -709,6 +805,7 @@ export function configuration(ui, p) {
       : "清洗配置已写入，请查看诊断区。";
   });
   saveCleanBtn.className = "sj-btn-accent";
+  ui.button(cleanActions, "从当前预设扫描标签", () => renderPresetTagChips());
   ui.button(cleanActions, "预览最新楼层清洗效果", () => {
     const sample = [...j.src].reverse().find((x) => !x.isTrueSystem);
     if (!sample) throw Error("当前没有可预览的楼层");
@@ -722,7 +819,56 @@ export function configuration(ui, p) {
     cleanPreviewOut.hidden = false;
     cleanPreviewOut.textContent = `【第 ${sample.index} 楼发送正文预览（${previewText.length} 字）】\n${previewText || "（清洗后为空）"}`;
   });
-  cleanSection.append(cleanActions, cleanPreviewOut);
+
+  // Scheme export/import (inspired by preset tag scheme backup/restore)
+  const schemeFile = E("input");
+  schemeFile.type = "file";
+  schemeFile.accept = ".json";
+  schemeFile.hidden = true;
+  schemeFile.onchange = () => {
+    ui.run(async () => {
+      const f = schemeFile.files?.[0];
+      if (!f) return;
+      if (f.size > 2_000_000) throw Error("方案文件超过 2MB");
+      const data = JSON.parse(await f.text());
+      const cfg = data?.cleaning ?? data;
+      if (!cfg || typeof cfg !== "object") throw Error("不是有效的清洗与标签方案文件");
+      await j.change(() => {
+        if (cfg.tagFilterMode === "whitelist" || cfg.tagFilterMode === "blacklist")
+          s.tagFilterMode = cfg.tagFilterMode;
+        if (typeof cfg.whitelistTags === "string")
+          s.whitelistTags = cfg.whitelistTags.trim();
+        if (cfg.whitelistFallback === "cleaned" || cfg.whitelistFallback === "strict")
+          s.whitelistFallback = cfg.whitelistFallback;
+        if (typeof cfg.excludeTags === "string")
+          s.excludeTags = cfg.excludeTags.trim();
+        if (typeof cfg.timeTag === "string") s.timeTag = cfg.timeTag.trim();
+        if (typeof cfg.timePattern === "string") {
+          if (cfg.timePattern.trim()) new RegExp(cfg.timePattern.trim());
+          s.timePattern = cfg.timePattern.trim();
+        }
+      }, "导入清洗与标签方案");
+      clearSettingsDrafts(ui);
+      ui.cleanSaveStatus = "✓ 已导入清洗与标签方案并完成保存核验。";
+    });
+  };
+  const schemeRow = E("div", undefined, "sj-inline-row");
+  ui.button(schemeRow, "导出清洗方案", () => {
+    ui.download("story-journal-cleaning-scheme.json", {
+      format: "story-journal-cleaning-scheme",
+      version: 1,
+      cleaning: {
+        tagFilterMode: filterModeSelect.value,
+        whitelistTags: whitelistInput.value.trim(),
+        whitelistFallback: whitelistFallbackSelect.value,
+        excludeTags: excludeTagsInput.value.trim(),
+        timeTag: s.timeTag ?? "",
+        timePattern: s.timePattern ?? "",
+      },
+    });
+  });
+  ui.button(schemeRow, "导入清洗方案", () => schemeFile.click());
+  cleanSection.append(cleanActions, schemeRow, schemeFile, cleanPreviewOut);
   if (ui.cleanSaveStatus) {
     cleanSection.append(E("small", ui.cleanSaveStatus, "sj-save-ok"));
   }
@@ -896,11 +1042,11 @@ export function configuration(ui, p) {
   const transferBox = disclosure(p, "备份、导入与恢复（JSON 文件）");
   ui.transfer(transferBox);
 
-  const troubleshoot = disclosure(p, "窗口、分批与日期排查（低频）");
+  const troubleshoot = disclosure(p, "窗口与日期排查（低频）");
   troubleshoot.append(
     E(
       "small",
-      "正常情况下日期与记忆长度由插件自动处理；仅当特定预设格式无法识别或需调整滑动窗口/阈值时使用。",
+      "正常情况下日期与记忆长度由插件自动处理；已取消多回合打包切分，单回合摘要累计达到阈值 M 后可进入阶段大总结。",
       "sj-help",
     ),
   );
@@ -913,19 +1059,11 @@ export function configuration(ui, p) {
   windowField.min = "0";
   const thresholdField = ui.field(
     troubleshoot,
-    "大总结提醒阈值（已归档回合摘要数 M）",
+    "大总结提醒阈值（已归档单回合摘要数 M）",
     s.consolidateThreshold ?? 20,
     "number",
   );
   thresholdField.min = "1";
-  const batchField = ui.field(
-    troubleshoot,
-    "长篇分批大小（每批切分回合数，默认 10）",
-    s.batch ?? 10,
-    "number",
-  );
-  batchField.min = "1";
-  batchField.max = "50";
   const timeAnchor = ui.field(
     troubleshoot,
     "剧情初始日期锚点（可选，YYYY / YYYY-MM / YYYY-MM-DD）",
@@ -947,19 +1085,16 @@ export function configuration(ui, p) {
     j.change(() => {
       const w = Number(windowField.value);
       const m = Number(thresholdField.value);
-      const b = Number(batchField.value);
       if (!Number.isSafeInteger(w) || w < 0)
         throw Error("保留完整正文回合数须为非负整数");
       if (!Number.isSafeInteger(m) || m < 1)
         throw Error("大总结阈值 M 须为正整数");
-      if (!Number.isSafeInteger(b) || b < 1 || b > 50)
-        throw Error("分批大小须为 1–50 的整数");
       if (timeAnchor.value.trim() && !M.dateInfo(timeAnchor.value.trim()).value)
         throw Error("日期锚点格式无效");
       if (timePattern.value.trim()) new RegExp(timePattern.value.trim());
       s.window = w;
       s.consolidateThreshold = m;
-      s.batch = b;
+      s.batch = 1;
       s.timeAnchor = timeAnchor.value.trim();
       s.timeTag = timeTag.value.trim();
       s.timePattern = timePattern.value.trim();

@@ -857,7 +857,51 @@
   background: var(--sj-accent-soft);
   border-color: var(--sj-accent);
 }
-#sj-open { min-height: 34px; white-space: nowrap; writing-mode: horizontal-tb; width: auto; }
+#sj-journal .sj-raw-output {
+  margin: 6px 0 4px;
+}
+#sj-journal .sj-raw-output > summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--sj-muted);
+  border-bottom: 0;
+  padding: 4px 0;
+}
+#sj-journal .sj-raw-output > pre {
+  max-height: 220px;
+  font-size: 11.5px;
+  margin: 4px 0 0;
+}
+
+/* Native SillyTavern Extension Drawer Alignment (v1.3) */
+#sj-drawer .sj-drawer-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 2px 8px;
+}
+#sj-drawer .sj-drawer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#sj-drawer #sj-open-book {
+  flex: 1;
+  margin: 0;
+}
+#sj-drawer .sj-drawer-version {
+  opacity: 0.72;
+  font-size: 12px;
+  white-space: nowrap;
+}
+#sj-drawer .sj-drawer-quick-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  cursor: pointer;
+}
 
 /* Responsive Breakpoints */
 @container (max-width: 650px) {

@@ -2,9 +2,216 @@
 
 const FLOOR_RE = /摘要|楼层记忆|summary/i;
 const ARCHIVE_RE = /总结|归档|月度|年度|consolidat|long.?term/i;
-const SETVAR_SUMMARY_RE = /\{\{(?:set|add)var::summary::([\s\S]*?)\}\}/gi;
+const SETVAR_SUMMARY_OPEN_RE =
+  /\{\{(?:set|add)(?:global)?var::([^:}]*summary[^:}]*|摘要|总结)::/gi;
 const SEGMENT_SUMMARY_RE =
   /<(?:片段\s*summary|summary\s*片段)[^>]*>([\s\S]*?)<\/(?:片段\s*summary|summary\s*片段)\s*>/gi;
+
+const PRESET_SCAN_IGNORE_TAGS = new Set([
+  "think",
+  "thinking",
+  "reasoning",
+  "analysis",
+  "tool",
+  "function",
+  "json",
+  "xml",
+  "code",
+  "pre",
+  "div",
+  "span",
+  "p",
+  "br",
+  "hr",
+  "img",
+  "a",
+  "b",
+  "i",
+  "u",
+  "s",
+  "em",
+  "strong",
+  "ul",
+  "ol",
+  "li",
+  "table",
+  "tr",
+  "td",
+  "th",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "style",
+  "script",
+  "details",
+]);
+const SUMMARY_TAG_WORDS = [
+  "摘要",
+  "总结",
+  "概要",
+  "概括",
+  "归纳",
+  "提炼",
+  "压缩",
+  "精简",
+  "回顾",
+  "前情",
+  "记忆",
+  "剧情",
+  "日志",
+  "备忘",
+  "记录",
+  "memo",
+  "note",
+  "journal",
+  "diary",
+  "digest",
+  "brief",
+  "plot",
+  "summary",
+  "recap",
+  "memory",
+  "log",
+  "record",
+];
+const SUMMARY_BODY_HINTS = [
+  "进行总结",
+  "进行摘要",
+  "详细总结",
+  "总结如下",
+  "总结格式",
+  "摘要如下",
+  "前情提要",
+  "记忆整理",
+  "剧情总结",
+  "简要总结",
+  "整理员",
+];
+const CONTENT_TAG_WORDS = [
+  "content",
+  "story",
+  "narrative",
+  "body",
+  "main",
+  "text",
+  "prose",
+  "chapter",
+  "正文",
+  "内容",
+  "故事",
+  "主体",
+];
+
+function isValidPresetTagName(tag) {
+  if (!tag || typeof tag !== "string") return false;
+  if (tag.length > 32) return false;
+  if (PRESET_SCAN_IGNORE_TAGS.has(tag.toLowerCase())) return false;
+  return /^[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5-]{0,31}$/.test(tag);
+}
+
+// Balanced-brace scanner for {{setvar::summary::...}} so nested macros like {{char}}/{{user}} never truncate early.
+function findSetvarSummaryBlocks(text) {
+  const raw = String(text ?? "");
+  const out = [];
+  SETVAR_SUMMARY_OPEN_RE.lastIndex = 0;
+  let m;
+  while ((m = SETVAR_SUMMARY_OPEN_RE.exec(raw)) !== null) {
+    const start = m.index;
+    const innerStart = start + m[0].length;
+    let depth = 2;
+    let i = innerStart;
+    while (i < raw.length && depth > 0) {
+      if (raw[i] === "{" && raw[i + 1] === "{") {
+        depth += 2;
+        i += 2;
+      } else if (raw[i] === "}" && raw[i + 1] === "}") {
+        depth -= 2;
+        if (depth === 0) {
+          out.push({
+            type: "setvar",
+            varName: m[1].trim(),
+            start,
+            end: i + 2,
+            full: raw.slice(start, i + 2),
+            inner: raw.slice(innerStart, i).trim(),
+            index: start,
+          });
+          SETVAR_SUMMARY_OPEN_RE.lastIndex = i + 2;
+          break;
+        }
+        i += 2;
+      } else {
+        i += 1;
+      }
+    }
+  }
+  return out;
+}
+
+export function scanPresetTags(entries = []) {
+  const scores = new Map();
+  const add = (tag, score, kind, fromSetvar = false) => {
+    if (!isValidPresetTagName(tag)) return;
+    const prev = scores.get(tag);
+    if (!prev || score > prev.score) {
+      scores.set(tag, {
+        tag,
+        score,
+        kind: prev?.kind === "summary" ? "summary" : kind,
+        fromSetvar: Boolean(prev?.fromSetvar || fromSetvar),
+      });
+    } else if (fromSetvar && !prev.fromSetvar) {
+      prev.fromSetvar = true;
+    }
+  };
+
+  for (const entry of entries ?? []) {
+    const content = String(entry?.content ?? "");
+    if (!content) continue;
+    const setvarTags = new Set();
+    for (const sm of content.matchAll(/\{\{(?:set|add)(?:global)?var::([^:}]+)::/gi)) {
+      const name = sm[1].trim();
+      if (isValidPresetTagName(name)) setvarTags.add(name);
+    }
+    const pairRe =
+      /<([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5-]{0,31})(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/g;
+    for (const pm of content.matchAll(pairRe)) {
+      const tag = pm[1];
+      const inner = pm[2] ?? "";
+      if (!isValidPresetTagName(tag)) continue;
+      const lower = tag.toLowerCase();
+      let score = 0;
+      let kind = "other";
+      if (SUMMARY_TAG_WORDS.some((w) => lower.includes(w.toLowerCase()))) {
+        score += 80;
+        kind = "summary";
+      }
+      if (SUMMARY_BODY_HINTS.some((w) => inner.includes(w))) {
+        score += 60;
+        kind = "summary";
+      }
+      if (CONTENT_TAG_WORDS.some((w) => lower === w || lower.includes(w))) {
+        score += 55;
+        if (kind === "other") kind = "content";
+      }
+      if (setvarTags.has(tag)) score += 15;
+      if (score >= 30) add(tag, score, kind, setvarTags.has(tag));
+    }
+    for (const name of setvarTags) {
+      const lower = name.toLowerCase();
+      if (SUMMARY_TAG_WORDS.some((w) => lower.includes(w.toLowerCase()))) {
+        add(name, 50, "summary", true);
+      }
+    }
+  }
+
+  return [...scores.values()].sort(
+    (a, b) => b.score - a.score || a.tag.localeCompare(b.tag),
+  );
+}
 
 export function listAvailablePresets(ctx) {
   const pm = ctx?.getPresetManager?.();
@@ -68,23 +275,36 @@ export function loadPresetByName(ctx, name = "") {
 
 export function detectMixedSummaryBlocks(text) {
   const raw = String(text ?? "");
-  const setvars = [...raw.matchAll(SETVAR_SUMMARY_RE)];
-  const segments = [...raw.matchAll(SEGMENT_SUMMARY_RE)];
-  const total = setvars.length + segments.length;
+  const setvars = findSetvarSummaryBlocks(raw);
+  const segments = [...raw.matchAll(SEGMENT_SUMMARY_RE)].map((m) => ({
+    type: "segment",
+    start: m.index,
+    end: m.index + m[0].length,
+    full: m[0],
+    inner: String(m[1] ?? "").trim(),
+    index: m.index,
+  }));
+  const all = [...setvars, ...segments].sort(
+    (a, b) => a.start - b.start || b.end - a.end,
+  );
+  // Deduplicate nested spans (e.g. a <片段summary> inside a {{setvar::summary::...}} block)
+  const topLevel = [];
+  for (const item of all) {
+    const prev = topLevel.at(-1);
+    if (prev && item.start >= prev.start && item.end <= prev.end) continue;
+    topLevel.push(item);
+  }
+  const setvarCount = topLevel.filter((x) => x.type === "setvar").length;
+  const segmentCount = topLevel.filter((x) => x.type === "segment").length;
+  const total = topLevel.length;
   const mixedTypes = setvars.length > 0 && segments.length > 0;
   return {
     isMixed: total > 1 || mixedTypes,
-    count: total,
-    setvarCount: setvars.length,
-    segmentCount: segments.length,
+    count: Math.max(total, setvars.length + segments.length),
+    setvarCount,
+    segmentCount,
     mixedTypes,
-    matches: [...setvars, ...segments]
-      .sort((a, b) => a.index - b.index)
-      .map((m) => ({
-        full: m[0],
-        inner: String(m[1] ?? "").trim(),
-        index: m.index,
-      })),
+    matches: topLevel,
   };
 }
 
@@ -92,21 +312,12 @@ export function extractPrimarySummarySegment(text) {
   const raw = String(text ?? "").trim();
   const info = detectMixedSummaryBlocks(raw);
   if (!info.isMixed || !info.matches.length) return raw;
-  // Keep only the first summary block and strip subsequent duplicate setvar/segment blocks
-  let keptFirst = false;
-  let result = raw.replace(
-    new RegExp(
-      `${SETVAR_SUMMARY_RE.source}|${SEGMENT_SUMMARY_RE.source}`,
-      "gi",
-    ),
-    (match) => {
-      if (!keptFirst) {
-        keptFirst = true;
-        return match;
-      }
-      return "";
-    },
-  );
+  // Keep only the first top-level summary block and strip all subsequent duplicate blocks
+  const dropSpans = info.matches.slice(1).sort((a, b) => b.start - a.start);
+  let result = raw;
+  for (const span of dropSpans) {
+    result = result.slice(0, span.start) + result.slice(span.end);
+  }
   result = result.replace(/\n{3,}/g, "\n\n").trim();
   return result || info.matches[0].full;
 }

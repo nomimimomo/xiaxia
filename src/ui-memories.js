@@ -145,6 +145,16 @@ export function renderRecordCard(ui, parent, r) {
   if (r.date?.conflict || r.date?.anchorInvalid) metaParts.push("日期依据待核对");
   card.append(E("small", metaParts.join(" · "), "sj-entry-meta"));
 
+  if (r.structured && !r.retired) {
+    const structParts = [];
+    if (r.structured.location) structParts.push(`地点：${r.structured.location}`);
+    if (r.structured.people?.length)
+      structParts.push(`人物：${r.structured.people.join("、")}`);
+    if (structParts.length) {
+      card.append(E("small", structParts.join(" · "), "sj-structured-meta"));
+    }
+  }
+
   let narrativeEl = null;
   if (r.retired) {
     card.append(

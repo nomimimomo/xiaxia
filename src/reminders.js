@@ -1,5 +1,5 @@
 import { pending, currentStoryDate, anniversaryNear } from "./model.js";
-import { holidaysOn } from "./important-dates.js";
+import { holidaysOn, unarchivedRecords } from "./important-dates.js";
 
 export function reminderItems(j) {
   if (!j?.db) return [];
@@ -17,17 +17,26 @@ export function reminderItems(j) {
       });
     }
   }
+  const thresholdM = Math.max(1, Number(s.consolidateThreshold ?? 20));
+  const unarchivedCount = unarchivedRecords(j.db).length;
   if (
     s.reminderContext !== false &&
-    (j.preview?.omitted?.some((x) => /预算|长度/.test(x.reason)) ||
+    (unarchivedCount >= thresholdM ||
+      j.preview?.omitted?.some((x) => /预算|长度/.test(x.reason)) ||
       (j.preview?.capacity &&
         j.preview.tokens >= j.preview.capacity.availableForMemory * 0.85 &&
         j.preview.tokens > 0))
   ) {
     items.push({
-      key: "context:" + Math.floor((j.preview?.tokens ?? 0) / 1000),
+      key:
+        unarchivedCount >= thresholdM
+          ? "consolidate:" + Math.floor(unarchivedCount / thresholdM)
+          : "context:" + Math.floor((j.preview?.tokens ?? 0) / 1000),
       type: "context",
-      text: "历史记忆较多，建议整理成总结。",
+      text:
+        unarchivedCount >= thresholdM
+          ? `已有 ${unarchivedCount} 条单层摘要达到大总结阈值（M=${thresholdM}），建议前往「整理」生成阶段总结。`
+          : "历史记忆较多，建议整理成总结。",
       view: "tasks",
     });
   }

@@ -5,9 +5,110 @@ import { recognizeDate } from "./time.js";
 export const KEY = "storyJournal";
 export const uid = randomId;
 export const clone = (x) => structuredClone(x);
+export const DEFAULT_BRANCH_ID = "main";
+
+export function activeBranchId(db) {
+  return db?.activeBranchId || DEFAULT_BRANCH_ID;
+}
+
+export function makeCompositeKey(
+  sourceId,
+  contentVersion,
+  branchId = DEFAULT_BRANCH_ID,
+) {
+  return `${String(sourceId ?? "")}::${String(contentVersion ?? "")}::${String(branchId || DEFAULT_BRANCH_ID)}`;
+}
+
+const PLACEHOLDER_VALUE_RE =
+  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|待确认|不详|—+|-+|空)$/i;
+
+function sanitizeStructuredField(value) {
+  const clean = String(value ?? "").trim();
+  if (!clean || PLACEHOLDER_VALUE_RE.test(clean)) return "";
+  return clean;
+}
+
+function sanitizePeopleList(value) {
+  const rawList = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/[、,，/／;；|｜]+/)
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const clean = sanitizeStructuredField(item);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function parseStructuredSummary(input, fallbackDate = "") {
+  let time = "";
+  let location = "";
+  let people = [];
+  let text = "";
+
+  if (input && typeof input === "object") {
+    time = sanitizeStructuredField(input.time ?? input.date ?? "");
+    location = sanitizeStructuredField(input.location ?? input.place ?? "");
+    people = sanitizePeopleList(input.people ?? input.characters ?? []);
+    text = String(input.text ?? input.summary ?? input.content ?? "").trim();
+  } else {
+    let raw = String(input ?? "").trim();
+    const fenced = raw
+      .replace(/^\s*```(?:json)?\s*/i, "")
+      .replace(/\s*```\s*$/, "")
+      .trim();
+    if (fenced.startsWith("{") && fenced.endsWith("}")) {
+      try {
+        const obj = JSON.parse(fenced);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          return parseStructuredSummary(obj, fallbackDate);
+        }
+      } catch {}
+    }
+    const lines = raw.split(/\r?\n/);
+    const narrativeLines = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      const timeMatch = trimmed.match(/^(?:[-*•]\s*)?(?:剧情)?时间\s*[:：]\s*(.+)$/);
+      if (timeMatch && !time) {
+        time = sanitizeStructuredField(timeMatch[1]);
+        continue;
+      }
+      const locMatch = trimmed.match(/^(?:[-*•]\s*)?(?:地点|场景)\s*[:：]\s*(.+)$/);
+      if (locMatch && !location) {
+        location = sanitizeStructuredField(locMatch[1]);
+        continue;
+      }
+      const pplMatch = trimmed.match(/^(?:[-*•]\s*)?(?:出场)?(?:人物|角色)\s*[:：]\s*(.+)$/);
+      if (pplMatch && !people.length) {
+        people = sanitizePeopleList(pplMatch[1]);
+        continue;
+      }
+      const sumMatch = trimmed.match(/^(?:[-*•]\s*)?(?:摘要(?:内容|正文)?|剧情(?:摘要|概述)?)\s*[:：]\s*(.+)$/);
+      if (sumMatch) {
+        narrativeLines.push(sumMatch[1].trim());
+        continue;
+      }
+      narrativeLines.push(line);
+    }
+    text = narrativeLines.join("\n").trim() || raw;
+  }
+
+  if (!time && fallbackDate) {
+    time = sanitizeStructuredField(fallbackDate);
+  }
+  return { time, location, people, text };
+}
+
 export const defaults = {
   window: 5,
-  batch: 5,
+  batch: 10,
+  consolidateThreshold: 20,
   inputBudget: 6000,
   outputBudget: 2000,
   budget: 1600,
@@ -44,7 +145,7 @@ export const defaults = {
   preset: "",
   promptIds: [],
   prompt:
-    "忠实记录本楼实际发生的剧情，使用连贯自然语言，不分析情感、不把未来计划写成事实。",
+    "忠实记录本楼实际发生的剧情，按已知正文提取时间、地点、出场人物与连贯叙事摘要；缺失依据的要素留空不编造，不分析情感、不把未来计划写成事实。",
   monthPrompt:
     "整理成连贯的月份剧情，合并重复日常，保留事件经过、实际结果及重要关联细节。",
   yearPrompt: "整理为精炼的年度经历，保留重要事件经过、结果与有意义的细节。",
@@ -65,9 +166,24 @@ export const defaults = {
 export function fresh(owner) {
   return {
     schema: 1,
+    formatVersion: "1.1",
     bookId: uid(),
     owner,
     revision: 0,
+    activeBranchId: DEFAULT_BRANCH_ID,
+    branches: [
+      {
+        id: DEFAULT_BRANCH_ID,
+        name: "主时间线",
+        parentBranchId: null,
+        forkedFromSourceId: null,
+        forkedAtIndex: null,
+        createdAt: Date.now(),
+        archivedHeadIndex: -1,
+        archivedSignature: [],
+      },
+    ],
+    branchAlert: null,
     records: [],
     archives: [],
     events: [],
@@ -79,6 +195,63 @@ export function fresh(owner) {
     growthCorrections: {},
     settings: clone(defaults),
   };
+}
+
+export function migrateDb(db) {
+  if (!db || typeof db !== "object") return db;
+  db.formatVersion = "1.1";
+  db.activeBranchId = db.activeBranchId || DEFAULT_BRANCH_ID;
+  if (!Array.isArray(db.branches) || !db.branches.length) {
+    db.branches = [
+      {
+        id: db.activeBranchId,
+        name: "主时间线",
+        parentBranchId: null,
+        forkedFromSourceId: null,
+        forkedAtIndex: null,
+        createdAt: Date.now(),
+        archivedHeadIndex: -1,
+        archivedSignature: [],
+      },
+    ];
+  } else if (!db.branches.some((b) => b.id === db.activeBranchId)) {
+    db.branches.push({
+      id: db.activeBranchId,
+      name: "主时间线",
+      parentBranchId: null,
+      forkedFromSourceId: null,
+      forkedAtIndex: null,
+      createdAt: Date.now(),
+      archivedHeadIndex: -1,
+      archivedSignature: [],
+    });
+  }
+  db.branchAlert ??= null;
+  for (const r of db.records ?? []) {
+    if (!r) continue;
+    r.branchId ??= db.activeBranchId;
+    r.contentVersion ??= r.hash;
+    r.compositeKey = makeCompositeKey(r.sourceId, r.hash, r.branchId);
+    r.archivedState ??= "archived";
+    if (!r.structured && typeof r.text === "string" && r.text) {
+      const parsed = parseStructuredSummary(r.text, r.date?.value ?? "");
+      r.structured = {
+        time: parsed.time,
+        location: parsed.location,
+        people: parsed.people,
+      };
+    }
+  }
+  for (const a of db.archives ?? []) {
+    if (a && !a.branchId) a.branchId = db.activeBranchId;
+  }
+  for (const t of db.tombstones ?? []) {
+    if (t && !t.branchId) t.branchId = db.activeBranchId;
+  }
+  for (const task of db.tasks ?? []) {
+    if (task && !task.branchId) task.branchId = db.activeBranchId;
+  }
+  return db;
 }
 export const fingerprint = digest;
 const sourceHashCache = new WeakMap(),
@@ -198,12 +371,221 @@ export function clean(raw, s) {
   return t.trim();
 }
 export const dateInfo = recognizeDate;
+export function detectTimelineState(db, src = []) {
+  const branchId = activeBranchId(db);
+  const by = new Map((src ?? []).map((x) => [x.id, x]));
+  const excluded = new Set(db?.settings?.excludedSourceIds ?? []);
+  const branchRecords = (db?.records ?? []).filter(
+    (r) =>
+      !r.imported &&
+      (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+      !excluded.has(r.sourceId),
+  );
+  // Deduplicate by sourceId (preferring the latest record for each sourceId in this branch)
+  const latestBySource = new Map();
+  for (const r of branchRecords) {
+    const prev = latestBySource.get(r.sourceId);
+    if (!prev || (r.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+      latestBySource.set(r.sourceId, r);
+    }
+  }
+  const uniqueArchived = [...latestBySource.values()].sort(
+    (a, b) => (a.index ?? 0) - (b.index ?? 0),
+  );
+  if (!uniqueArchived.length) {
+    return {
+      kind: "normal",
+      branchId,
+      totalArchived: 0,
+      matchedCount: 0,
+      missing: [],
+      changed: [],
+      lastMatchedIndex: -1,
+      hasNewTailAfterRollback: false,
+    };
+  }
+  const missing = [];
+  const changed = [];
+  let matchedCount = 0;
+  let lastMatchedIndex = -1;
+  const archivedSourceIds = new Set(uniqueArchived.map((r) => r.sourceId));
+  for (const r of uniqueArchived) {
+    const s = by.get(r.sourceId);
+    if (!s) {
+      missing.push({ sourceId: r.sourceId, hash: r.hash, index: r.index });
+    } else if (s.hash !== r.hash) {
+      changed.push({ sourceId: r.sourceId, hash: r.hash, index: s.index });
+    } else {
+      matchedCount++;
+      if (s.index > lastMatchedIndex) lastMatchedIndex = s.index;
+    }
+  }
+  const hasNewTailAfterRollback =
+    missing.length > 0 &&
+    src.some((s) => s.index > lastMatchedIndex && !archivedSourceIds.has(s.id));
+  const kind =
+    missing.length > 0
+      ? hasNewTailAfterRollback
+        ? "diverged"
+        : "rollback"
+      : changed.length > 0
+        ? "modified_archived"
+        : "normal";
+  return {
+    kind,
+    branchId,
+    totalArchived: uniqueArchived.length,
+    matchedCount,
+    missing,
+    changed,
+    lastMatchedIndex,
+    hasNewTailAfterRollback,
+  };
+}
+
+function refreshBranchSignature(db, src) {
+  const branchId = activeBranchId(db);
+  const branch = (db.branches ?? []).find((b) => b.id === branchId);
+  if (!branch) return;
+  const validRecs = (db.records ?? [])
+    .filter(
+      (r) =>
+        !r.imported &&
+        (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+        r.valid,
+    )
+    .sort((a, b) => a.index - b.index);
+  if (validRecs.length >= (branch.archivedSignature?.length ?? 0)) {
+    branch.archivedSignature = validRecs.map((r) => ({
+      sourceId: r.sourceId,
+      hash: r.hash,
+      index: r.index,
+    }));
+    branch.archivedHeadIndex = validRecs.at(-1)?.index ?? -1;
+  }
+}
+
+export function forkMemoryBranch(db, src = [], options = {}) {
+  migrateDb(db);
+  const prevBranchId = activeBranchId(db);
+  const state = detectTimelineState(db, src);
+  const newBranchId = "branch-" + uid();
+  const branchNumber = db.branches.length + 1;
+  const by = new Map((src ?? []).map((x) => [x.id, x]));
+  const matchingPrefix = (db.records ?? []).filter(
+    (r) =>
+      !r.imported &&
+      (r.branchId ?? DEFAULT_BRANCH_ID) === prevBranchId &&
+      by.get(r.sourceId)?.hash === r.hash,
+  );
+  const forkedFrom = matchingPrefix
+    .slice()
+    .sort((a, b) => (by.get(b.sourceId)?.index ?? -1) - (by.get(a.sourceId)?.index ?? -1))[0];
+  const newBranch = {
+    id: newBranchId,
+    name: options.name || `剧情分支 #${branchNumber}`,
+    parentBranchId: prevBranchId,
+    forkedFromSourceId: forkedFrom?.sourceId ?? null,
+    forkedAtIndex: forkedFrom ? by.get(forkedFrom.sourceId).index : state.lastMatchedIndex,
+    createdAt: Date.now(),
+    reason: options.reason || "回退后产生新剧情分支",
+    archivedHeadIndex: forkedFrom ? by.get(forkedFrom.sourceId).index : -1,
+    archivedSignature: [],
+  };
+  db.branches.push(newBranch);
+
+  // Inherit consistent matching prefix records into the new branch under new composite keys;
+  // all old-branch records remain completely preserved under prevBranchId!
+  const idRemap = new Map();
+  for (const r of matchingPrefix) {
+    const s = by.get(r.sourceId);
+    const nextId = uid();
+    idRemap.set(r.id, nextId);
+    db.records.push({
+      ...clone(r),
+      id: nextId,
+      index: s.index,
+      branchId: newBranchId,
+      contentVersion: s.hash,
+      compositeKey: makeCompositeKey(s.id, s.hash, newBranchId),
+      inheritedFrom: r.id,
+      valid: true,
+      updatedAt: Date.now(),
+    });
+  }
+
+  // Inherit valid archives whose ALL sources were inherited cleanly into the new branch.
+  for (const a of db.archives ?? []) {
+    if ((a.branchId ?? DEFAULT_BRANCH_ID) !== prevBranchId || !a.sources?.length) continue;
+    if (!a.sources.every((x) => idRemap.has(x.id))) continue;
+    db.archives.push({
+      ...clone(a),
+      id: uid(),
+      branchId: newBranchId,
+      sources: a.sources.map((x) => ({ ...x, id: idRemap.get(x.id) })),
+      inheritedFrom: a.id,
+      valid: true,
+    });
+  }
+
+  db.activeBranchId = newBranchId;
+  db.branchAlert = null;
+  reconcile(db, src);
+  log(
+    db,
+    "分支",
+    `已建立新记忆分支「${newBranch.name}」（继承 ${matchingPrefix.length} 条一致历史摘要，保留原分支版本）`,
+  );
+  return newBranch;
+}
+
+export function switchMemoryBranch(db, src = [], branchId) {
+  migrateDb(db);
+  if (!db.branches.some((b) => b.id === branchId)) {
+    throw Error("目标记忆分支不存在");
+  }
+  db.activeBranchId = branchId;
+  db.branchAlert = null;
+  reconcile(db, src);
+  log(db, "分支", `已切换至记忆分支：${branchId}`);
+  return db;
+}
+
+export function slidingWindowState(db, src = []) {
+  const windowSize = Math.max(0, Number(db?.settings?.window ?? 5));
+  const cutoff = Math.max(0, src.length - windowSize);
+  const windowFloors = src.slice(cutoff);
+  const outsideFloors = src.slice(0, cutoff);
+  const slidOutPending = cutoff > 0 ? pending(db, src, 0, cutoff - 1) : [];
+  const allPending = pending(db, src, 0, src.length - 1);
+  const defaultRange = {
+    start: allPending[0]?.index ?? Math.max(0, src.length - 1),
+    end: allPending.at(-1)?.index ?? Math.max(0, src.length - 1),
+    hasPending: allPending.length > 0,
+    pendingCount: allPending.length,
+  };
+  return {
+    windowSize,
+    cutoff,
+    windowFloors,
+    outsideFloors,
+    slidOutPending,
+    defaultRange,
+  };
+}
+
 export function reconcile(db, src) {
+  const branchId = activeBranchId(db);
   const by = new Map(src.map((x) => [x.id, x]));
   for (const r of db.records) {
     if (r.imported) continue;
+    const recBranch = r.branchId ?? DEFAULT_BRANCH_ID;
+    r.branchId = recBranch;
+    r.contentVersion ??= r.hash;
+    r.compositeKey = makeCompositeKey(r.sourceId, r.hash, recBranch);
     const s = by.get(r.sourceId);
     r.valid =
+      recBranch === branchId &&
       !!s &&
       s.hash === r.hash &&
       !(db.settings.excludedSourceIds ?? []).includes(r.sourceId);
@@ -216,22 +598,28 @@ export function reconcile(db, src) {
   const valid = new Map(
     db.records.filter((r) => r.valid).map((r) => [r.id, r]),
   );
-  for (const a of db.archives)
+  for (const a of db.archives) {
+    const arcBranch = a.branchId ?? DEFAULT_BRANCH_ID;
+    a.branchId = arcBranch;
     a.valid =
+      arcBranch === branchId &&
       a.sources.length > 0 &&
       a.sources.every(
         (x) =>
           valid.get(x.id)?.revision === x.revision &&
           !valid.get(x.id)?.date?.anchorInvalid,
       );
+  }
   for (const a of db.archives)
-    a.needsUpdate = db.records.some(
-      (r) =>
-        r.valid &&
-        !r.retired &&
-        r.date.value.startsWith(a.period) &&
-        !a.sources.some((s) => s.id === r.id),
-    );
+    a.needsUpdate =
+      (a.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+      db.records.some(
+        (r) =>
+          r.valid &&
+          !r.retired &&
+          r.date.value.startsWith(a.period) &&
+          !a.sources.some((s) => s.id === r.id),
+      );
   for (const e of db.events)
     e.valid =
       !e.retired &&
@@ -241,6 +629,30 @@ export function reconcile(db, src) {
     a.valid =
       (!a.eventId || db.events.some((e) => e.id === a.eventId && e.valid)) &&
       (a.sources ?? []).every((id) => valid.has(id));
+
+  const state = detectTimelineState(db, src);
+  if (state.kind === "rollback") {
+    db.branchAlert = {
+      kind: "rollback",
+      branchId,
+      missingCount: state.missing.length,
+      lastMatchedIndex: state.lastMatchedIndex,
+      message: `检测到对话已大幅回退至已归档楼层（缺失 ${state.missing.length} 条已归档摘要）。历史版本已完整保留，建议进行记忆重整或新建记忆分支。`,
+      at: Date.now(),
+    };
+  } else if (state.kind === "diverged") {
+    db.branchAlert = {
+      kind: "diverged",
+      branchId,
+      missingCount: state.missing.length,
+      lastMatchedIndex: state.lastMatchedIndex,
+      message: `检测到回退后产生了新的剧情走向（涉及 ${state.missing.length} 条历史已归档摘要）。建议建立新的记忆分支以隔离旧分支摘要。`,
+      at: Date.now(),
+    };
+  } else {
+    db.branchAlert = null;
+    refreshBranchSignature(db, src);
+  }
   return db;
 }
 export function active(db, src) {
@@ -248,17 +660,33 @@ export function active(db, src) {
   return db.records.filter((r) => r.valid && !r.retired);
 }
 export function upsert(db, s, text, extra = {}) {
+  const branchId = extra.branchId ?? activeBranchId(db);
+  const compositeKey = makeCompositeKey(s.id, s.hash, branchId);
   const old = db.records.find(
-    (r) => r.sourceId === s.id && r.hash === s.hash && !r.imported,
+    (r) =>
+      r.sourceId === s.id &&
+      r.hash === s.hash &&
+      (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+      !r.imported,
   );
   if (old?.manual) return false;
-  if (db.tombstones.some((t) => t.sourceId === s.id && t.hash === s.hash))
+  if (
+    db.tombstones.some(
+      (t) =>
+        t.sourceId === s.id &&
+        t.hash === s.hash &&
+        (!t.branchId || t.branchId === branchId),
+    )
+  )
     return false;
+  const parsed = parseStructuredSummary(extra.structured ? { ...extra.structured, text } : text);
+  const cleanText = parsed.text || String(text ?? "").trim();
   const previous = db.records
     .filter(
       (r) =>
         r.valid &&
         !r.imported &&
+        (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
         r.index < s.index &&
         r.date.value &&
         !r.date.conflict &&
@@ -266,7 +694,7 @@ export function upsert(db, s, text, extra = {}) {
     )
     .sort((a, b) => b.index - a.index)[0];
   const anchor = previous?.date.value ?? db.settings.timeAnchor ?? "";
-  let date = detectStoryDate(s.raw, text, anchor);
+  let date = detectStoryDate(s.raw, parsed.time ? `${parsed.time} ${cleanText}` : cleanText, anchor);
   if (date.inferred || date.historicalCandidates?.length) {
     if (previous)
       date.anchor = { sourceId: previous.sourceId, hash: previous.hash };
@@ -326,12 +754,22 @@ export function upsert(db, s, text, extra = {}) {
       date = { ...date, statusError: e.message };
     }
   }
+  const structured = {
+    time: parsed.time || (date.value && !date.conflict ? date.value : ""),
+    location: parsed.location,
+    people: parsed.people,
+  };
   const r = {
     id: old?.id ?? uid(),
     sourceId: s.id,
     index: s.index,
     hash: s.hash,
-    text,
+    contentVersion: s.hash,
+    branchId,
+    compositeKey,
+    archivedState: "archived",
+    text: cleanText,
+    structured,
     revision: (old?.revision ?? 0) + 1,
     date,
     valid: true,
@@ -340,12 +778,26 @@ export function upsert(db, s, text, extra = {}) {
     createdAt: old?.createdAt ?? Date.now(),
     updatedAt: Date.now(),
     ...extra,
+    branchId,
+    contentVersion: s.hash,
+    compositeKey,
+    structured: extra.structured
+      ? {
+          time: sanitizeStructuredField(extra.structured.time) || structured.time,
+          location: sanitizeStructuredField(extra.structured.location) || structured.location,
+          people: sanitizePeopleList(extra.structured.people).length
+            ? sanitizePeopleList(extra.structured.people)
+            : structured.people,
+        }
+      : structured,
   };
   if (old) Object.assign(old, r);
   else db.records.push(r);
+  refreshBranchSignature(db, [s]);
   return r;
 }
 export function pending(db, src, start = 0, end = src.length - 1) {
+  const branchId = activeBranchId(db);
   return src.filter(
     (s) =>
       s.index >= start &&
@@ -354,27 +806,79 @@ export function pending(db, src, start = 0, end = src.length - 1) {
       !(db.settings.excludedSourceIds
         ? db.settings.excludedSourceIds.includes(s.id)
         : db.settings.excluded.includes(s.index)) &&
-      !db.tombstones.some((t) => t.sourceId === s.id && t.hash === s.hash) &&
+      !db.tombstones.some(
+        (t) =>
+          t.sourceId === s.id &&
+          t.hash === s.hash &&
+          (!t.branchId || t.branchId === branchId),
+      ) &&
       !db.records.some(
         (r) =>
-          !r.imported && r.sourceId === s.id && r.hash === s.hash && r.valid,
+          !r.imported &&
+          (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+          r.sourceId === s.id &&
+          r.hash === s.hash &&
+          r.valid,
       ),
   );
 }
 export function validateBatch(raw, targets) {
-  const parsed = JSON.parse(
-    raw.replace(/^\s*```(?:json)?\s*/, "").replace(/\s*```\s*$/, ""),
-  );
-  if (!Array.isArray(parsed)) throw Error("批量输出必须为数组");
+  const cleaned = String(raw ?? "")
+    .replace(/^\s*```(?:json)?\s*/i, "")
+    .replace(/\s*```\s*$/, "")
+    .trim();
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    // Fallback: extract outermost JSON array if wrapped by surrounding prose.
+    const start = cleaned.indexOf("[");
+    const end = cleaned.lastIndexOf("]");
+    if (start >= 0 && end > start) {
+      parsed = JSON.parse(cleaned.slice(start, end + 1));
+    } else {
+      throw Error("批量输出不是合法 JSON 数组");
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    if (
+      targets.length === 1 &&
+      parsed &&
+      typeof parsed === "object" &&
+      parsed.id === targets[0].id
+    ) {
+      parsed = [parsed];
+    } else {
+      throw Error("批量输出必须为数组");
+    }
+  }
   const good = [],
     errors = [];
   for (const t of targets) {
     const xs = parsed.filter(
       (x) => x && typeof x === "object" && x.id === t.id,
     );
-    if (xs.length !== 1 || typeof xs[0].text !== "string" || !xs[0].text.trim())
+    const rawText = xs[0]?.text ?? xs[0]?.summary;
+    if (xs.length !== 1 || typeof rawText !== "string" || !rawText.trim()) {
       errors.push(t.id);
-    else good.push({ ...xs[0], text: xs[0].text.trim() });
+    } else {
+      const structured = parseStructuredSummary({
+        ...xs[0],
+        text: rawText.trim(),
+      });
+      good.push({
+        ...xs[0],
+        text: structured.text,
+        time: structured.time,
+        location: structured.location,
+        people: structured.people,
+        structured: {
+          time: structured.time,
+          location: structured.location,
+          people: structured.people,
+        },
+      });
+    }
   }
   return {
     good,
@@ -488,12 +992,20 @@ export function retire(db, plan) {
       continue;
     }
     if (p.action !== "retire") continue;
+    const rBranch = r.branchId ?? DEFAULT_BRANCH_ID;
     if (
-      !db.tombstones.some((t) => t.sourceId === r.sourceId && t.hash === r.hash)
+      !db.tombstones.some(
+        (t) =>
+          t.sourceId === r.sourceId &&
+          t.hash === r.hash &&
+          (t.branchId ?? DEFAULT_BRANCH_ID) === rBranch,
+      )
     )
       db.tombstones.push({
         sourceId: r.sourceId,
         hash: r.hash,
+        branchId: rBranch,
+        compositeKey: makeCompositeKey(r.sourceId, r.hash, rBranch),
         reason: p.reason,
       });
     r.text = "";
@@ -563,8 +1075,14 @@ export function importBook(db, p) {
 }
 export function health(db, src) {
   reconcile(db, src);
+  const win = slidingWindowState(db, src);
   return {
     存档: db.owner,
+    当前分支: activeBranchId(db),
+    分支数量: (db.branches ?? []).length,
+    窗口长度N: win.windowSize,
+    大总结阈值M: Number(db.settings?.consolidateThreshold ?? 20),
+    滑出待摘要: win.slidOutPending.length,
     有效摘要: db.records.filter((x) => x.valid && !x.retired).length,
     失效摘要: db.records.filter((x) => !x.valid).length,
     待摘要: pending(db, src).length,
@@ -706,9 +1224,15 @@ export const selection = chooseLayers;
 export function pruneRecovery(db, now = Date.now()) {
   db.undo = db.undo.filter((x) => now - x.at < 7 * 86400000).slice(-5);
   db.logs = db.logs.filter((x) => now - x.at < 7 * 86400000).slice(-200);
+  const currentBranch = activeBranchId(db);
+  const knownBranches = new Set((db.branches ?? []).map((b) => b.id));
   const kept = new Map();
   db.records = db.records.filter((r) => {
     if (r.valid || r.manual || r.protected || r.imported) return true;
+    // Preserve archived records belonging to historical memory branches!
+    if (r.branchId && r.branchId !== currentBranch && knownBranches.has(r.branchId)) {
+      return true;
+    }
     const at = r.updatedAt ?? r.createdAt ?? now;
     if (now - at > 7 * 86400000) return false;
     const n = kept.get(r.sourceId) ?? 0;

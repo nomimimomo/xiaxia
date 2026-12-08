@@ -42,7 +42,7 @@ const sync = () => {
     if (
       epoch !== journal.epoch ||
       journal.busy ||
-      journal.generation ||
+      journal.isMainGenerating() ||
       !hasActiveChat(getContext())
     )
       return;
@@ -69,6 +69,7 @@ listen("CHAT_CHANGED", async () => {
   completedIds.clear();
   normalGeneration = false;
   journal.generation = false;
+  journal.generationStartedAt = 0;
   await journal.load();
   if (hasActiveChat(getContext())) {
     await journal.inject();
@@ -92,24 +93,37 @@ listen("MESSAGE_RECEIVED", async (index) => {
   if (source && normalGeneration) completedIds.add(source.id);
   sync();
 });
-listen("GENERATION_STARTED", (type) => {
+listen("GENERATION_STARTED", (type, params, dryRun) => {
+  // Ignore dry-runs, quiet prompts (including plugin's own API calls), and busy plugin tasks
+  // so main-chat generation lock never triggers false positives!
+  if (dryRun || type === "quiet" || journal.busy) return;
   journal.generation = true;
-  normalGeneration = type === "normal";
+  journal.generationStartedAt = Date.now();
+  // Only normal responses advance the sliding window; swipe/regenerate/continue rolls are isolated.
+  normalGeneration = type === "normal" || type === undefined;
   completedIds.clear();
+  if (ui.root.open && ui.view === "tasks") ui.render();
 });
 listen("GENERATION_ENDED", async () => {
   journal.generation = false;
+  journal.generationStartedAt = 0;
   const ids = [...completedIds];
   completedIds.clear();
+  const wasNormal = normalGeneration;
   normalGeneration = false;
-  await summarizeCompleted(journal, ids);
+  if (wasNormal && ids.length) {
+    await summarizeCompleted(journal, ids);
+  }
   sync();
+  if (ui.root.open) ui.render();
 });
 listen("GENERATION_STOPPED", () => {
   completedIds.clear();
   normalGeneration = false;
   journal.generation = false;
+  journal.generationStartedAt = 0;
   sync();
+  if (ui.root.open) ui.render();
 });
 listen("GENERATION_AFTER_COMMANDS", async (type, params, dryRun) => {
   journal.suppressNative =

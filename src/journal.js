@@ -11,11 +11,12 @@ import {
 import { archiveInput } from "./archive.js";
 import { validDate } from "./time.js";
 import { storyCalendarIndex } from "./new-date.js";
-import { runSummaryTask } from "./tasks.js";
+import { runSummaryTask, computeBatchChunks } from "./tasks.js";
 import { recordUndo, restoreUndo } from "./recovery.js";
 import {
   canonicalJson,
   chatIdentity,
+  detectHostGenerating,
   extractChatMetadata,
   hasActiveChat,
   listConnectionProfiles,
@@ -33,6 +34,9 @@ function idleTaskState() {
     running: false,
     kind: "",
     phase: "",
+    batchCurrent: 0,
+    batchTotal: 0,
+    floorRange: "",
     done: 0,
     total: 0,
     failed: 0,
@@ -47,12 +51,43 @@ export class Journal {
     this.context = getContext;
     this.busy = false;
     this.stopped = false;
+    this.paused = false;
     this.generation = false;
+    this.generationStartedAt = 0;
     this.saved = false;
     this.hasChat = false;
     this.epoch = 0;
     this.queue = Promise.resolve();
     this.taskState = idleTaskState();
+  }
+
+  isMainGenerating() {
+    if (!this.generation) return false;
+    const hostState = detectHostGenerating(this.context());
+    if (hostState === false) {
+      this.generation = false;
+      this.generationStartedAt = 0;
+      return false;
+    }
+    if (
+      this.generationStartedAt > 0 &&
+      Date.now() - this.generationStartedAt > 5 * 60 * 1000 &&
+      hostState !== true
+    ) {
+      this.generation = false;
+      this.generationStartedAt = 0;
+      return false;
+    }
+    return true;
+  }
+
+  pauseTask() {
+    if (!this.busy) return;
+    this.paused = true;
+    this.setTaskState({
+      phase: "已请求暂停：将在当前批次完成后暂停并保留已完成结果…",
+      message: "当前批次完成后自动暂停，已保存的批次不会重复调用模型。",
+    });
   }
 
   setTaskState(patch) {
@@ -74,17 +109,19 @@ export class Journal {
   assertNotBusy() {
     if (this.busy) {
       const detail = this.taskState?.phase ? `（${this.taskState.phase}）` : "";
-      throw Error(`已有整理任务正在运行中${detail}，请等待完成或点击「停止整理」`);
+      throw Error(`已有整理任务正在运行中${detail}，请等待完成或点击「暂停/停止」`);
     }
-    if (this.generation) {
+    if (this.isMainGenerating()) {
       throw Error("正文正在生成中，请等正文输出完成后再执行整理");
     }
   }
 
   forceUnlockTask() {
     this.stopped = true;
+    this.paused = false;
     this.busy = false;
     this.generation = false;
+    this.generationStartedAt = 0;
     this.context()?.activateSendButtons?.();
     this.setTaskState({
       running: false,
@@ -130,12 +167,78 @@ export class Journal {
     return storyCalendarIndex(this.db, this.src);
   }
 
+  windowState() {
+    return M.slidingWindowState(this.db, this.src);
+  }
+
+  batchChunks(batchSize = null) {
+    return computeBatchChunks(this.db, this.src, batchSize);
+  }
+
+  async forkBranch(name = "", reason = "手动新建记忆分支") {
+    this.assertWritable();
+    await this.change((db) => {
+      M.forkMemoryBranch(db, this.src, { name, reason });
+    }, "新建记忆分支");
+  }
+
+  async switchBranch(branchId) {
+    this.assertWritable();
+    await this.change((db) => {
+      M.switchMemoryBranch(db, this.src, branchId);
+    }, "切换记忆分支");
+  }
+
+  async savePrompts({ floor, month, year, entryOverrides, selectedPromptIds } = {}) {
+    this.assertWritable();
+    await this.change((db) => {
+      const s = db.settings;
+      s.promptOverrides ??= {};
+      const applyKind = (kind, settingKey, value) => {
+        if (value === undefined) return;
+        const clean = String(value ?? "").trim();
+        if (clean) {
+          s.promptOverrides[kind] = clean;
+          s[settingKey] = clean;
+        } else {
+          delete s.promptOverrides[kind];
+        }
+      };
+      applyKind("floor", "prompt", floor);
+      applyKind("month", "monthPrompt", month);
+      applyKind("year", "yearPrompt", year);
+      if (entryOverrides && typeof entryOverrides === "object") {
+        s.entryOverrides = { ...(s.entryOverrides ?? {}), ...entryOverrides };
+      }
+      if (Array.isArray(selectedPromptIds)) {
+        s.selectedPromptIds = [...selectedPromptIds];
+      }
+      const key = (this.context().mainApi ?? "current") + ":" + this.preset();
+      s.activePromptPresetKey = key;
+      s.promptBindings ??= {};
+      s.promptBindings[key] = {
+        promptIds: s.promptIds,
+        archivePromptIds: s.archivePromptIds,
+        selectedPromptIds: s.selectedPromptIds,
+        promptOverrides: M.clone(s.promptOverrides),
+        entryOverrides: M.clone(s.entryOverrides ?? {}),
+      };
+    }, "保存摘要提示词");
+    return {
+      verified: this.saved,
+      revision: this.lastSave?.revision ?? this.db.revision,
+      activeFloorPrompt: this.prompts("floor"),
+    };
+  }
+
   async load() {
     const epoch = ++this.epoch;
     this.preview = null;
     this.stopped = true;
+    this.paused = false;
     this.busy = false;
     this.generation = false;
+    this.generationStartedAt = 0;
     this.taskState = idleTaskState();
     const c = this.context();
     if (!c.readOnly) c.setExtensionPrompt?.(M.KEY, "", 1, 0);
@@ -163,6 +266,12 @@ export class Journal {
       this.db.settings.autoHide = true;
       this.db.settings.summaryHidePolicy = 1;
     }
+    if (
+      !Number.isSafeInteger(this.db.settings.consolidateThreshold) ||
+      this.db.settings.consolidateThreshold < 1
+    ) {
+      this.db.settings.consolidateThreshold = M.defaults.consolidateThreshold;
+    }
     // Clean up removed legacy settings per latest specification.
     delete this.db.settings.autoMetabolism;
     delete this.db.settings.displayCount;
@@ -172,6 +281,7 @@ export class Journal {
     this.db.growthCorrections ??= {};
     this.db.owner = this.owner;
     this.db.bookId ??= M.uid();
+    M.migrateDb(this.db);
     const src = await M.sources(Array.isArray(c.chat) ? c.chat : []);
     if (epoch !== this.epoch) return;
     this.src = src;
@@ -184,7 +294,7 @@ export class Journal {
     M.reconcile(this.db, this.src);
     M.pruneRecovery(this.db);
     this.saved = false;
-    M.log(this.db, "读取", "读取当前存档，校验来源与派生记录");
+    M.log(this.db, "读取", "读取当前存档，校验来源、分支与派生记录");
   }
 
   async refresh() {
@@ -208,6 +318,22 @@ export class Journal {
       }
     }
     M.reconcile(this.db, this.src);
+    // Automatic memory branch isolation when rollback followed by new divergent story turns is detected:
+    // creates a new branch version while preserving all old-branch summaries intact.
+    if (!c.readOnly && this.db.branchAlert?.kind === "diverged") {
+      const prevAlert = this.db.branchAlert;
+      const forked = M.forkMemoryBranch(this.db, this.src, {
+        reason: "回退后产生新剧情走向，自动建立独立记忆分支",
+      });
+      this.db.branchAlert = {
+        kind: "forked",
+        branchId: forked.id,
+        parentBranchId: forked.parentBranchId,
+        missingCount: prevAlert.missingCount,
+        message: `检测到回退后产生新剧情，已自动建立新记忆分支「${forked.name}」并完整保留旧分支历史摘要，避免旧剧情污染新分支。`,
+        at: Date.now(),
+      };
+    }
     return this.src;
   }
 
@@ -413,20 +539,24 @@ export class Journal {
       s.selectedPromptIds = defaultSelectedPromptIds(entries);
       s.presetInitialized = true;
     }
-    const key = (this.context().mainApi ?? "current") + ":" + this.preset();
+    const presetName = this.preset();
+    const key = (this.context().mainApi ?? "current") + ":" + presetName;
     if (s.promptMode === "follow" && s.activePromptPresetKey !== key) {
       s.promptBindings ??= {};
+      const prevPresetName = s.activePromptPresetKey
+        ? s.activePromptPresetKey.slice(s.activePromptPresetKey.indexOf(":") + 1)
+        : "";
       if (s.activePromptPresetKey)
         s.promptBindings[s.activePromptPresetKey] = {
           promptIds: s.promptIds,
           archivePromptIds: s.archivePromptIds,
           selectedPromptIds: s.selectedPromptIds,
-          promptOverrides: s.promptOverrides,
-          entryOverrides: s.entryOverrides ?? {},
+          promptOverrides: M.clone(s.promptOverrides ?? {}),
+          entryOverrides: M.clone(s.entryOverrides ?? {}),
         };
       const saved = s.promptBindings[key];
       if (saved) Object.assign(s, M.clone(saved));
-      else if (s.activePromptPresetKey) {
+      else if (s.activePromptPresetKey && prevPresetName !== presetName) {
         s.promptIds = ids;
         s.archivePromptIds = detectPromptIds(entries, "archive");
         s.selectedPromptIds = defaultSelectedPromptIds(entries);
@@ -454,7 +584,7 @@ export class Journal {
   async extractRange(
     start = 0,
     end = this.src.length - 1,
-    { silent = false } = {},
+    { silent = false, ranges = null } = {},
   ) {
     this.assertWritable();
     this.assertNotBusy();
@@ -476,7 +606,12 @@ export class Journal {
       await this.refresh();
       this.hydratePreset();
       const rule = M.clone(this.rule());
-      const targets = M.pending(this.db, this.src, start, end);
+      const targets =
+        Array.isArray(ranges) && ranges.length
+          ? M.pending(this.db, this.src, start, end).filter((s) =>
+              ranges.some((r) => s.index >= r.start && s.index <= r.end),
+            )
+          : M.pending(this.db, this.src, start, end);
       let extracted = 0,
         failed = 0;
       const reasonSet = new Set();
@@ -496,8 +631,15 @@ export class Journal {
       }
       for (const s of targets) {
         try {
-          const ok = M.upsert(this.db, s, M.extract(s.raw, rule), {
+          const extractedRaw = M.extract(s.raw, rule);
+          const parsed = M.parseStructuredSummary(extractedRaw);
+          const ok = M.upsert(this.db, s, parsed.text || extractedRaw, {
             rule: { ...rule, preset: this.preset() },
+            structured: {
+              time: parsed.time,
+              location: parsed.location,
+              people: parsed.people,
+            },
           });
           if (ok) extracted++;
         } catch (e) {
@@ -588,7 +730,7 @@ export class Journal {
   }
 
   async request(prompt, settings = this.db.settings) {
-    if (this.generation) throw Error("正文生成中，请稍后执行摘要");
+    if (this.isMainGenerating()) throw Error("正文生成中，请稍后执行摘要");
     const c = this.context();
     const useProfile =
       settings.apiMode === "profile" ||
@@ -662,9 +804,17 @@ export class Journal {
     end = this.src.length - 1,
     single = false,
     regenerate = false,
+    options = {},
   ) {
     this.assertWritable();
-    return runSummaryTask(this, { start, end, single, regenerate });
+    return runSummaryTask(this, {
+      start,
+      end,
+      single,
+      regenerate,
+      ranges: options?.ranges ?? null,
+      batchSize: options?.batchSize ?? null,
+    });
   }
 
   async resumeTask(id, single = false) {
@@ -674,7 +824,7 @@ export class Journal {
 
   async generateFloorDraft(recordId) {
     this.assertWritable();
-    if (this.busy || this.generation) throw Error("请等待当前任务结束");
+    if (this.busy || this.isMainGenerating()) throw Error("请等待当前任务结束");
     await this.refresh();
     const record = this.db.records.find((r) => r.id === recordId),
       source = this.src.find((s) => s.id === record?.sourceId);
@@ -684,8 +834,8 @@ export class Journal {
       revision = record.revision,
       settings = M.clone(this.db.settings),
       prompt =
-        this.prompts() +
-        "\n只返回本楼实际发生剧情的叙事摘要。\n" +
+        this.prompts("floor") +
+        "\n只返回本楼实际发生剧情的叙事摘要（可按「时间：…\\n地点：…\\n人物：…\\n摘要：…」排版，未知项不编造）。\n" +
         M.clean(source.raw, settings);
     if (
       (await this.context().getTokenCountAsync(prompt)) > settings.inputBudget
@@ -703,17 +853,25 @@ export class Journal {
       )
         throw Error("草稿来源已变化");
       if (typeof text !== "string" || !text.trim()) throw Error("摘要返回为空");
+      const parsed = M.parseStructuredSummary(text.trim(), record.date?.value ?? "");
       return {
         recordId,
         sourceId: source.id,
         hash: source.hash,
+        branchId: M.activeBranchId(this.db),
+        compositeKey: M.makeCompositeKey(source.id, source.hash, M.activeBranchId(this.db)),
         revision,
-        text: text.trim(),
+        text: parsed.text || text.trim(),
+        structured: {
+          time: parsed.time,
+          location: parsed.location,
+          people: parsed.people,
+        },
         owner: this.owner,
       };
     } finally {
       this.busy = false;
-      if (epoch === this.epoch && !this.generation)
+      if (epoch === this.epoch && !this.isMainGenerating())
         this.context().activateSendButtons?.();
     }
   }
@@ -731,6 +889,7 @@ export class Journal {
       )
         throw Error("原文或摘要版本变化，草稿未采用");
       r.text = draft.text;
+      if (draft.structured) r.structured = draft.structured;
       r.revision++;
       r.manual = true;
       r.protected = true;
@@ -758,6 +917,7 @@ export class Journal {
       )
         throw Error("原文或摘要版本已变化，旧草稿未采用");
       record.text = draft.text;
+      if (draft.structured) record.structured = draft.structured;
       record.revision++;
       record.manual = true;
       record.protected = true;
@@ -767,7 +927,7 @@ export class Journal {
 
   async archive(period) {
     this.assertWritable();
-    if (this.busy || this.generation)
+    if (this.busy || this.isMainGenerating())
       throw Error("请先等待当前任务或正文生成结束");
     if (!/^\d{4}(-\d{2})?$/.test(period) || !validDate(period))
       throw Error("归档年月无效");
@@ -804,6 +964,7 @@ export class Journal {
         throw Error("来源已变化，草稿不可采用");
       return {
         id: old?.id ?? M.uid(),
+        branchId: M.activeBranchId(this.db),
         period,
         text: text.trim(),
         sources: versions,
@@ -813,7 +974,7 @@ export class Journal {
       };
     } finally {
       this.busy = false;
-      if (epoch === this.epoch && !this.generation)
+      if (epoch === this.epoch && !this.isMainGenerating())
         this.context().activateSendButtons?.();
     }
   }
@@ -890,6 +1051,7 @@ export class Journal {
     await this.refresh();
     if (!this.saved) return;
     const c = this.context(),
+      branchId = M.activeBranchId(this.db),
       changes = [];
     for (const s of this.src) {
       const m = c.chat[s.index];
@@ -899,6 +1061,7 @@ export class Journal {
         s.index < this.src.length - this.db.settings.window &&
         this.db.records.some(
           (r) =>
+            (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId &&
             r.sourceId === s.id &&
             r.hash === s.hash &&
             r.valid &&

@@ -5,23 +5,50 @@ export async function organize(
   start = 0,
   end = j.src.length - 1,
   redo = false,
+  options = {},
 ) {
   j.assertWritable();
   j.assertNotBusy?.();
-  if (j.busy || j.generation) throw Error("请等待当前任务结束");
+  if (j.busy || j.isMainGenerating?.() || j.generation)
+    throw Error("请等待当前任务结束");
   await j.refresh();
-  if (
-    !Number.isInteger(start) ||
-    !Number.isInteger(end) ||
-    start < 0 ||
-    end < start ||
-    end >= j.src.length
-  )
-    throw Error("楼层范围无效");
+  const hasRanges = Array.isArray(options?.ranges) && options.ranges.length > 0;
+  if (!hasRanges) {
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end >= j.src.length
+    )
+      throw Error("楼层范围无效");
+  } else {
+    for (const r of options.ranges) {
+      if (
+        !Number.isInteger(r.start) ||
+        !Number.isInteger(r.end) ||
+        r.start < 0 ||
+        r.end < r.start ||
+        r.end >= j.src.length
+      )
+        throw Error("所选批次范围无效");
+    }
+  }
   j.db.settings.autoHide = true;
-  if (j.db.settings.summaryMode !== "extract")
-    return j.batch(start, end, false, redo);
-  if (!redo) return j.extractRange(start, end);
+  if (j.db.settings.summaryMode !== "extract") {
+    return j.batch(start, end, !!options?.single, redo, {
+      ranges: hasRanges ? options.ranges : null,
+      batchSize: options?.batchSize,
+    });
+  }
+  if (!redo) {
+    if (hasRanges) {
+      const minStart = Math.min(...options.ranges.map((r) => r.start));
+      const maxEnd = Math.max(...options.ranges.map((r) => r.end));
+      return j.extractRange(minStart, maxEnd, { ranges: options.ranges });
+    }
+    return j.extractRange(start, end);
+  }
 
   const epoch = j.epoch;
   j.busy = true;
@@ -37,43 +64,88 @@ export async function organize(
   });
   try {
     const rule = M.clone(j.rule()),
+      branchId = M.activeBranchId(j.db),
       task = {
         id: M.uid(),
         owner: j.owner,
+        branchId,
         at: Date.now(),
         targets: [],
         done: [],
+        doneKeys: [],
         failed: [],
         drafts: [],
+        details: [],
         status: "done",
         kind: "extract",
         raw: "",
       };
-    for (const source of j.src.filter(
-      (s) => s.index >= start && s.index <= end,
-    )) {
+    const inScope = (idx) =>
+      hasRanges
+        ? options.ranges.some((r) => idx >= r.start && idx <= r.end)
+        : idx >= start && idx <= end;
+    for (const source of j.src.filter((s) => inScope(s.index))) {
       const record = j.db.records.find(
         (r) =>
           r.valid &&
           !r.retired &&
+          (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId &&
           r.sourceId === source.id &&
           r.hash === source.hash,
       );
       if (!record) continue;
-      task.targets.push({ id: source.id, hash: source.hash, index: source.index });
+      const cKey = M.makeCompositeKey(source.id, source.hash, branchId);
+      task.targets.push({
+        id: source.id,
+        hash: source.hash,
+        branchId,
+        compositeKey: cKey,
+        index: source.index,
+      });
       try {
-        const text = M.extract(source.raw, rule);
+        const extractedRaw = M.extract(source.raw, rule);
+        const parsed = M.parseStructuredSummary(extractedRaw, record.date?.value ?? "");
         task.drafts.push({
+          compositeKey: cKey,
+          branchId,
           recordId: record.id,
           sourceId: source.id,
           hash: source.hash,
           revision: record.revision,
-          text,
+          text: parsed.text || extractedRaw,
+          structured: {
+            time: parsed.time,
+            location: parsed.location,
+            people: parsed.people,
+          },
           manual: !!record.manual,
         });
         task.done.push(source.id);
+        task.doneKeys.push(cKey);
+        task.details.push({
+          compositeKey: cKey,
+          sourceId: source.id,
+          index: source.index,
+          status: "draft",
+          time: parsed.time,
+          location: parsed.location,
+          people: parsed.people,
+          text: parsed.text || extractedRaw,
+          reason: "",
+        });
       } catch (e) {
-        task.failed.push({ id: source.id, reason: e.message });
+        task.failed.push({ id: source.id, hash: source.hash, branchId, compositeKey: cKey, reason: e.message });
+        task.details.push({
+          compositeKey: cKey,
+          sourceId: source.id,
+          index: source.index,
+          status: "failed",
+          time: "",
+          location: "",
+          people: [],
+          text: "",
+          reason: e.message,
+        });
       }
     }
     if (!task.targets.length) throw Error("选定范围没有可重做的已有摘要");

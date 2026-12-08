@@ -5,6 +5,8 @@ import {
   enabledPresetIds,
   presetGroups,
   togglePresetGroup,
+  findDuplicateFloorPrompts,
+  deduplicateFloorPromptIds,
   inferRule,
 } from "./presets.js";
 import { mirrorWorld, worldBackup } from "./mirrors.js";
@@ -143,6 +145,7 @@ export function configuration(ui, p) {
   let selectedIds = new Set();
   let overrides = { ...(s.promptOverrides ?? {}) };
   let entryEdits = { ...(s.entryOverrides ?? {}) };
+  let promptInputs = {};
   let localRule = null;
 
   const presetSelect = ui.select(
@@ -303,7 +306,31 @@ export function configuration(ui, p) {
       renderGroups();
     }
 
-    const edits = disclosure(presetContent, "插件提示词与提取测试");
+    const edits = disclosure(presetContent, "插件提示词与提取测试", !!ui.promptSaveStatus);
+    const dupFloorPrompts = findDuplicateFloorPrompts(entries, [...selectedIds]);
+    if (dupFloorPrompts.length > 1) {
+      const dupNotice = E("div", undefined, "sj-sub-panel");
+      dupNotice.append(
+        E(
+          "small",
+          `检测到预设中同时启用了 ${dupFloorPrompts.length} 份楼层摘要提示词（${dupFloorPrompts
+            .map((x) => x.name || x.identifier)
+            .join("、")}），容易导致两版提示词混拼。`,
+          "sj-help",
+        ),
+      );
+      ui.button(dupNotice, "清理重复摘要版本（仅保留首条）", () => {
+        selectedIds = new Set(
+          deduplicateFloorPromptIds([...selectedIds], entries),
+        );
+        delete overrides.floor;
+        loadPresetEntries(false);
+        ui.promptSaveStatus = "已清理重复版本，请点击「保存提示词」使其生效。";
+        ui.render();
+      });
+      edits.append(dupNotice);
+    }
+
     const joinKind = (kind) => {
       const ids = new Set(selectedIds);
       return entries
@@ -317,20 +344,52 @@ export function configuration(ui, p) {
         .map((x) => entryEdits[x.identifier] ?? x.content)
         .join("\n");
     };
+    promptInputs = {};
     for (const [kind, label, fallback] of [
       ["floor", "楼层摘要提示词", s.prompt],
       ["month", "月份总结提示词", s.monthPrompt],
       ["year", "年度总结提示词", s.yearPrompt],
     ]) {
-      const initial = overrides[kind] ?? (joinKind(kind) || fallback);
+      const initial =
+        (typeof overrides[kind] === "string" && overrides[kind].trim()
+          ? overrides[kind]
+          : null) ?? (joinKind(kind) || fallback);
       const input = ui.field(edits, label, initial, "textarea");
+      promptInputs[kind] = input;
       input.oninput = () => {
         overrides[kind] = input.value;
       };
-      ui.button(edits, "重新拉取" + label, () => {
-        input.value = joinKind(kind) || fallback;
+      ui.button(edits, "恢复默认" + label, () => {
+        const resetVal = joinKind(kind) || fallback;
+        input.value = resetVal;
         delete overrides[kind];
       });
+    }
+
+    const promptSaveRow = E("div", undefined, "sj-inline-row");
+    const savePromptBtn = ui.button(promptSaveRow, "保存提示词", async () => {
+      const floorText = String(promptInputs.floor?.value ?? "").trim();
+      const monthText = String(promptInputs.month?.value ?? "").trim();
+      const yearText = String(promptInputs.year?.value ?? "").trim();
+      if (!floorText) throw Error("楼层摘要提示词不能为空");
+      const res = await j.savePrompts({
+        floor: floorText,
+        month: monthText,
+        year: yearText,
+        entryOverrides: entryEdits,
+        selectedPromptIds: [...selectedIds],
+      });
+      overrides.floor = floorText;
+      if (monthText) overrides.month = monthText;
+      if (yearText) overrides.year = yearText;
+      ui.promptSaveStatus = res.verified
+        ? `✓ 提示词已保存并完成读回核验（版本 v${res.revision}，楼层摘要提示词 ${res.activeFloorPrompt.length} 字已生效）`
+        : "提示词已写入，但未能完成服务端读回核验，请查看诊断信息。";
+    });
+    savePromptBtn.className = "sj-btn-accent";
+    edits.append(promptSaveRow);
+    if (ui.promptSaveStatus) {
+      edits.append(E("small", ui.promptSaveStatus, "sj-save-ok"));
     }
 
     const ruleStatus = E(
@@ -386,8 +445,8 @@ export function configuration(ui, p) {
   presetSelect.onchange = () => loadPresetEntries(true);
   loadPresetEntries(false);
 
-  ui.button(apiSection, "保存 API 与预设", () =>
-    j.change(() => {
+  ui.button(apiSection, "保存 API 与预设", async () => {
+    await j.change(() => {
       if (apiMode === "profile" && !selectedProfile)
         throw Error("已选择使用独立 API，请先选择一个可用的连接配置");
       s.apiMode = apiMode;
@@ -410,21 +469,44 @@ export function configuration(ui, p) {
             (x.taskRole === "archive" || x.taskRole === "shared"),
         )
         .map((x) => x.identifier);
-      s.promptOverrides = overrides;
-      s.entryOverrides = entryEdits;
-      if (selectedMode === "follow") {
-        s.activePromptPresetKey =
-          (j.context().mainApi ?? "current") + ":" + selectedPreset;
+      // Always capture live textarea values so edited prompts never revert to hardcoded defaults.
+      const nextOverrides = { ...overrides };
+      for (const [kind, settingKey] of [
+        ["floor", "prompt"],
+        ["month", "monthPrompt"],
+        ["year", "yearPrompt"],
+      ]) {
+        const liveVal = promptInputs[kind]?.value;
+        if (typeof liveVal === "string" && liveVal.trim()) {
+          nextOverrides[kind] = liveVal.trim();
+          s[settingKey] = liveVal.trim();
+        }
       }
+      s.promptOverrides = nextOverrides;
+      s.entryOverrides = entryEdits;
+      const presetKey = (j.context().mainApi ?? "current") + ":" + selectedPreset;
+      if (selectedMode === "follow") {
+        s.activePromptPresetKey = presetKey;
+      }
+      s.promptBindings ??= {};
+      s.promptBindings[presetKey] = {
+        promptIds: s.promptIds,
+        archivePromptIds: s.archivePromptIds,
+        selectedPromptIds: s.selectedPromptIds,
+        promptOverrides: M.clone(s.promptOverrides),
+        entryOverrides: M.clone(s.entryOverrides ?? {}),
+      };
       if (localRule) {
-        const key = (j.context().mainApi ?? "current") + ":" + selectedPreset;
-        s.rules[key] = {
+        s.rules[presetKey] = {
           ...localRule,
-          version: (s.rules[key]?.version ?? 0) + 1,
+          version: (s.rules[presetKey]?.version ?? 0) + 1,
         };
       }
-    }, "保存 API 与预设"),
-  );
+    }, "保存 API 与预设");
+    ui.promptSaveStatus = j.saved
+      ? `✓ API 与预设及提示词已保存并完成读回核验（版本 v${j.lastSave?.revision ?? j.db.revision}）`
+      : "设置已写入，请查看诊断区确认保存核验状态。";
+  });
   p.append(apiSection);
 
   // =========================================================================
@@ -607,11 +689,26 @@ export function configuration(ui, p) {
   );
   const windowField = ui.field(
     troubleshoot,
-    "模型保留最近完整正文层数",
+    "模型保留最近完整正文层数（滑动窗口 N）",
     s.window ?? 5,
     "number",
   );
   windowField.min = "0";
+  const thresholdField = ui.field(
+    troubleshoot,
+    "大总结提醒阈值（已归档单层摘要数 M）",
+    s.consolidateThreshold ?? 20,
+    "number",
+  );
+  thresholdField.min = "1";
+  const batchField = ui.field(
+    troubleshoot,
+    "长篇分批大小（每批切分层数，默认 10）",
+    s.batch ?? 10,
+    "number",
+  );
+  batchField.min = "1";
+  batchField.max = "50";
   const timeAnchor = ui.field(
     troubleshoot,
     "剧情初始日期锚点（可选，YYYY / YYYY-MM / YYYY-MM-DD）",
@@ -637,12 +734,20 @@ export function configuration(ui, p) {
   ui.button(tsRow, "保存排查规则", () =>
     j.change(() => {
       const w = Number(windowField.value);
+      const m = Number(thresholdField.value);
+      const b = Number(batchField.value);
       if (!Number.isSafeInteger(w) || w < 0)
         throw Error("保留完整正文层数须为非负整数");
+      if (!Number.isSafeInteger(m) || m < 1)
+        throw Error("大总结阈值 M 须为正整数");
+      if (!Number.isSafeInteger(b) || b < 1 || b > 50)
+        throw Error("分批大小须为 1–50 的整数");
       if (timeAnchor.value.trim() && !M.dateInfo(timeAnchor.value.trim()).value)
         throw Error("日期锚点格式无效");
       if (timePattern.value.trim()) new RegExp(timePattern.value.trim());
       s.window = w;
+      s.consolidateThreshold = m;
+      s.batch = b;
       s.timeAnchor = timeAnchor.value.trim();
       s.timeTag = timeTag.value.trim();
       s.timePattern = timePattern.value.trim();

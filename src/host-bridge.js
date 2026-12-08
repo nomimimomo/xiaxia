@@ -252,3 +252,38 @@ export function setMessageHiddenDom(index, hidden) {
   );
   if (node) node.setAttribute("is_system", String(!!hidden));
 }
+
+// Cross-check live SillyTavern host signals to avoid false-positive "generation in progress"
+// locks when a previous generation ended abnormally or a quiet prompt fired GENERATION_STARTED.
+// Returns `true` if definitely generating, `false` if definitely idle, or `null` if unknown.
+export function detectHostGenerating(c) {
+  if (typeof c?.isGenerating === "boolean") return c.isGenerating;
+  if (c?.streamingProcessor) {
+    if (typeof c.streamingProcessor.isFinished === "boolean") {
+      return !c.streamingProcessor.isFinished;
+    }
+    return true;
+  }
+  const doc = globalThis.document;
+  if (doc && typeof doc.querySelector === "function") {
+    const stopBtn = doc.querySelector("#mes_stop");
+    const sendBtn = doc.querySelector("#send_but");
+    if (stopBtn && sendBtn) {
+      const stopHidden =
+        stopBtn.hidden ||
+        stopBtn.style?.display === "none" ||
+        stopBtn.classList?.contains?.("displayNone") ||
+        (typeof globalThis.window?.getComputedStyle === "function" &&
+          globalThis.window.getComputedStyle(stopBtn)?.display === "none");
+      const sendVisible =
+        !sendBtn.hidden &&
+        sendBtn.style?.display !== "none" &&
+        !sendBtn.classList?.contains?.("displayNone") &&
+        (typeof globalThis.window?.getComputedStyle !== "function" ||
+          globalThis.window.getComputedStyle(sendBtn)?.display !== "none");
+      if (stopHidden && sendVisible) return false;
+      if (!stopHidden && !sendVisible) return true;
+    }
+  }
+  return null;
+}

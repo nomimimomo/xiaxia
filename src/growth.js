@@ -139,8 +139,31 @@ function collectCharacterBookText(activeChar) {
     .join("\n");
 }
 
-function collectActiveCharacterCardText(activeChar) {
-  if (!activeChar || typeof activeChar !== "object") return "";
+function collectWorldLoreText(ctx) {
+  const parts = [];
+  const buckets = [
+    ctx?.worldInfo?.entries,
+    ctx?.chatLore,
+    ctx?.characterLore,
+    ctx?.globalLore,
+  ];
+  for (const bucket of buckets) {
+    if (!bucket) continue;
+    const list = Array.isArray(bucket) ? bucket : Object.values(bucket);
+    for (const e of list) {
+      if (!e || typeof e !== "object") continue;
+      if (e.storyJournalMemory) continue; // Never re-parse our own injected summaries
+      if (e.enabled === false || e.disable === true) continue;
+      if (typeof e.content === "string" && e.content.trim()) {
+        parts.push(`${e.comment || e.name || ""}\n${e.content}`);
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+function collectActiveCharacterCardText(activeChar, ctx = null) {
+  if (!activeChar || typeof activeChar !== "object") return collectWorldLoreText(ctx);
   return [
     activeChar.description,
     activeChar.personality,
@@ -149,9 +172,67 @@ function collectActiveCharacterCardText(activeChar) {
     activeChar.data?.personality,
     activeChar.data?.scenario,
     collectCharacterBookText(activeChar),
+    collectWorldLoreText(ctx),
   ]
     .filter((x) => typeof x === "string" && x.trim())
     .join("\n");
+}
+
+export function storyElapsedSpan(startDate, endDate) {
+  const a = String(startDate ?? "").trim();
+  const b = String(endDate ?? "").trim();
+  if (!validDate(a) || !validDate(b)) return { days: null, label: "" };
+  if (a.length === 10 && b.length === 10) {
+    const startMs = Date.parse(a + "T00:00:00Z");
+    const endMs = Date.parse(b + "T00:00:00Z");
+    if (endMs < startMs) return { days: null, label: "" };
+    const totalDays = Math.round((endMs - startMs) / 86400000);
+    if (totalDays === 0) return { days: 0, label: "剧情同一天" };
+    if (totalDays < 31) return { days: totalDays, label: `剧情已过 ${totalDays} 天` };
+    const [sy, sm, sd] = a.split("-").map(Number);
+    const [ey, em, ed] = b.split("-").map(Number);
+    let years = ey - sy;
+    let months = em - sm;
+    let days = ed - sd;
+    if (days < 0) {
+      months -= 1;
+      const prevMonthDays = new Date(Date.UTC(ey, em - 1, 0)).getUTCDate();
+      days += prevMonthDays;
+    }
+    if (months < 0) {
+      years -= 1;
+      months += 12;
+    }
+    const parts = [];
+    if (years > 0) parts.push(`${years} 年`);
+    if (months > 0) parts.push(`${months} 个月`);
+    if (years === 0 && days > 0) parts.push(`${days} 天`);
+    return {
+      days: totalDays,
+      label: parts.length ? `剧情已过 ${parts.join(" ")}` : `剧情已过 ${totalDays} 天`,
+    };
+  }
+  if (a.length >= 7 && b.length >= 7) {
+    const sm = Number(a.slice(0, 4)) * 12 + Number(a.slice(5, 7));
+    const em = Number(b.slice(0, 4)) * 12 + Number(b.slice(5, 7));
+    if (em < sm) return { days: null, label: "" };
+    const diff = em - sm;
+    if (diff === 0) return { days: 0, label: "同一剧情月份" };
+    const years = Math.floor(diff / 12);
+    const months = diff % 12;
+    const parts = [];
+    if (years > 0) parts.push(`${years} 年`);
+    if (months > 0) parts.push(`${months} 个月`);
+    return { days: null, label: `剧情已过约 ${parts.join(" ")}` };
+  }
+  const sy = Number(a.slice(0, 4));
+  const ey = Number(b.slice(0, 4));
+  if (ey < sy) return { days: null, label: "" };
+  const diffYears = ey - sy;
+  return {
+    days: null,
+    label: diffYears === 0 ? "同一剧情年份" : `剧情已跨越 ${diffYears} 年`,
+  };
 }
 
 function collectUserPersonaText(ctx) {
@@ -385,9 +466,9 @@ export function extractCardImportantDates(ctx, profiles = []) {
     }
   }
 
-  // 2) Other explicit labeled important dates in character card / persona
+  // 2) Other explicit labeled important dates in character card / world lore / persona
   const sources = [
-    { owner: charName, text: collectActiveCharacterCardText(activeChar) },
+    { owner: charName, text: collectActiveCharacterCardText(activeChar, ctx) },
     { owner: ctx?.name1 || "", text: collectUserPersonaText(ctx) },
   ];
   const labelRe =
@@ -481,10 +562,16 @@ export function growthProfiles(db, src = [], ctx = {}) {
 
   const charName = activeChar?.name || ctx?.name2 || "";
   if (charName) {
-    addCandidate(charName, "character", collectActiveCharacterCardText(activeChar));
+    addCandidate(charName, "character", collectActiveCharacterCardText(activeChar, ctx));
   }
   if (ctx?.name1) {
-    addCandidate(ctx.name1, "user", collectUserPersonaText(ctx));
+    addCandidate(
+      ctx.name1,
+      "user",
+      [collectUserPersonaText(ctx), collectWorldLoreText(ctx)]
+        .filter(Boolean)
+        .join("\n"),
+    );
   }
   for (const name of birthdayMap.keys()) addCandidate(name, "related", "");
   for (const name of Object.keys(corrections)) addCandidate(name, "related", "");
@@ -654,6 +741,8 @@ export function growthProfiles(db, src = [], ctx = {}) {
       continue;
     }
 
+    const elapsed = storyElapsedSpan(firstKnownDate, now);
+
     profiles.push({
       name: cand.name,
       role: cand.role,
@@ -662,6 +751,10 @@ export function growthProfiles(db, src = [], ctx = {}) {
       currentAge,
       birthday,
       birthYear: birthday.length === 10 ? Number(birthday.slice(0, 4)) : null,
+      storyStartDate: firstKnownDate,
+      storyCurrentDate: now,
+      elapsedDays: elapsed.days,
+      elapsedLabel: elapsed.label,
       manual: !!corr?.manual,
       uncertain,
       basis,

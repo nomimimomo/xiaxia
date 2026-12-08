@@ -180,10 +180,17 @@ export function renderHandbook(ui, parent) {
   }
   parent.append(datesBox);
 
-  // 4. 人物与成长（简洁融入手账，不扩展为数值养成面板）
+  // 4. 人物与成长（聚焦“过了多久”与“角色现在几岁”，精简卡片不展示关系摘录）
   const growthSection = disclosure(
     parent,
     profiles.length ? `人物与成长（${profiles.length}）` : "人物与成长",
+  );
+  growthSection.append(
+    E(
+      "small",
+      "按当前剧情日期记录时间跨度与角色当前年龄（随剧情年份自动递增，缺依据时保留待确认，不编造）。",
+      "sj-help",
+    ),
   );
   if (profiles.length) {
     for (const profile of profiles) {
@@ -193,20 +200,12 @@ export function renderHandbook(ui, parent) {
         profile.currentAge === null ? "年龄待确认" : `${profile.currentAge} 岁`;
       const parts = [ageText];
       if (profile.birthday) parts.push(`生日 ${profile.birthday}`);
+      if (profile.elapsedLabel) parts.push(profile.elapsedLabel);
       info.append(
         E("strong", profile.name),
         E("small", " · " + parts.join(" · ")),
       );
       if (profile.basis) info.append(E("small", profile.basis, "sj-help"));
-      for (const change of profile.changes ?? []) {
-        info.append(
-          E(
-            "small",
-            `${change.date ? formatDateLabel(change.date) + " · " : ""}${change.text}`,
-            "sj-help",
-          ),
-        );
-      }
       card.append(info);
       if (!ui.isReadonly()) {
         ui.button(card, "校正", () => renderGrowthCorrector(ui, growthSection, profile));
@@ -215,7 +214,7 @@ export function renderHandbook(ui, parent) {
     }
   } else {
     growthSection.append(
-      E("p", "当前暂无可靠依据的人物年龄或成长记录，不会自动编造。", "sj-help"),
+      E("p", "当前暂无可靠依据的人物年龄或生日记录，不会自动编造。", "sj-help"),
     );
   }
 }

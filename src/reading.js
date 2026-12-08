@@ -14,5 +14,5 @@ export function memoryRows(db) {
 export function searchMemories(db,query) {
   const term=query.trim().toLocaleLowerCase();if(!term)return [];
   const linked=new Set(db.events.filter(e=>e.valid&&[e.title,e.text,e.keywords].join(' ').toLocaleLowerCase().includes(term)).flatMap(e=>e.sources));
-  return [...db.records.filter(r=>r.valid&&([r.text,r.date.value].join(' ').toLocaleLowerCase().includes(term)||linked.has(r.id))).map(r=>({kind:'record',value:r,index:r.index,date:r.date.value})),...db.archives.filter(a=>a.valid&&[a.text,a.period].join(' ').toLocaleLowerCase().includes(term)).map(a=>({kind:'archive',value:a,index:-1,date:a.period}))].sort((a,b)=>b.index-a.index||b.date.localeCompare(a.date));
+  return [...db.records.filter(r=>r.valid&&([r.text,r.date.value,r.structured?.time,r.structured?.location,...(r.structured?.people??[])].filter(Boolean).join(' ').toLocaleLowerCase().includes(term)||linked.has(r.id))).map(r=>({kind:'record',value:r,index:r.index,date:r.date.value})),...db.archives.filter(a=>a.valid&&[a.text,a.period].join(' ').toLocaleLowerCase().includes(term)).map(a=>({kind:'archive',value:a,index:-1,date:a.period}))].sort((a,b)=>b.index-a.index||b.date.localeCompare(a.date));
 }

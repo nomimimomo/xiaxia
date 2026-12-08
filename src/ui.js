@@ -37,6 +37,8 @@ export class JournalUI {
     this.hasOpened = false;
     this.lastLiveOwner = null;
     this.userChoseShelf = false;
+    this.selectedBatches = new Set();
+    this.promptSaveStatus = "";
     this.root = E("dialog", undefined, "sj-book");
     this.root.id = "sj-journal";
     document.body.append(this.root);
@@ -126,9 +128,13 @@ export class JournalUI {
         this.j.db?.records?.length,
         this.j.db?.tasks?.length,
         this.j.busy,
-        this.j.generation,
+        this.j.paused,
+        this.j.isMainGenerating?.() ?? this.j.generation,
         this.j.taskState?.outcome,
         this.j.taskState?.updatedAt,
+        this.j.db?.activeBranchId,
+        this.j.db?.branchAlert?.kind,
+        this.promptSaveStatus,
         this.view,
         this.query,
         this.error,
@@ -162,6 +168,8 @@ export class JournalUI {
     if (!this.liveJournal.db || this.liveJournal.owner !== currentOwner) {
       await this.liveJournal.load();
     }
+    // Reconcile host generation signal immediately on open so stale generation flags never lock buttons.
+    this.liveJournal.isMainGenerating?.();
 
     const sameLiveChat =
       this.hasOpened && this.lastLiveOwner === currentOwner;
@@ -189,6 +197,8 @@ export class JournalUI {
     this.activeBook = null;
     this.userChoseShelf = false;
     this.error = "";
+    this.promptSaveStatus = "";
+    this.selectedBatches.clear();
     this.resetCalendarState();
 
     if (hasChat) {
@@ -553,6 +563,27 @@ export class JournalUI {
       );
       this.button(hint, "打开聊天以整理", () => this.activateBook());
       r.append(hint);
+    }
+
+    if (this.view !== "shelf" && !this.isReadonly() && db.branchAlert) {
+      const alertBox = E("aside", db.branchAlert.message, "sj-branch-banner");
+      const btnRow = E("div", undefined, "sj-inline-row");
+      if (db.branchAlert.kind === "rollback") {
+        const forkBtn = this.button(btnRow, "新建记忆分支", () =>
+          this.j.forkBranch(),
+        );
+        forkBtn.className = "sj-btn-accent";
+        this.button(btnRow, "前往整理", () => {
+          this.view = "tasks";
+        });
+      } else {
+        this.button(btnRow, "知道了", () => {
+          db.branchAlert = null;
+          this.render();
+        });
+      }
+      alertBox.append(btnRow);
+      r.append(alertBox);
     }
 
     if (

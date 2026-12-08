@@ -57,9 +57,37 @@ export function classifyPresetEntry(entry) {
 
 export function detectPromptIds(entries, kind) {
   const re = kind === "floor" ? FLOOR_RE : ARCHIVE_RE;
-  return entries
-    .filter((x) => !x.marker && re.test(x.name ?? ""))
-    .map((x) => x.identifier);
+  const matched = entries.filter((x) => !x.marker && re.test(x.name ?? ""));
+  const enabled = matched.filter((x) => x.enabled !== false);
+  const pool = enabled.length ? enabled : matched;
+  // For floor summary prompts, avoid mixing duplicate versions by preferring enabled entries;
+  // if multiple versions are still enabled with the same role, keep the active latest/clean set
+  // and expose findDuplicateFloorPrompts() for explicit user cleanup in settings.
+  return pool.map((x) => x.identifier);
+}
+
+export function findDuplicateFloorPrompts(entries, selectedIds = null) {
+  const enabledSet = selectedIds ? new Set(selectedIds) : null;
+  const floorEntries = entries.filter((e) => {
+    if (!e || e.marker) return false;
+    const role = e.taskRole ?? classifyPresetEntry(e);
+    if (role !== "floor") return false;
+    return enabledSet ? enabledSet.has(e.identifier) : e.enabled !== false;
+  });
+  return floorEntries.length > 1 ? floorEntries : [];
+}
+
+export function deduplicateFloorPromptIds(selectedIds, entries, keepId = null) {
+  const dups = findDuplicateFloorPrompts(entries, selectedIds);
+  if (dups.length <= 1) return [...(selectedIds ?? [])];
+  const preferred =
+    (keepId && dups.find((x) => x.identifier === keepId)) ||
+    dups.find((x) => x.enabled !== false) ||
+    dups[0];
+  const drop = new Set(
+    dups.filter((x) => x.identifier !== preferred.identifier).map((x) => x.identifier),
+  );
+  return (selectedIds ?? []).filter((id) => !drop.has(id));
 }
 
 export function defaultSelectedPromptIds(entries) {
@@ -208,17 +236,22 @@ export function promptText(settings, entries, kind, substitute = (x) => x) {
       : kind === "year"
         ? "yearPrompt"
         : "monthPrompt";
-  if (settings.promptOverrides?.[kind] !== undefined)
-    return substitute(settings.promptOverrides[kind]);
+  const override = settings.promptOverrides?.[kind];
+  if (typeof override === "string" && override.trim())
+    return substitute(override);
   if (settings.promptMode === "builtin" || settings.promptMode === "custom")
-    return substitute(settings[key]);
+    return substitute(settings[key] ?? "");
   const ids = selectPromptIdsForKind(settings, entries, kind);
-  if (!ids?.length)
+  if (!ids?.length) {
+    if (typeof settings[key] === "string" && settings[key].trim() && !entries?.length) {
+      return substitute(settings[key]);
+    }
     throw Error(
       kind === "floor"
         ? "预设中未识别到摘要条目，请在 API 与预设中选择"
         : "预设中未识别到总结条目，请在 API 与预设中选择",
     );
+  }
   return ids
     .map((id) => {
       const p = entries.find((x) => x.identifier === id);

@@ -6,9 +6,18 @@ const RECALL_RE = /回忆|想起|记得|曾经|当年|从前/;
 
 export function isUserInputSource(source) {
   if (!source) return false;
-  if (source.user === true) return true;
-  const raw = String(source.raw ?? "").trim();
-  return /^<user[_-]?input\b[^>]*>[\s\S]*<\/user[_-]?input>$/i.test(raw);
+  if (source.user === true || source.is_user === true) return true;
+  const raw = String(source.raw ?? "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .trim();
+  if (!raw) return false;
+  if (/^<user[_-]?input\b[^>]*>[\s\S]*<\/user[_-]?input>$/i.test(raw))
+    return true;
+  // Also treat messages whose non-whitespace content is solely <userinput> blocks as userinput.
+  const stripped = raw
+    .replace(/<user[_-]?input\b[^>]*>[\s\S]*?<\/user[_-]?input>/gi, "")
+    .trim();
+  return /<user[_-]?input\b/i.test(raw) && !stripped;
 }
 
 export function detectStoryDate(raw, summary = "", anchor = "") {
@@ -81,7 +90,13 @@ export function sourceDates(db, src = []) {
         r.sourceId === source.id &&
         r.hash === source.hash,
     );
-    const date = rec?.date ?? detectStoryDate(source.raw, "", anchor);
+    const userInput = isUserInputSource(source);
+    let date = rec?.date;
+    if (!date) {
+      // Filter userinput floors from relative-date noise: only keep explicit dates on userinput floors.
+      const scanned = detectStoryDate(source.raw, "", userInput ? "" : anchor);
+      date = userInput && scanned.inferred ? unknownDate() : scanned;
+    }
     if (
       !excluded.has(source.id) &&
       date.value &&
@@ -93,7 +108,7 @@ export function sourceDates(db, src = []) {
       ...source,
       date,
       excluded: excluded.has(source.id),
-      isUserInput: isUserInputSource(source),
+      isUserInput: userInput,
     };
   });
 }

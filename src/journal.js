@@ -2,6 +2,7 @@ import { deliver } from "./native-delivery.js";
 import { contextPlan } from "./auto-context.js";
 import {
   listAvailablePresets,
+  loadPresetByName,
   presetEntries,
   detectPromptIds,
   defaultSelectedPromptIds,
@@ -10,8 +11,12 @@ import {
 } from "./presets.js";
 import { archiveInput } from "./archive.js";
 import { validDate } from "./time.js";
-import { storyCalendarIndex } from "./new-date.js";
-import { runSummaryTask, computeBatchChunks } from "./tasks.js";
+import {
+  detectStoryDate,
+  extractRawMetadata,
+  storyCalendarIndex,
+} from "./new-date.js";
+import { runSummaryTask, computeBatchChunks, cleanTurnText } from "./tasks.js";
 import { recordUndo, restoreUndo } from "./recovery.js";
 import {
   canonicalJson,
@@ -57,8 +62,111 @@ export class Journal {
     this.saved = false;
     this.hasChat = false;
     this.epoch = 0;
+    this.runToken = 0;
+    this._activeCancel = null;
     this.queue = Promise.resolve();
     this.taskState = idleTaskState();
+  }
+
+  isPluginDisabled() {
+    return Boolean(
+      this.db?.settings?.pluginDisabled ||
+        this.db?.settings?.summaryMode === "disabled",
+    );
+  }
+
+  assertEnabled() {
+    if (this.isPluginDisabled()) {
+      throw Error(
+        "当前处于「不启用插件」模式，已暂停摘要与总结；如需整理请先重新启用插件",
+      );
+    }
+  }
+
+  async setPluginDisabled(disabled) {
+    this.assertWritable();
+    const next = !!disabled;
+    if (next && this.busy) {
+      this.cancelTask("已切换为「不启用插件」，当前任务已取消并释放锁定。");
+    }
+    await this.change((db) => {
+      db.settings.pluginDisabled = next;
+      if (next) {
+        if (db.settings.summaryMode && db.settings.summaryMode !== "disabled") {
+          db.settings.prevSummaryMode = db.settings.summaryMode;
+        }
+        db.settings.summaryMode = "disabled";
+        db.settings.autoExtract = false;
+      } else if (db.settings.summaryMode === "disabled") {
+        db.settings.summaryMode = db.settings.prevSummaryMode || "extract";
+        db.settings.autoExtract = db.settings.summaryMode === "extract";
+      }
+    }, next ? "不启用插件" : "重新启用插件");
+    if (next) {
+      this.generation = false;
+      this.generationStartedAt = 0;
+      this.preview = null;
+      this.context()?.setExtensionPrompt?.(M.KEY, "", 1, 0);
+    }
+  }
+
+  beginRunToken() {
+    this.runToken += 1;
+    return this.runToken;
+  }
+
+  raceCancel(promise) {
+    let rejectCancel;
+    const cancelPromise = new Promise((_, reject) => {
+      rejectCancel = () => {
+        const err = Error("已取消当前摘要任务");
+        err.isCancelled = true;
+        reject(err);
+      };
+    });
+    const entry = { abort: () => rejectCancel?.() };
+    this._cancelListeners ??= new Set();
+    this._cancelListeners.add(entry);
+    return Promise.race([promise, cancelPromise]).finally(() => {
+      this._cancelListeners?.delete(entry);
+    });
+  }
+
+  cancelTask(reason = "已取消当前摘要/整理任务并释放锁定，可随时重新发起。") {
+    this.runToken += 1;
+    this.stopped = true;
+    this.paused = false;
+    this.busy = false;
+    this.generation = false;
+    this.generationStartedAt = 0;
+    const cancel = this._activeCancel;
+    this._activeCancel = null;
+    try {
+      cancel?.abort();
+    } catch {}
+    if (this._cancelListeners) {
+      for (const listener of [...this._cancelListeners]) {
+        try {
+          listener.abort();
+        } catch {}
+      }
+      this._cancelListeners.clear();
+    }
+    for (const t of this.db?.tasks ?? []) {
+      if (t && t.status === "running") {
+        t.status = "stopped";
+        for (const b of t.batches ?? []) {
+          if (b.status === "running") b.status = "paused";
+        }
+      }
+    }
+    this.context()?.activateSendButtons?.();
+    this.setTaskState({
+      running: false,
+      outcome: "stopped",
+      phase: "",
+      message: reason,
+    });
   }
 
   isMainGenerating() {
@@ -117,18 +225,7 @@ export class Journal {
   }
 
   forceUnlockTask() {
-    this.stopped = true;
-    this.paused = false;
-    this.busy = false;
-    this.generation = false;
-    this.generationStartedAt = 0;
-    this.context()?.activateSendButtons?.();
-    this.setTaskState({
-      running: false,
-      outcome: "stopped",
-      phase: "",
-      message: "已手动解除任务等待状态，可重新发起整理。",
-    });
+    this.cancelTask("已手动解除任务等待状态，可重新发起整理。");
   }
 
   identity(c = this.context()) {
@@ -189,17 +286,103 @@ export class Journal {
     }, "切换记忆分支");
   }
 
-  async savePrompts({ floor, month, year, entryOverrides, selectedPromptIds } = {}) {
+  async deleteRecord(recordId) {
+    this.assertWritable();
+    this.assertNotBusy();
+    await this.change((db) => {
+      const branchId = M.activeBranchId(db);
+      const target = db.records.find(
+        (r) =>
+          r.id === recordId &&
+          !r.imported &&
+          (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId,
+      );
+      if (!target) throw Error("未找到可删除的摘要记录");
+      const removeSourceIds = new Set(
+        Array.isArray(target.sourceIds) && target.sourceIds.length
+          ? target.sourceIds
+          : [target.sourceId],
+      );
+      const removeComposite = target.compositeKey;
+      // Only remove plugin-side summary record; NEVER touch SillyTavern chat messages!
+      db.records = db.records.filter((r) => r.id !== target.id);
+      db.tombstones = (db.tombstones ?? []).filter(
+        (t) =>
+          !(
+            (!t.branchId || t.branchId === branchId) &&
+            removeSourceIds.has(t.sourceId)
+          ),
+      );
+      if (db.settings.autoAttempts) {
+        delete db.settings.autoAttempts[removeComposite];
+        for (const sid of removeSourceIds) {
+          delete db.settings.autoAttempts[sid];
+        }
+      }
+      for (const task of db.tasks ?? []) {
+        if ((task.branchId ?? M.DEFAULT_BRANCH_ID) !== branchId) continue;
+        task.done = (task.done ?? []).filter((id) => !removeSourceIds.has(id));
+        task.doneKeys = (task.doneKeys ?? []).filter((k) => k !== removeComposite);
+        for (const d of task.details ?? []) {
+          if (d.recordId === target.id || removeSourceIds.has(d.sourceId)) {
+            d.status = "deleted";
+            d.recordId = "";
+          }
+        }
+        for (const b of task.batches ?? []) {
+          if ((b.targetKeys ?? []).includes(removeComposite)) {
+            b.status = "pending";
+            b.doneCount = Math.max(0, (b.doneCount ?? 1) - 1);
+          }
+        }
+      }
+    }, "删除摘要");
+  }
+
+  async deleteRecordBySource(sourceId) {
+    const branchId = M.activeBranchId(this.db);
+    const rec = (this.db?.records ?? []).find(
+      (r) =>
+        !r.imported &&
+        (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId &&
+        r.valid &&
+        (r.sourceId === sourceId || (r.sourceIds ?? []).includes(sourceId)),
+    );
+    if (!rec) throw Error("该回合当前没有已保存的摘要");
+    return this.deleteRecord(rec.id);
+  }
+
+  async savePrompts({
+    floor,
+    month,
+    year,
+    manual,
+    entryOverrides,
+    selectedPromptIds,
+    promptMode,
+    preset,
+  } = {}) {
     this.assertWritable();
     await this.change((db) => {
       const s = db.settings;
+      if (promptMode === "preset" || promptMode === "follow" || promptMode === "custom" || promptMode === "builtin") {
+        s.promptMode = promptMode;
+      }
+      if (preset !== undefined) {
+        s.preset = String(preset ?? "").trim();
+        if (s.preset && s.promptMode !== "custom" && s.promptMode !== "builtin") {
+          s.promptMode = "preset";
+        } else if (!s.preset && promptMode === "follow") {
+          s.promptMode = "follow";
+        }
+      }
       s.promptOverrides ??= {};
       const applyKind = (kind, settingKey, value) => {
         if (value === undefined) return;
         const clean = String(value ?? "").trim();
         if (clean) {
           s.promptOverrides[kind] = clean;
-          s[settingKey] = clean;
+          if (settingKey) s[settingKey] = clean;
         } else {
           delete s.promptOverrides[kind];
         }
@@ -207,13 +390,16 @@ export class Journal {
       applyKind("floor", "prompt", floor);
       applyKind("month", "monthPrompt", month);
       applyKind("year", "yearPrompt", year);
+      applyKind("manual", null, manual);
       if (entryOverrides && typeof entryOverrides === "object") {
         s.entryOverrides = { ...(s.entryOverrides ?? {}), ...entryOverrides };
       }
       if (Array.isArray(selectedPromptIds)) {
         s.selectedPromptIds = [...selectedPromptIds];
       }
-      const key = (this.context().mainApi ?? "current") + ":" + this.preset();
+      const activePresetName =
+        s.promptMode === "preset" && s.preset ? s.preset : this.preset();
+      const key = (this.context().mainApi ?? "current") + ":" + activePresetName;
       s.activePromptPresetKey = key;
       s.promptBindings ??= {};
       s.promptBindings[key] = {
@@ -228,6 +414,9 @@ export class Journal {
       verified: this.saved,
       revision: this.lastSave?.revision ?? this.db.revision,
       activeFloorPrompt: this.prompts("floor"),
+      activeManualPrompt: this.prompts("manual"),
+      preset: this.preset(),
+      promptMode: this.db.settings.promptMode,
     };
   }
 
@@ -258,6 +447,13 @@ export class Journal {
     if (previousSettings.summaryMode === undefined) {
       this.db.settings.summaryMode =
         previousSettings.autoExtract === false ? "manual" : "extract";
+    }
+    if (previousSettings.pluginDisabled === undefined) {
+      this.db.settings.pluginDisabled =
+        this.db.settings.summaryMode === "disabled";
+    }
+    if (this.db.settings.pluginDisabled) {
+      this.db.settings.summaryMode = "disabled";
     }
     if (previousSettings.apiMode === undefined) {
       this.db.settings.apiMode = previousSettings.profile ? "profile" : "follow";
@@ -508,24 +704,16 @@ export class Journal {
   }
 
   preset() {
+    const s = this.db?.settings;
+    if (s?.promptMode === "preset" && s.preset) return s.preset;
     return this.context().getPresetManager?.()?.getSelectedPresetName?.() ?? "";
   }
 
   presetData() {
     const s = this.db.settings,
-      c = this.context(),
-      pm = c.getPresetManager?.();
-    const live = c.chatCompletionSettings;
-    return presetEntries(
-      s.promptMode !== "preset" &&
-        c.mainApi === "openai" &&
-        Array.isArray(live?.prompts)
-        ? live
-        : pm?.getCompletionPresetByName?.(
-            s.promptMode === "preset" ? s.preset : pm.getSelectedPresetName(),
-          ),
-      c.characterId,
-    );
+      c = this.context();
+    const raw = loadPresetByName(c, s.promptMode === "preset" ? s.preset : "");
+    return presetEntries(raw, c.characterId);
   }
 
   hydratePreset() {
@@ -586,6 +774,7 @@ export class Journal {
     end = this.src.length - 1,
     { silent = false, ranges = null } = {},
   ) {
+    this.assertEnabled();
     this.assertWritable();
     this.assertNotBusy();
     const epoch = this.epoch;
@@ -730,6 +919,7 @@ export class Journal {
   }
 
   async request(prompt, settings = this.db.settings) {
+    this.assertEnabled();
     if (this.isMainGenerating()) throw Error("正文生成中，请稍后执行摘要");
     const c = this.context();
     const useProfile =
@@ -737,18 +927,43 @@ export class Journal {
       (settings.apiMode !== "follow" && !!settings.profile);
 
     const timeoutMs = Number(settings.requestTimeoutMs) || 120000;
-    const withTimeout = (promise) => {
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    let rejectCancel;
+    const cancelPromise = new Promise((_, reject) => {
+      rejectCancel = () => {
+        const err = Error("已取消当前摘要任务");
+        err.isCancelled = true;
+        reject(err);
+      };
+    });
+    const activeCancel = {
+      abort: () => {
+        try {
+          controller?.abort();
+        } catch {}
+        rejectCancel?.();
+      },
+    };
+    this._activeCancel = activeCancel;
+
+    const withGuards = (promise) => {
+      const racers = [promise, cancelPromise];
       let timer;
-      return Promise.race([
-        promise,
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(Error("摘要请求超时，已自动释放任务锁；请检查连接后重试")),
-            timeoutMs,
-          );
-        }),
-      ]).finally(() => clearTimeout(timer));
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        racers.push(
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(Error("摘要请求超时，已自动释放任务锁；请检查连接后重试")),
+              timeoutMs,
+            );
+          }),
+        );
+      }
+      return Promise.race(racers).finally(() => {
+        clearTimeout(timer);
+        if (this._activeCancel === activeCancel) this._activeCancel = null;
+      });
     };
 
     return withMaskedFloatingPrompt(
@@ -772,7 +987,7 @@ export class Journal {
                 : "所选独立连接已不存在或不可用，请在设置中重新选择",
             );
           }
-          const r = await withTimeout(
+          const r = await withGuards(
             svc.sendRequest(
               settings.profile,
               prompt,
@@ -782,12 +997,13 @@ export class Journal {
                 extractData: true,
                 includePreset: true,
                 includeInstruct: true,
+                ...(controller ? { signal: controller.signal } : {}),
               },
             ),
           );
           return typeof r === "string" ? r : r.content;
         }
-        return await withTimeout(
+        return await withGuards(
           c.generateRaw({
             prompt,
             responseLength: settings.outputBudget,
@@ -806,6 +1022,7 @@ export class Journal {
     regenerate = false,
     options = {},
   ) {
+    this.assertEnabled();
     this.assertWritable();
     return runSummaryTask(this, {
       start,
@@ -814,65 +1031,156 @@ export class Journal {
       regenerate,
       ranges: options?.ranges ?? null,
       batchSize: options?.batchSize ?? null,
+      trigger: options?.trigger ?? "manual",
+      promptKind: options?.promptKind ?? null,
     });
   }
 
   async resumeTask(id, single = false) {
+    this.assertEnabled();
     this.assertWritable();
     return runSummaryTask(this, { resumeId: id, single });
   }
 
-  async generateFloorDraft(recordId) {
+  async generateFloorDraft(recordId, { promptKind = "floor" } = {}) {
+    this.assertEnabled();
     this.assertWritable();
-    if (this.busy || this.isMainGenerating()) throw Error("请等待当前任务结束");
+    this.assertNotBusy();
     await this.refresh();
-    const record = this.db.records.find((r) => r.id === recordId),
-      source = this.src.find((s) => s.id === record?.sourceId);
-    if (!record || !source || record.imported || source.hash !== record.hash)
+    const record = this.db.records.find((r) => r.id === recordId);
+    if (!record || record.imported) throw Error("原文不可用或属于导入历史");
+    const turns = M.buildRpTurns(this.db, this.src);
+    const turn = turns.find(
+      (t) =>
+        t.primary.id === record.sourceId &&
+        (t.contentVersion === (record.contentVersion ?? record.hash) ||
+          t.primary.hash === (record.primaryHash ?? record.hash)),
+    );
+    const source = this.src.find((s) => s.id === record.sourceId);
+    if (
+      !turn &&
+      (!source || (source.hash !== record.hash && source.hash !== record.primaryHash))
+    )
       throw Error("原文不可用或版本已变化");
+
     const epoch = this.epoch,
+      runToken = this.beginRunToken(),
       revision = record.revision,
-      settings = M.clone(this.db.settings),
-      prompt =
-        this.prompts("floor") +
-        "\n只返回本楼实际发生剧情的叙事摘要（可按「时间：…\\n地点：…\\n人物：…\\n摘要：…」排版，未知项不编造）。\n" +
-        M.clean(source.raw, settings);
+      settings = M.clone(this.db.settings);
+    const cleanedBody = turn
+      ? cleanTurnText(turn, settings)
+      : M.clean(source.raw, settings);
+    const combinedRaw = turn ? turn.raw : source.raw;
+    const effectiveHash = turn ? turn.contentVersion : source.hash;
+    const activePrompt = this.prompts(promptKind);
+    const prompt =
+      activePrompt +
+      "\n请严格遵循上方用户提示词要求，只返回本回合实际发生剧情的叙事摘要（可按「时间：…\\n地点：…\\n人物：…\\n摘要：…」排版，缺失依据的要素留空不编造，不推演未来）。\n" +
+      cleanedBody;
     if (
       (await this.context().getTokenCountAsync(prompt)) > settings.inputBudget
     )
-      throw Error("单楼输入超出预算");
+      throw Error("单回合输入超出预算");
     this.busy = true;
+    this.stopped = false;
     this.context().deactivateSendButtons?.();
+    this.setTaskState({
+      running: true,
+      kind: "redraft",
+      phase: `正在重新摘第 ${record.index} 楼…`,
+      done: 0,
+      total: 1,
+      failed: 0,
+      outcome: "running",
+      message: "正在按当前生效提示词重新生成摘要草稿…",
+    });
     try {
-      const text = await this.request(prompt, settings);
+      const text = await this.raceCancel(this.request(prompt, settings));
+      if (this.runToken !== runToken || this.stopped) {
+        const err = Error("已取消重新摘");
+        err.isCancelled = true;
+        throw err;
+      }
       await this.refresh();
+      const latestRec = this.db.records.find((r) => r.id === recordId);
       if (
         epoch !== this.epoch ||
-        !this.src.some((s) => s.id === source.id && s.hash === source.hash) ||
-        record.revision !== revision
+        !latestRec ||
+        latestRec.revision !== revision
       )
         throw Error("草稿来源已变化");
       if (typeof text !== "string" || !text.trim()) throw Error("摘要返回为空");
-      const parsed = M.parseStructuredSummary(text.trim(), record.date?.value ?? "");
+      const parsed = M.parseStructuredSummary(text.trim());
+      const rawMeta = extractRawMetadata(combinedRaw, parsed.text || text.trim(), this.db.settings.timeAnchor ?? "");
+      const structured = {
+        time: parsed.time || rawMeta.time || "",
+        location: parsed.location || rawMeta.location || "",
+        people: parsed.people.length ? parsed.people : rawMeta.people,
+      };
+      const detectedDate = detectStoryDate(
+        combinedRaw,
+        structured.time ? `${structured.time} ${parsed.text || text.trim()}` : (parsed.text || text.trim()),
+        this.db.settings.timeAnchor ?? "",
+      );
+      if (!structured.time && detectedDate.value && !detectedDate.conflict) {
+        structured.time = detectedDate.value;
+      }
+      this.setTaskState({
+        running: false,
+        kind: "redraft",
+        phase: "",
+        done: 1,
+        total: 1,
+        failed: 0,
+        outcome: "success",
+        message: "重新摘草稿已生成，请在卡片中审阅并点击「确认采用替换」。",
+      });
       return {
         recordId,
-        sourceId: source.id,
-        hash: source.hash,
+        sourceId: record.sourceId,
+        sourceIds: turn ? turn.sourceIds : [record.sourceId],
+        hash: record.hash,
+        contentVersion: effectiveHash,
         branchId: M.activeBranchId(this.db),
-        compositeKey: M.makeCompositeKey(source.id, source.hash, M.activeBranchId(this.db)),
+        compositeKey: M.makeCompositeKey(
+          record.sourceId,
+          effectiveHash,
+          M.activeBranchId(this.db),
+        ),
         revision,
         text: parsed.text || text.trim(),
-        structured: {
-          time: parsed.time,
-          location: parsed.location,
-          people: parsed.people,
-        },
+        structured,
+        date: detectedDate,
         owner: this.owner,
       };
+    } catch (e) {
+      if (epoch === this.epoch && this.runToken === runToken) {
+        if (e?.isCancelled || this.stopped || /clicked stop button|已取消/i.test(String(e?.message ?? ""))) {
+          this.setTaskState({
+            running: false,
+            kind: "redraft",
+            phase: "",
+            outcome: "stopped",
+            message: "已取消重新摘，原摘要保持不变。",
+          });
+          return null;
+        }
+        this.setTaskState({
+          running: false,
+          kind: "redraft",
+          phase: "",
+          outcome: "error",
+          message: "重新摘失败：" + e.message,
+        });
+      }
+      throw e;
     } finally {
-      this.busy = false;
-      if (epoch === this.epoch && !this.isMainGenerating())
-        this.context().activateSendButtons?.();
+      if (epoch === this.epoch && this.runToken === runToken) {
+        this.busy = false;
+        if (!this.isMainGenerating())
+          this.context().activateSendButtons?.();
+        this.onUpdate?.();
+      }
     }
   }
 
@@ -880,19 +1188,31 @@ export class Journal {
     this.assertWritable();
     await this.refresh();
     return this.change((db) => {
-      const r = db.records.find((r) => r.id === draft.recordId);
+      const r = db.records.find((x) => x.id === draft.recordId);
       if (
         draft.owner !== this.owner ||
         !r?.valid ||
-        r.hash !== draft.hash ||
+        (r.hash !== draft.hash && r.contentVersion !== draft.contentVersion) ||
         r.revision !== draft.revision
       )
         throw Error("原文或摘要版本变化，草稿未采用");
       r.text = draft.text;
-      if (draft.structured) r.structured = draft.structured;
+      if (draft.structured) r.structured = M.clone(draft.structured);
+      if (draft.date?.value || (!r.date?.manual && draft.date)) {
+        r.date = M.clone(draft.date);
+      } else if (draft.structured?.time) {
+        const s = this.src.find((x) => x.id === r.sourceId);
+        const det = detectStoryDate(
+          s?.raw ?? "",
+          `${draft.structured.time} ${draft.text}`,
+          db.settings.timeAnchor ?? "",
+        );
+        if (det.value) r.date = det;
+      }
       r.revision++;
       r.manual = true;
       r.protected = true;
+      r.updatedAt = Date.now();
     }, "采用单楼重做草稿");
   }
 
@@ -906,26 +1226,40 @@ export class Journal {
         );
       if (!draft || task.owner !== this.owner)
         throw Error("草稿所属存档已变化");
-      const source = this.src.find((s) => s.id === sourceId),
-        record = db.records.find((r) => r.id === draft.recordId);
+      const record = db.records.find((r) => r.id === draft.recordId);
+      const turns = M.buildRpTurns(db, this.src);
+      const turn = turns.find((t) => t.primary.id === sourceId);
+      const source = this.src.find((s) => s.id === sourceId);
+      const currentHash = turn ? turn.contentVersion : source?.hash;
       if (
         !source ||
-        source.hash !== draft.hash ||
+        (currentHash !== draft.hash && source.hash !== draft.hash) ||
         !record ||
         !record.valid ||
         record.revision !== draft.revision
       )
         throw Error("原文或摘要版本已变化，旧草稿未采用");
       record.text = draft.text;
-      if (draft.structured) record.structured = draft.structured;
+      if (draft.structured) record.structured = M.clone(draft.structured);
+      const combinedRaw = turn ? turn.raw : source.raw;
+      const det = detectStoryDate(
+        combinedRaw,
+        draft.structured?.time ? `${draft.structured.time} ${draft.text}` : draft.text,
+        db.settings.timeAnchor ?? "",
+      );
+      if (det.value && !record.date?.manual) {
+        record.date = det;
+      }
       record.revision++;
       record.manual = true;
       record.protected = true;
+      record.updatedAt = Date.now();
       draft.accepted = true;
     }, "采用批量重做草稿");
   }
 
   async archive(period) {
+    this.assertEnabled();
     this.assertWritable();
     if (this.busy || this.isMainGenerating())
       throw Error("请先等待当前任务或正文生成结束");
@@ -1048,22 +1382,31 @@ export class Journal {
 
   async hide() {
     this.assertWritable();
+    if (this.isPluginDisabled()) return;
     await this.refresh();
     if (!this.saved) return;
     const c = this.context(),
       branchId = M.activeBranchId(this.db),
+      win = M.slidingWindowState(this.db, this.src),
+      recentWindowIds = new Set([
+        ...(this.db.settings.window > 0
+          ? win.windowTurns.flatMap((t) => t.sources.map((x) => x.id))
+          : []),
+        ...(this.db.settings.window > 0
+          ? (win.turns.trailingUsers ?? []).map((x) => x.id)
+          : []),
+      ]),
       changes = [];
     for (const s of this.src) {
       const m = c.chat[s.index];
       const ok =
         this.db.settings.autoHide &&
         !(this.db.settings.hideExempt ?? []).includes(s.id) &&
-        s.index < this.src.length - this.db.settings.window &&
+        !recentWindowIds.has(s.id) &&
         this.db.records.some(
           (r) =>
             (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId &&
-            r.sourceId === s.id &&
-            r.hash === s.hash &&
+            (r.sourceId === s.id || (r.sourceIds ?? []).includes(s.id)) &&
             r.valid &&
             (!r.retired ||
               this.db.archives.some(
@@ -1101,6 +1444,11 @@ export class Journal {
   async inject() {
     this.assert();
     if (this.isReadOnly()) return;
+    if (this.isPluginDisabled()) {
+      this.preview = null;
+      this.context().setExtensionPrompt?.(M.KEY, "", 1, 0);
+      return;
+    }
     await this.refresh();
     const epoch = this.epoch;
     const p = await contextPlan(this);

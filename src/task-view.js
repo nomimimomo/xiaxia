@@ -3,21 +3,37 @@ import { formatDateLabel } from "./time.js";
 import { unarchivedRecords } from "./important-dates.js";
 import { organize, consolidate } from "./organize.js";
 import { computeBatchChunks, formatTaskDetails } from "./tasks.js";
+import { renderDraftBox } from "./ui-memories.js";
 import { E, disclosure } from "./ui-dom.js";
 
-function renderStructuredDetails(parent, task, db) {
+function formatItemFloorLabel(item) {
+  if (item.isOpening || item.index === 0) return "开场白 · 第 0 楼";
+  if (
+    Array.isArray(item.floorRange) &&
+    item.floorRange[0] != null &&
+    item.floorRange[1] != null
+  ) {
+    return item.floorRange[0] === item.floorRange[1]
+      ? `第 ${item.floorRange[0]} 楼`
+      : `第 ${item.floorRange[0]}–${item.floorRange[1]} 楼（1 回合）`;
+  }
+  return item.index !== null && item.index !== undefined
+    ? `第 ${item.index} 楼`
+    : "目标回合";
+}
+
+function renderStructuredDetails(ui, parent, task, db) {
   const items = formatTaskDetails(task, db);
   if (!items.length) {
     parent.append(E("p", "本次任务暂无可展示的处理记录。", "sj-help"));
     return;
   }
+  const j = ui.j;
+  const disabled = j.isPluginDisabled?.();
   const list = E("div", undefined, "sj-detail-list");
   for (const item of items) {
     const card = E("article", undefined, "sj-detail-card");
-    const floorLabel =
-      item.index !== null && item.index !== undefined
-        ? `第 ${item.index} 楼`
-        : "目标楼层";
+    const floorLabel = formatItemFloorLabel(item);
     const head = E("div", undefined, "sj-detail-head");
     head.append(
       E("strong", floorLabel),
@@ -28,6 +44,14 @@ function renderStructuredDetails(parent, task, db) {
     if (item.status === "failed") {
       card.append(
         E("p", `失败原因：${item.reason || "处理未完成"}`, "sj-help"),
+      );
+    } else if (item.status === "deleted") {
+      card.append(
+        E(
+          "p",
+          "该回合的插件摘要已删除（酒馆原楼层完整保留），已恢复为未整理状态，可直接重新生成。",
+          "sj-help",
+        ),
       );
     } else {
       const grid = E("div", undefined, "sj-detail-grid");
@@ -49,6 +73,67 @@ function renderStructuredDetails(parent, task, db) {
         E("p", item.text || "（无摘要正文）", "sj-narrative"),
       );
       card.append(bodyWrap);
+
+      if (!ui.isReadonly() && item.hasActiveRecord && item.recordId) {
+        const actRow = E("div", undefined, "sj-inline-row");
+        const redoBtn = ui.button(actRow, "重新摘", async () => {
+          const draft = await j.generateFloorDraft(item.recordId);
+          if (draft) {
+            ui.floorDrafts.set(item.recordId, draft);
+            ui.render();
+          }
+        });
+        redoBtn.disabled = j.busy || disabled;
+
+        const delKey = `detail:${task.id}:${item.recordId}`;
+        const delBtn = ui.button(actRow, "删除摘要", () => {
+          ui.confirmDeleteKey = delKey;
+          ui.render();
+        });
+        delBtn.className = "sj-btn-danger";
+        delBtn.disabled = j.busy;
+        card.append(actRow);
+
+        if (ui.confirmDeleteKey === delKey) {
+          const confirmBox = E("div", undefined, "sj-confirm-box");
+          confirmBox.append(
+            E(
+              "p",
+              "确认删除该回合已保存的摘要？（仅移除插件摘要并将对应回合标回未整理，严禁触碰酒馆原始聊天楼层）",
+            ),
+          );
+          const cRow = E("div", undefined, "sj-inline-row");
+          const okBtn = ui.button(cRow, "确认删除摘要", async () => {
+            await j.deleteRecord(item.recordId);
+            ui.floorDrafts.delete(item.recordId);
+            ui.confirmDeleteKey = "";
+          });
+          okBtn.className = "sj-btn-danger";
+          ui.button(cRow, "取消", () => {
+            ui.confirmDeleteKey = "";
+            ui.render();
+          });
+          confirmBox.append(cRow);
+          card.append(confirmBox);
+        }
+
+        const pendingDraft = ui.floorDrafts?.get(item.recordId);
+        if (pendingDraft) {
+          renderDraftBox(
+            ui,
+            card,
+            pendingDraft,
+            async () => {
+              await j.adoptFloorDraft(pendingDraft);
+              ui.floorDrafts.delete(item.recordId);
+            },
+            () => {
+              ui.floorDrafts.delete(item.recordId);
+              ui.render();
+            },
+          );
+        }
+      }
     }
     list.append(card);
   }
@@ -60,6 +145,7 @@ export function taskView(ui, p) {
     db = j.db,
     s = db.settings;
 
+  const disabled = j.isPluginDisabled?.();
   const winState = j.windowState();
   const pendingCount = winState.defaultRange.pendingCount;
   const thresholdM = Math.max(1, Number(s.consolidateThreshold ?? 20));
@@ -69,36 +155,42 @@ export function taskView(ui, p) {
     (b) => b.id === M.activeBranchId(db),
   );
 
-  // 1. 日常整理主操作区（保留简洁双主按钮 + 窗口/阈值提示 + 准确运行状态）
+  // 1. 日常整理主操作区（回合制统计 + 触发分流说明 + 取消/释锁）
   const summarySection = E("section");
   summarySection.append(
     E("h2", "日常整理"),
     E(
       "p",
-      pendingCount
-        ? `当前有 ${pendingCount} 楼待整理（窗口保留最近 ${winState.windowSize} 层，滑出窗口待摘要 ${winState.slidOutPending.length} 楼）${j.busy ? " · 正在处理…" : ""}`
-        : `全部有效楼层均已整理（窗口保留最近 ${winState.windowSize} 层）${j.busy ? " · 正在处理…" : ""}`,
+      disabled
+        ? "当前已停用（不启用插件）：自动摘要、手动总结与上下文注入均已暂停，原始聊天完全只读。"
+        : pendingCount
+          ? `当前有 ${pendingCount} 个回合待整理（共 ${winState.turns.length} 个完整回合；窗口保留最近 ${winState.windowSize} 回合，滑出窗口待自动摘要 ${winState.slidOutPendingTurns.length} 回合）${j.busy ? " · 正在处理…" : ""}`
+          : `全部 ${winState.turns.length} 个完整回合均已整理（窗口保留最近 ${winState.windowSize} 回合）${j.busy ? " · 正在处理…" : ""}`,
     ),
     E(
       "small",
-      `已归档单层摘要 ${unarchivedCount}/${thresholdM} 条（达到 M=${thresholdM} 建议整理成阶段总结）${activeBranch ? ` · 当前记忆分支：${activeBranch.name}` : ""}`,
+      `已归档回合记录 ${unarchivedCount}/${thresholdM} 条（达到 M=${thresholdM} 建议整理成阶段总结）${activeBranch ? ` · 当前记忆分支：${activeBranch.name}` : ""}`,
       "sj-help",
     ),
     E(
       "small",
-      s.summaryMode === "extract"
-        ? "当前为「正文提取」：整理摘要不调用模型，整理成总结会调用所选连接。摘要核验保存成功后自动隐藏近期窗口外的旧楼层，原文始终保留。"
-        : "整理摘要和整理成总结会使用「设置」中所选连接；已有有效摘要默认不重复生成。保存核验成功后自动隐藏近期窗口外旧楼层，原文始终保留。",
+      "按 RP 回合计量（第 0 楼开场白单算，其余「前一条 userinput + 紧随其后的 char」为 1 回合，跳过手动插入的总结楼层，不因楼层隐藏漏摘）。仅自动推进走「摘要」，手动选范围与分批统一走「总结」。",
       "sj-help",
     ),
   );
 
   const actions = E("div", undefined, "sj-primary-actions");
-  const locked = j.busy || generating;
+  const locked = j.busy || generating || disabled;
   ui.button(actions, "整理摘要", () => organize(j, 0, j.src.length - 1)).disabled =
     locked || !j.src.length;
   ui.button(actions, "整理成总结", () => consolidate(j)).disabled =
     locked || !db.records.some((r) => r.valid);
+  if (disabled) {
+    const reenable = ui.button(actions, "重新启用插件", () =>
+      j.setPluginDisabled(false),
+    );
+    reenable.className = "sj-btn-accent";
+  }
   summarySection.append(actions);
 
   const ts = j.taskState;
@@ -107,7 +199,7 @@ export function taskView(ui, p) {
     .reverse()
     .find((t) => (t.branchId ?? M.DEFAULT_BRANCH_ID) === M.activeBranchId(db));
 
-  if (generating && !j.busy) {
+  if (generating && !j.busy && !disabled) {
     const genBox = E("div", undefined, "sj-task-status");
     genBox.dataset.outcome = "running";
     genBox.append(
@@ -138,26 +230,18 @@ export function taskView(ui, p) {
               : ts.outcome === "empty"
                 ? "本次未新增摘要"
                 : ts.outcome === "stopped"
-                  ? "任务已停止"
+                  ? "任务已取消/停止"
                   : "整理遇到问题";
     statusBox.append(E("strong", title), E("p", ts.message));
     const ctrlRow = E("div", undefined, "sj-inline-row");
     if (j.busy) {
       const pauseBtn = ui.button(ctrlRow, "暂停批量任务", () => j.pauseTask());
       pauseBtn.disabled = !!j.paused;
-      const stopBtn = ui.button(ctrlRow, "停止整理", () => {
-        j.stopped = true;
-        j.setTaskState({
-          phase: "正在停止，等待当前请求结束…",
-          message: "已发出停止指令；若连接长时间无响应，可点击「强制解除锁定」。",
-        });
-      });
-      stopBtn.className = "sj-btn-accent";
-      if (j.stopped || j.paused) {
-        ui.button(ctrlRow, "强制解除锁定", () => j.forceUnlockTask());
-      }
+      const cancelBtn = ui.button(ctrlRow, "取消摘要", () => j.cancelTask());
+      cancelBtn.className = "sj-btn-danger";
     } else {
       if (
+        !disabled &&
         latestBranchTask &&
         ["paused", "partial", "stopped", "interrupted"].includes(
           latestBranchTask.status,
@@ -180,13 +264,11 @@ export function taskView(ui, p) {
   } else if (j.busy) {
     const stopRow = E("div", undefined, "sj-inline-row");
     ui.button(stopRow, "暂停批量任务", () => j.pauseTask());
-    const stopBtn = ui.button(stopRow, "停止整理", () => {
-      j.stopped = true;
-    });
-    stopBtn.className = "sj-btn-accent";
-    ui.button(stopRow, "强制解除锁定", () => j.forceUnlockTask());
+    const cancelBtn = ui.button(stopRow, "取消摘要", () => j.cancelTask());
+    cancelBtn.className = "sj-btn-danger";
     summarySection.append(stopRow);
   } else if (
+    !disabled &&
     latestBranchTask &&
     ["paused", "partial", "interrupted"].includes(latestBranchTask.status) &&
     latestBranchTask.kind !== "extract"
@@ -197,7 +279,7 @@ export function taskView(ui, p) {
       E("strong", "存在未完成的批量整理任务"),
       E(
         "p",
-        `上次进度：已完成 ${latestBranchTask.done.length}/${latestBranchTask.targets.length} 楼${latestBranchTask.failed?.length ? `，失败 ${latestBranchTask.failed.length} 项` : ""}。继续执行将跳过已完成批次，不重复消耗额度。`,
+        `上次进度：已完成 ${latestBranchTask.done.length}/${latestBranchTask.targets.length} 回合${latestBranchTask.failed?.length ? `，失败 ${latestBranchTask.failed.length} 项` : ""}。继续执行将跳过已完成批次，不重复消耗额度。`,
       ),
     );
     const btn = ui.button(
@@ -210,7 +292,7 @@ export function taskView(ui, p) {
   }
   p.append(summarySection);
 
-  // 2. 长篇存档分批摘要（每批默认 10 层，支持多选、单批、连续、重做草稿、暂停与断点续跑）
+  // 2. 长篇存档分批总结（按 RP 回合切分，楼层编号严格与酒馆 0-based 一致，隐藏楼层不漏摘）
   const chunks = computeBatchChunks(db, j.src, s.batch, latestBranchTask);
   if (chunks.length) {
     ui.selectedBatches ??= new Set();
@@ -221,19 +303,19 @@ export function taskView(ui, p) {
 
     const batchBox = disclosure(
       p,
-      `长篇分批摘要（共 ${chunks.length} 批 · 每批 ${Math.max(1, Number(s.batch) || 10)} 层）`,
+      `长篇分批总结（共 ${chunks.length} 批 · 每批 ${Math.max(1, Number(s.batch) || 10)} 回合）`,
       chunks.length > 1 || chunks.some((c) => c.status === "failed"),
     );
     batchBox.append(
       E(
         "small",
-        "勾选一个或多个批次按顺序逐批调用模型；默认跳过已摘要楼层，避免重复消耗额度。已摘要批次可通过「重做」生成草稿审阅替换。",
+        "按完整 RP 回合切分并基于完整聊天消息序列取数（楼层号与酒馆一致，自第 0 楼起算，不会因隐藏楼层漏摘）；勾选批次统一走「总结」链路，已整理批次可点击「重新摘」生成草稿审阅替换。",
         "sj-help",
       ),
     );
 
     const toolbar = E("div", undefined, "sj-inline-row");
-    ui.button(toolbar, "全选待摘要批次", () => {
+    ui.button(toolbar, "全选待整理批次", () => {
       ui.selectedBatches.clear();
       for (const c of chunks) {
         if (c.status === "pending" || c.status === "failed")
@@ -245,7 +327,7 @@ export function taskView(ui, p) {
       ui.selectedBatches.clear();
       ui.render();
     });
-    const runSelectedBtn = ui.button(toolbar, "连续摘要已选批次", () => {
+    const runSelectedBtn = ui.button(toolbar, "连续总结已选批次", () => {
       const selected = chunks
         .filter((c) => ui.selectedBatches.has(c.chunkId))
         .map((c) => ({ start: c.startIndex, end: c.endIndex }));
@@ -258,7 +340,7 @@ export function taskView(ui, p) {
     runSelectedBtn.className = "sj-btn-accent";
     runSelectedBtn.disabled = locked;
 
-    const redoSelectedBtn = ui.button(toolbar, "重做已选批次（草稿）", () => {
+    const redoSelectedBtn = ui.button(toolbar, "重新摘已选批次（草稿）", () => {
       const selected = chunks
         .filter((c) => ui.selectedBatches.has(c.chunkId))
         .map((c) => ({ start: c.startIndex, end: c.endIndex }));
@@ -287,7 +369,7 @@ export function taskView(ui, p) {
         E("strong", `第 ${chunk.batchNumber} 批 · ${chunk.displayRange}`),
         E(
           "small",
-          `第 ${chunk.floorRange} 楼 · 已摘要 ${chunk.archivedCount}/${chunk.totalCount}${chunk.error ? ` · ${chunk.error}` : ""}`,
+          `已整理 ${chunk.archivedCount}/${chunk.totalCount} 回合${chunk.error ? ` · ${chunk.error}` : ""}`,
         ),
       );
       left.append(cb, labelWrap);
@@ -300,7 +382,7 @@ export function taskView(ui, p) {
       if (chunk.pendingCount > 0) {
         const singleBtn = ui.button(
           right,
-          chunk.status === "failed" ? "重试此批" : "摘要此批",
+          chunk.status === "failed" ? "重试此批" : "总结此批",
           () =>
             organize(j, chunk.startIndex, chunk.endIndex, false, {
               ranges: [{ start: chunk.startIndex, end: chunk.endIndex }],
@@ -309,7 +391,7 @@ export function taskView(ui, p) {
         );
         singleBtn.disabled = locked;
       } else if (chunk.archivedCount > 0) {
-        const redoBtn = ui.button(right, "重做草稿", () =>
+        const redoBtn = ui.button(right, "重新摘（草稿）", () =>
           organize(j, chunk.startIndex, chunk.endIndex, true, {
             ranges: [{ start: chunk.startIndex, end: chunk.endIndex }],
             batchSize: Math.max(1, Number(s.batch) || 10),
@@ -324,44 +406,78 @@ export function taskView(ui, p) {
     batchBox.append(list);
   }
 
-  // 3. 摘要方式三选一
-  const modeBox = disclosure(p, "摘要方式（三选一）");
-  const mode = ui.select(modeBox, "摘要方式", s.summaryMode ?? "extract", [
-    ["extract", "正文提取（读取正文已有摘要，不调用 API）"],
-    ["auto", "自动摘要（滑动窗口滑出旧正文时逐层调用所选 API）"],
-    ["manual", "手动摘要（仅在点击整理按钮时调用 API）"],
+  // 3. 摘要方式（含「不启用插件」）
+  const modeBox = disclosure(p, "运行模式与摘要方式");
+  const currentModeValue = disabled ? "disabled" : (s.summaryMode ?? "extract");
+  const mode = ui.select(modeBox, "运行模式", currentModeValue, [
+    ["disabled", "不启用插件（暂停自动摘要、手动整理与上下文注入，保持完全只读）"],
+    ["extract", "正文提取（自动读取正文已有摘要标签，不调用 API）"],
+    ["auto", "自动摘要（滑动窗口滑出旧回合时逐回合走摘要链路）"],
+    ["manual", "手动总结（不自动触发，仅在手动整理/选范围时走总结链路）"],
   ]);
   modeBox.append(
     E(
       "small",
-      "三种方式共用同一套手账记录，切换方式不清除已有摘要；正文提取失败不会自动转付费 API。",
+      "切换方式不会删除已有摘要与原文；选择「不启用插件」时完全不干预正常对话与上下文。",
       "sj-help",
     ),
   );
-  ui.button(modeBox, "保存摘要方式", () =>
-    j.change(() => {
-      s.summaryMode = mode.value;
-      s.autoExtract = mode.value === "extract";
-    }, "切换摘要方式"),
-  );
+  const modeRow = E("div", undefined, "sj-inline-row");
+  ui.button(modeRow, "保存运行模式", async () => {
+    if (mode.value === "disabled") {
+      await j.setPluginDisabled(true);
+    } else {
+      await j.change(() => {
+        s.pluginDisabled = false;
+        s.summaryMode = mode.value;
+        s.autoExtract = mode.value === "extract";
+      }, "切换摘要方式");
+    }
+  });
+  if (!disabled) {
+    const extBtn = ui.button(modeRow, "仅从正文提取已有标签", () =>
+      organize(j, 0, j.src.length - 1, false, { extractOnly: true }),
+    );
+    extBtn.disabled = locked || !j.src.length;
+  }
+  modeBox.append(modeRow);
 
-  // 4. 指定楼层范围与重做（自动顺延至未摘要起点，修复范围传递 Bug）
-  const rangeBox = disclosure(p, "指定楼层范围与重做");
+  // 4. 指定楼层范围与重新摘（楼层号严格 0-based，自动顺延且不卡旧草稿 0）
+  const rangeBox = disclosure(p, "指定楼层范围与重新摘");
   const defaultStart = winState.defaultRange.start;
   const defaultEnd = winState.defaultRange.end;
+  const nextRangeKey = `${j.db.revision}:${defaultStart}:${defaultEnd}:${j.src.length}`;
+  if (ui.rangeStateKey !== nextRangeKey) {
+    ui.rangeStateKey = nextRangeKey;
+    ui.rangeStartInput = String(defaultStart);
+    ui.rangeEndInput = String(defaultEnd);
+  }
   rangeBox.append(
     E(
       "small",
       winState.defaultRange.hasPending
-        ? `已自动定位未摘要起点：第 ${defaultStart}–${defaultEnd} 楼（共 ${j.src.length} 楼，编号 0–${Math.max(0, j.src.length - 1)}）。`
-        : `当前分支 0–${Math.max(0, j.src.length - 1)} 楼已全部摘要，如需更新可使用「重做范围已有摘要」。`,
+        ? `已自动定位未整理起点：第 ${defaultStart}–${defaultEnd} 楼（酒馆楼层编号 0–${Math.max(0, j.src.length - 1)}，隐藏楼层也会正常纳入对应回合）。`
+        : `当前分支 0–${Math.max(0, j.src.length - 1)} 楼对应的完整回合均已整理，如需更新可使用「重新摘范围已有摘要」。`,
       "sj-help",
     ),
   );
-  const from = ui.field(rangeBox, "起始楼层", defaultStart, "number");
-  const to = ui.field(rangeBox, "结束楼层", defaultEnd, "number");
-  from.min = "0";
-  to.min = "0";
+  const makeRangeInput = (labelText, value, onChange) => {
+    const wrap = E("label", labelText);
+    const input = E("input");
+    input.type = "number";
+    input.min = "0";
+    input.value = value;
+    input.oninput = () => onChange(input.value);
+    wrap.append(input);
+    rangeBox.append(wrap);
+    return input;
+  };
+  const from = makeRangeInput("起始楼层（自 0 起）", ui.rangeStartInput, (v) => {
+    ui.rangeStartInput = v;
+  });
+  const to = makeRangeInput("结束楼层", ui.rangeEndInput, (v) => {
+    ui.rangeEndInput = v;
+  });
   const parseRange = () => {
     const rawFrom = String(from.value ?? "").trim();
     const rawTo = String(to.value ?? "").trim();
@@ -378,7 +494,7 @@ export function taskView(ui, p) {
     const [a, b] = parseRange();
     return organize(j, a, b, false);
   }).disabled = locked || !j.src.length;
-  ui.button(rangeRow, "重做范围已有摘要", () => {
+  ui.button(rangeRow, "重新摘范围已有摘要", () => {
     const [a, b] = parseRange();
     return organize(j, a, b, true);
   }).disabled = locked || !j.src.length;
@@ -386,12 +502,12 @@ export function taskView(ui, p) {
     rangeRow,
     E(
       "small",
-      "重做会先存成草稿，由你确认采用后再替换旧摘要，不直接覆盖人工编辑内容。",
+      "指定范围与重新摘均统一走「总结」链路；重新摘会先保存草稿，由你审阅确认采用后再替换旧摘要。",
       "sj-help",
     ),
   );
 
-  // 5. 记忆分支版本管理（仅当存在多分支或有回退提示时展开）
+  // 5. 记忆分支版本管理
   if ((db.branches?.length ?? 0) > 1 || db.branchAlert) {
     const branchBox = disclosure(
       p,
@@ -450,7 +566,7 @@ export function taskView(ui, p) {
     p.append(card);
   }
 
-  // 最近整理任务进度、断点续跑、重做草稿与可读化处理详情
+  // 最近整理任务进度、断点续跑、重摘草稿与可读化处理详情（支持单条删除摘要/重新摘）
   if (db.tasks?.length) {
     const tasksSection = E("section");
     tasksSection.append(E("h2", "整理任务记录"));
@@ -463,14 +579,14 @@ export function taskView(ui, p) {
             : task.status === "paused"
               ? "已暂停"
               : task.status === "stopped"
-                ? "已停止"
+                ? "已取消/停止"
                 : "待继续";
       const batchSummary = task.batches?.length
         ? ` · ${task.batches.filter((b) => b.status === "done").length}/${task.batches.length} 批`
         : "";
       const d = disclosure(
         tasksSection,
-        `${statusText}${batchSummary} · ${task.done.length}/${task.targets.length} 楼${task.failed.length ? ` · ${task.failed.length} 项失败` : ""}`,
+        `${statusText}${batchSummary} · ${task.done.length}/${task.targets.length} 回合${task.failed.length ? ` · ${task.failed.length} 项失败` : ""}`,
         task.status !== "done" || (task.drafts ?? []).some((x) => !x.accepted),
       );
       if (task.failed.length) {
@@ -482,20 +598,25 @@ export function taskView(ui, p) {
           ),
         );
       }
-      if (task.status !== "done" && task.kind !== "extract" && !j.busy) {
+      if (!disabled && task.status !== "done" && task.kind !== "extract" && !j.busy) {
         const resumeRow = E("div", undefined, "sj-inline-row");
         ui.button(
           resumeRow,
           task.failed.length ? "从失败批次继续" : "从断点继续整理",
           () => j.resumeTask(task.id, false),
         );
-        ui.button(resumeRow, "逐楼补齐未完成项", () =>
+        ui.button(resumeRow, "逐回合补齐未完成项", () =>
           j.resumeTask(task.id, true),
         );
         d.append(resumeRow);
       }
       for (const draft of (task.drafts ?? []).filter((x) => !x.accepted)) {
-        const card = E("article", undefined, "sj-entry");
+        const card = E("article", undefined, "sj-entry sj-draft");
+        const floorText =
+          Array.isArray(draft.floorRange) && draft.floorRange[0] !== draft.floorRange[1]
+            ? `第 ${draft.floorRange[0]}–${draft.floorRange[1]} 楼`
+            : `重摘草稿`;
+        card.append(E("h3", `${floorText} · 待采用草稿`));
         if (draft.structured) {
           const metaParts = [];
           if (draft.structured.time) metaParts.push(`时间：${draft.structured.time}`);
@@ -506,13 +627,21 @@ export function taskView(ui, p) {
             card.append(E("small", metaParts.join(" · "), "sj-structured-meta"));
         }
         card.append(E("p", draft.text, "sj-narrative"));
-        ui.button(card, "采用这条重做摘要", () =>
+        const dRow = E("div", undefined, "sj-inline-row");
+        const adoptBtn = ui.button(dRow, "采用这条重做摘要", () =>
           j.adoptSummaryDraft(task.id, draft.sourceId),
         );
+        adoptBtn.className = "sj-btn-accent";
+        ui.button(dRow, "放弃草稿", () =>
+          j.change(() => {
+            draft.accepted = true;
+          }, "放弃重摘草稿"),
+        );
+        card.append(dRow);
         d.append(card);
       }
       const logBox = disclosure(d, "查看处理详情");
-      renderStructuredDetails(logBox, task, db);
+      renderStructuredDetails(ui, logBox, task, db);
     }
     p.append(tasksSection);
   }

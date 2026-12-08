@@ -1,4 +1,4 @@
-import { chooseLayers } from "./model.js";
+import { chooseLayers, slidingWindowState } from "./model.js";
 
 export async function contextPlan(j, available = null) {
   const c = j.context(),
@@ -7,9 +7,15 @@ export async function contextPlan(j, available = null) {
   let allowance = s.budget;
   let estimation = null;
   if (Number.isFinite(max) && max > 0) {
-    const recent = (s.window > 0 ? j.src.slice(-s.window) : [])
-      .map((x) => x.raw)
-      .join("\n");
+    const win = slidingWindowState(j.db, j.src);
+    const recentSources =
+      s.window > 0
+        ? [
+            ...win.windowTurns.flatMap((t) => t.sources),
+            ...(win.turns.trailingUsers ?? []),
+          ]
+        : [];
+    const recent = recentSources.map((x) => x.raw).join("\n");
     const preset = c.chatCompletionSettings;
     const refs =
       preset?.prompt_order?.find(

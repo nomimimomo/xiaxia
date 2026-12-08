@@ -136,17 +136,30 @@ export function renderRecordCard(ui, parent, r) {
   card.dataset.recordId = r.id;
   if (!ui.isReadonly() && !r.imported) ui.selection.attach(card, r.sourceId);
 
-  const dateText = formatDateLabel(r.date);
-  const metaParts = [
-    dateText,
-    r.imported ? "往期历史" : `第 ${r.index} 楼`,
-  ];
+  const dateText = r.date?.value
+    ? formatDateLabel(r.date)
+    : r.structured?.time || "日期待确认";
+  const floorBadge = r.imported
+    ? "往期历史"
+    : r.isOpening || r.index === 0
+      ? "开场白 · 第 0 楼"
+      : Array.isArray(r.floorRange) && r.floorRange[0] !== r.floorRange[1]
+        ? `第 ${r.floorRange[0]}–${r.floorRange[1]} 楼（1 回合）`
+        : `第 ${r.index} 楼`;
+  const metaParts = [dateText, floorBadge];
   if (!r.valid) metaParts.push("来源失效");
   if (r.date?.conflict || r.date?.anchorInvalid) metaParts.push("日期依据待核对");
   card.append(E("small", metaParts.join(" · "), "sj-entry-meta"));
 
   if (r.structured && !r.retired) {
     const structParts = [];
+    if (
+      r.structured.time &&
+      r.structured.time !== dateText &&
+      !dateText.includes(r.structured.time)
+    ) {
+      structParts.push(`时间：${r.structured.time}`);
+    }
     if (r.structured.location) structParts.push(`地点：${r.structured.location}`);
     if (r.structured.people?.length)
       structParts.push(`人物：${r.structured.people.join("、")}`);
@@ -194,14 +207,68 @@ export function renderRecordCard(ui, parent, r) {
       card.append(box);
     });
     ui.button(card, "原文来源", () => renderSourceReader(ui, card, r));
-    ui.button(card, "重新生成草稿", async () => {
-      const draft = await ui.j.generateFloorDraft(r.id);
-      renderDraftBox(ui, card, draft.text, () => ui.j.adoptFloorDraft(draft));
-    });
+    if (!r.imported) {
+      const redraftBtn = ui.button(card, "重新摘", async () => {
+        const draft = await ui.j.generateFloorDraft(r.id);
+        if (draft) {
+          ui.floorDrafts.set(r.id, draft);
+          ui.render();
+        }
+      });
+      redraftBtn.disabled = ui.j.busy || ui.j.isPluginDisabled?.();
+      const delBtn = ui.button(card, "删除摘要", () => {
+        ui.confirmDeleteKey = "record:" + r.id;
+        ui.render();
+      });
+      delBtn.className = "sj-btn-danger";
+      delBtn.disabled = ui.j.busy;
+    }
     ui.button(card, "关联事件", () => renderEventEditor(ui, card, r));
     ui.button(card, "加入重要日期", () => ui.seedImportant(r));
   } else {
     ui.button(card, "原文来源", () => renderSourceReader(ui, card, r));
+  }
+
+  // Persistent inline two-step delete confirmation (never touches SillyTavern raw messages!)
+  if (!ui.isReadonly() && ui.confirmDeleteKey === "record:" + r.id) {
+    const confirmBox = E("section", undefined, "sj-confirm-box");
+    confirmBox.append(
+      E(
+        "p",
+        "确认删除这条摘要？仅移除插件侧已保存的摘要记录并将对应回合重新标回未摘要，绝不触碰或删除酒馆原始聊天楼层。",
+      ),
+    );
+    const cRow = E("div", undefined, "sj-inline-row");
+    const okBtn = ui.button(cRow, "确认删除摘要", async () => {
+      await ui.j.deleteRecord(r.id);
+      ui.floorDrafts.delete(r.id);
+      ui.confirmDeleteKey = "";
+    });
+    okBtn.className = "sj-btn-danger";
+    ui.button(cRow, "取消", () => {
+      ui.confirmDeleteKey = "";
+      ui.render();
+    });
+    confirmBox.append(cRow);
+    card.append(confirmBox);
+  }
+
+  // Persistent re-summarize draft box (survives re-renders cleanly!)
+  const pendingDraft = ui.floorDrafts?.get(r.id);
+  if (!ui.isReadonly() && pendingDraft) {
+    renderDraftBox(
+      ui,
+      card,
+      pendingDraft,
+      async () => {
+        await ui.j.adoptFloorDraft(pendingDraft);
+        ui.floorDrafts.delete(r.id);
+      },
+      () => {
+        ui.floorDrafts.delete(r.id);
+        ui.render();
+      },
+    );
   }
 
   for (const e of (ui.j.db.events ?? []).filter((x) => x.sources?.includes(r.id))) {
@@ -236,7 +303,7 @@ export function renderRecordCard(ui, parent, r) {
   const more = E("details", undefined, "sj-entry-more");
   more.append(E("summary", "更多"));
   for (const button of [...card.children].filter((x) => x.tagName === "BUTTON")) {
-    if (["编辑记录", "原文来源"].includes(button.textContent))
+    if (["编辑记录", "原文来源", "重新摘", "删除摘要"].includes(button.textContent))
       actions.append(button);
     else more.append(button);
   }
@@ -301,12 +368,28 @@ export async function renderSourceReader(ui, parent, r) {
   d.scrollIntoView?.({ block: "nearest" });
 }
 
-export function renderDraftBox(ui, parent, text, accept) {
+export function renderDraftBox(ui, parent, textOrDraft, accept, onDiscard) {
+  const isObj = textOrDraft && typeof textOrDraft === "object";
+  const text = isObj ? textOrDraft.text : String(textOrDraft ?? "");
+  const structured = isObj ? textOrDraft.structured : null;
   const d = E("section", undefined, "sj-draft");
-  d.append(E("h3", "待采用草稿"), E("p", text, "sj-narrative"));
+  d.append(E("h3", "重新摘草稿（确认后替换旧摘要）"));
+  if (structured) {
+    const parts = [];
+    if (structured.time) parts.push(`时间：${structured.time}`);
+    if (structured.location) parts.push(`地点：${structured.location}`);
+    if (structured.people?.length)
+      parts.push(`人物：${structured.people.join("、")}`);
+    if (parts.length) d.append(E("small", parts.join(" · "), "sj-structured-meta"));
+  }
+  d.append(E("p", text, "sj-narrative"));
   const row = E("div", undefined, "sj-inline-row");
-  ui.button(row, "采用草稿", accept);
-  ui.button(row, "取消", () => d.remove());
+  const okBtn = ui.button(row, "确认采用替换", accept);
+  okBtn.className = "sj-btn-accent";
+  ui.button(row, "放弃草稿", () => {
+    if (onDiscard) onDiscard();
+    else d.remove();
+  });
   d.append(row);
   parent.append(d);
 }

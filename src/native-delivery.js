@@ -86,7 +86,12 @@ export async function deliver(j, plan) {
   j.worldProjection = { ...entry, disable: false, world: s.worldName };
 }
 export function filterWorldEntries(j, collections) {
+  const disabled =
+    j.isPluginDisabled?.() ||
+    j.db?.settings?.pluginDisabled ||
+    j.db?.settings?.summaryMode === "disabled";
   const selected =
+    !disabled &&
     j.db?.settings.deliveryMode === "world" &&
     j.db.settings.inject &&
     !j.busy &&

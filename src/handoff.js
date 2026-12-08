@@ -6,6 +6,9 @@ export async function handoff(j, chat, contextSize, type) {
   const c = j.context(),
     s = j.db?.settings;
   if (
+    j.isPluginDisabled?.() ||
+    s?.pluginDisabled ||
+    s?.summaryMode === "disabled" ||
     !s?.inject ||
     !hasActiveChat(c) ||
     j.busy ||

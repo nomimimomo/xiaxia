@@ -128,6 +128,22 @@ export function recognizeDate(text, anchor = "") {
 
   if (!validDate(anchor)) return unknownDate();
 
+  // Month+day without explicit year when a valid anchor year exists (never fabricates without anchor).
+  const mdMatch = normalized.match(
+    /(?<!\d)(\d{1,2})月(\d{1,2})(?:日|号)(?!\d)/,
+  );
+  if (mdMatch) {
+    const candidate = `${anchor.slice(0, 4)}-${pad(mdMatch[1])}-${pad(mdMatch[2])}`;
+    if (validDate(candidate)) {
+      return {
+        value: candidate,
+        precision: "day",
+        inferred: true,
+        basis: anchor + " / " + mdMatch[0],
+      };
+    }
+  }
+
   const yearRel = normalized.match(/([一二两三四五六七八九十\d]+)年([前后])/);
   if (yearRel) {
     const n = numeral(yearRel[1]);

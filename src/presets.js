@@ -2,6 +2,9 @@
 
 const FLOOR_RE = /摘要|楼层记忆|summary/i;
 const ARCHIVE_RE = /总结|归档|月度|年度|consolidat|long.?term/i;
+const SETVAR_SUMMARY_RE = /\{\{(?:set|add)var::summary::([\s\S]*?)\}\}/gi;
+const SEGMENT_SUMMARY_RE =
+  /<(?:片段\s*summary|summary\s*片段)[^>]*>([\s\S]*?)<\/(?:片段\s*summary|summary\s*片段)\s*>/gi;
 
 export function listAvailablePresets(ctx) {
   const pm = ctx?.getPresetManager?.();
@@ -11,6 +14,101 @@ export function listAvailablePresets(ctx) {
     selected,
     names: Array.isArray(names) ? names.filter(Boolean) : [],
   };
+}
+
+export function loadPresetByName(ctx, name = "") {
+  const c = ctx ?? {};
+  const pm = c.getPresetManager?.();
+  const selectedName = pm?.getSelectedPresetName?.() ?? "";
+  const targetName = String(name ?? "").trim();
+
+  if (
+    (!targetName || targetName === selectedName) &&
+    c.mainApi === "openai" &&
+    Array.isArray(c.chatCompletionSettings?.prompts)
+  ) {
+    return c.chatCompletionSettings;
+  }
+
+  const lookupName = targetName || selectedName;
+  if (!lookupName) return null;
+
+  if (typeof pm?.getCompletionPresetByName === "function") {
+    const found = pm.getCompletionPresetByName(lookupName);
+    if (found) return found;
+  }
+  if (typeof pm?.getPresetSettings === "function") {
+    const found = pm.getPresetSettings(lookupName);
+    if (found) return found;
+  }
+  if (typeof pm?.getPresetList === "function") {
+    try {
+      const list = pm.getPresetList();
+      const presets = list?.presets;
+      const names = list?.preset_names;
+      if (Array.isArray(presets) && names) {
+        if (Array.isArray(names)) {
+          const idx = names.indexOf(lookupName);
+          if (idx >= 0 && presets[idx]) return presets[idx];
+        } else if (typeof names === "object" && Object.hasOwn(names, lookupName)) {
+          const idx = names[lookupName];
+          if (presets[idx]) return presets[idx];
+        }
+      }
+    } catch {}
+  }
+  if (
+    lookupName === selectedName &&
+    Array.isArray(c.chatCompletionSettings?.prompts)
+  ) {
+    return c.chatCompletionSettings;
+  }
+  return null;
+}
+
+export function detectMixedSummaryBlocks(text) {
+  const raw = String(text ?? "");
+  const setvars = [...raw.matchAll(SETVAR_SUMMARY_RE)];
+  const segments = [...raw.matchAll(SEGMENT_SUMMARY_RE)];
+  const total = setvars.length + segments.length;
+  const mixedTypes = setvars.length > 0 && segments.length > 0;
+  return {
+    isMixed: total > 1 || mixedTypes,
+    count: total,
+    setvarCount: setvars.length,
+    segmentCount: segments.length,
+    mixedTypes,
+    matches: [...setvars, ...segments]
+      .sort((a, b) => a.index - b.index)
+      .map((m) => ({
+        full: m[0],
+        inner: String(m[1] ?? "").trim(),
+        index: m.index,
+      })),
+  };
+}
+
+export function extractPrimarySummarySegment(text) {
+  const raw = String(text ?? "").trim();
+  const info = detectMixedSummaryBlocks(raw);
+  if (!info.isMixed || !info.matches.length) return raw;
+  // Keep only the first summary block and strip subsequent duplicate setvar/segment blocks
+  let keptFirst = false;
+  let result = raw.replace(
+    new RegExp(
+      `${SETVAR_SUMMARY_RE.source}|${SEGMENT_SUMMARY_RE.source}`,
+      "gi",
+    ),
+    (match) => {
+      if (!keptFirst) {
+        keptFirst = true;
+        return match;
+      }
+      return "";
+    },
+  );
+  result = result.replace(/\n{3,}/g, "\n\n").trim();
+  return result || info.matches[0].full;
 }
 
 export function presetEntries(preset, characterId = 100001) {
@@ -48,7 +146,11 @@ export function presetEntries(preset, characterId = 100001) {
 export function classifyPresetEntry(entry) {
   if (!entry || entry.marker) return "shared";
   const name = String(entry.name ?? "");
-  const isFloor = FLOOR_RE.test(name);
+  const content = String(entry.content ?? "");
+  const hasSummaryVar =
+    /\{\{(?:set|add)var::summary::/i.test(content) ||
+    /<(?:片段\s*summary|summary\s*片段)[^>]*>/i.test(content);
+  const isFloor = FLOOR_RE.test(name) || hasSummaryVar;
   const isArchive = ARCHIVE_RE.test(name);
   if (isFloor && !isArchive) return "floor";
   if (isArchive && !isFloor) return "archive";
@@ -230,6 +332,48 @@ export function inferRule(entries, sources = []) {
 }
 
 export function promptText(settings, entries, kind, substitute = (x) => x) {
+  if (kind === "manual") {
+    const manualOverride = settings.promptOverrides?.manual;
+    if (typeof manualOverride === "string" && manualOverride.trim())
+      return substitute(manualOverride);
+    const monthOverride = settings.promptOverrides?.month;
+    if (typeof monthOverride === "string" && monthOverride.trim())
+      return substitute(monthOverride);
+    if (settings.promptMode === "builtin" || settings.promptMode === "custom") {
+      return substitute(
+        settings.promptOverrides?.floor?.trim() ||
+          settings.monthPrompt ||
+          settings.prompt ||
+          "",
+      );
+    }
+    const archiveIds = selectPromptIdsForKind(settings, entries, "month");
+    if (archiveIds?.length) {
+      return archiveIds
+        .map((id) => {
+          const p = entries.find((x) => x.identifier === id);
+          if (!p) throw Error("预设条目已删除：" + id);
+          return substitute(settings.entryOverrides?.[id] ?? p.content);
+        })
+        .join("\n");
+    }
+    // Fallback smoothly if preset only defines floor summary entries or user saved floor override
+    const floorOverride = settings.promptOverrides?.floor;
+    if (typeof floorOverride === "string" && floorOverride.trim())
+      return substitute(floorOverride);
+    const floorIds = selectPromptIdsForKind(settings, entries, "floor");
+    if (floorIds?.length) {
+      return floorIds
+        .map((id) => {
+          const p = entries.find((x) => x.identifier === id);
+          return p ? substitute(settings.entryOverrides?.[id] ?? p.content) : "";
+        })
+        .filter(Boolean)
+        .join("\n");
+    }
+    return substitute(settings.monthPrompt || settings.prompt || "");
+  }
+
   const key =
     kind === "floor"
       ? "prompt"

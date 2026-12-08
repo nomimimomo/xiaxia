@@ -1,18 +1,23 @@
 import {
   activeBranchId,
+  isTurnArchived,
   makeCompositeKey,
   slidingWindowState,
 } from "./model.js";
 
-// v1.1 Fixed-length sliding window incremental rolling summary:
-// - Keeps the most recent N floors as full raw text without summarizing them.
-// - Whenever new floors arrive and push older floors out of window N, only the
-//   oldest unarchived floor(s) that slid out of the window are summarized one-by-one.
+// v1.2 RP Turn-Based Sliding Window Rolling Summary (Auto "摘要" Pipeline):
+// - Only automatic progression / sliding window rolling uses the "摘要" (floor) pipeline.
+// - Turn unit: Floor 0 (opening) is 1 standalone turn; afterwards [preceding userinput + following char]
+//   is 1 turn, or a standalone char if no preceding userinput; manual summary floors are skipped.
+// - Keeps the most recent N complete RP turns as full raw text without summarizing them.
+// - When a new turn completes and pushes older turn(s) out of window N, only the oldest unarchived
+//   turn(s) that slid out are summarized one-by-one, bound by compositeKey (sourceId::contentVersion::branchId).
 // - Roll/swipe on recent floors never re-summarizes already archived history.
-// - Failures are keyed by compositeKey (sourceId::contentVersion::branchId) and are
-//   never retried automatically on reload, edit, or chat switch.
+// - Disabled plugin mode immediately no-ops without touching chat or invoking models.
 export async function summarizeCompleted(j, ids) {
   if (
+    j.isPluginDisabled?.() ||
+    j.db?.settings.pluginDisabled ||
     j.db?.settings.summaryMode !== "auto" ||
     j.isMainGenerating?.() ||
     j.generation ||
@@ -24,54 +29,52 @@ export async function summarizeCompleted(j, ids) {
   await j.refresh();
   const branchId = activeBranchId(j.db);
   const assistant = j.src.filter(
-    (s) => ids.includes(s.id) && !s.system && !s.user,
+    (s) => ids.includes(s.id) && !s.isTrueSystem && !s.user && !s.manualSummary,
   );
   if (!assistant.length) return;
 
-  // Determine how many new floors were added in this completed turn (assistant + adjacent user).
-  const newIndexes = new Set(
-    assistant.flatMap((s) => [
-      s.index,
-      ...(j.src[s.index - 1]?.user ? [s.index - 1] : []),
-    ]),
-  );
-  const budgetSlots = Math.max(1, newIndexes.size);
-
   const win = slidingWindowState(j.db, j.src);
-  if (!win.slidOutPending.length) return;
+  const slidOut = win.slidOutPendingTurns ?? [];
+  if (!slidOut.length) return;
 
-  const targets = win.slidOutPending.slice(0, budgetSlots);
-  for (const source of targets) {
-    if (epoch !== j.epoch || j.db.settings.summaryMode !== "auto") break;
-    const compositeKey = makeCompositeKey(source.id, source.hash, branchId);
+  // Each completed assistant reply represents 1 newly completed RP turn -> advance by matching slot count.
+  // When window === 0, allow summarizing all slid-out turns (e.g., opening + first reply).
+  const budgetSlots =
+    win.windowSize === 0 ? slidOut.length : Math.max(1, assistant.length);
+  const targets = slidOut.slice(0, budgetSlots);
+
+  for (const turn of targets) {
     if (
-      j.db.records.some(
-        (r) =>
-          r.valid &&
-          (r.branchId ?? "main") === branchId &&
-          r.sourceId === source.id &&
-          r.hash === source.hash,
-      )
+      epoch !== j.epoch ||
+      j.isPluginDisabled?.() ||
+      j.db.settings.summaryMode !== "auto"
     )
-      continue;
+      break;
+    const compositeKey =
+      turn.compositeKey ??
+      makeCompositeKey(turn.primary.id, turn.contentVersion, branchId);
+    if (isTurnArchived(j.db, turn, branchId)) continue;
     j.db.settings.autoAttempts ??= {};
     if (
       j.db.settings.autoAttempts[compositeKey] === true ||
-      j.db.settings.autoAttempts[source.id] === source.hash
+      j.db.settings.autoAttempts[turn.primary.id] === turn.contentVersion
     )
       continue;
     j.db.settings.autoAttempts[compositeKey] = true;
     const keepKeys = new Set(
-      j.src
+      (win.turns ?? [])
         .slice(-120)
-        .map((s) => makeCompositeKey(s.id, s.hash, branchId)),
+        .map((t) => makeCompositeKey(t.primary.id, t.contentVersion, branchId)),
     );
-    const keepIds = new Set(j.src.slice(-120).map((s) => s.id));
+    const keepIds = new Set((win.turns ?? []).slice(-120).map((t) => t.primary.id));
     for (const key of Object.keys(j.db.settings.autoAttempts)) {
       if (!keepKeys.has(key) && !keepIds.has(key))
         delete j.db.settings.autoAttempts[key];
     }
     await j.save();
-    await j.batch(source.index, source.index, true);
+    await j.batch(turn.startIndex, turn.endIndex, true, false, {
+      trigger: "auto",
+      promptKind: "floor",
+    });
   }
 }

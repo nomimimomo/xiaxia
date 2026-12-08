@@ -1,4 +1,9 @@
-import { detectStoryDate, sourceDates } from "./new-date.js";
+import {
+  detectStoryDate,
+  extractRawMetadata,
+  isUserInputSource,
+  sourceDates,
+} from "./new-date.js";
 import { mergeBook, validateBook } from "./transfer.js";
 import { randomId, digest } from "./crypto.js";
 import { recognizeDate } from "./time.js";
@@ -20,10 +25,12 @@ export function makeCompositeKey(
 }
 
 const PLACEHOLDER_VALUE_RE =
-  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|待确认|不详|—+|-+|空)$/i;
+  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|待确认|待定|不详|—+|-+|空)$/i;
 
 function sanitizeStructuredField(value) {
-  const clean = String(value ?? "").trim();
+  const clean = String(value ?? "")
+    .replace(/\*\*|__/g, "")
+    .trim();
   if (!clean || PLACEHOLDER_VALUE_RE.test(clean)) return "";
   return clean;
 }
@@ -45,6 +52,94 @@ function sanitizePeopleList(value) {
   return out;
 }
 
+function parseLabeledTextFields(rawText) {
+  let time = "";
+  let location = "";
+  let people = [];
+  const lines = String(rawText ?? "").split(/\r?\n/);
+  const narrativeLines = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      narrativeLines.push(line);
+      continue;
+    }
+
+    // Inline multi-field header, e.g. "时间：2026年5月1日 | 地点：咖啡馆 | 人物：小夏、阿明"
+    // or "【时间】2026年5月1日 【地点】咖啡馆 【人物】小夏、阿明"
+    if (
+      /(?:[|｜]|【(?:地点|场景|人物|角色)】)/.test(trimmed) &&
+      /(?:时间|日期|地点|场景|人物|角色)/.test(trimmed)
+    ) {
+      const segments = trimmed
+        .split(/\s*[|｜]\s*|(?=(?:【|\[)(?:剧情)?(?:时间|日期|地点|位置|场景|出场人物|人物|角色)(?:】|\]))/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+      let consumed = 0;
+      for (const seg of segments) {
+        const tm = seg.match(
+          /^(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前|剧情|故事)?(?:时间|日期)(?:】|\])\s*[:：]?|(?:当前|剧情|故事)?(?:时间|日期)(?:\*\*|__)?\s*[:：])\s*(.+)$/i,
+        );
+        if (tm) {
+          if (!time) time = sanitizeStructuredField(tm[1]);
+          consumed++;
+          continue;
+        }
+        const lm = seg.match(
+          /^(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前|剧情)?(?:地点|位置|场景)(?:】|\])\s*[:：]?|(?:当前|剧情)?(?:地点|位置|场景)(?:\*\*|__)?\s*[:：])\s*(.+)$/i,
+        );
+        if (lm) {
+          if (!location) location = sanitizeStructuredField(lm[1]);
+          consumed++;
+          continue;
+        }
+        const pm = seg.match(
+          /^(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:出场|在场|相关)?(?:人物|角色)(?:】|\])\s*[:：]?|(?:出场|在场|相关)?(?:人物|角色)(?:\*\*|__)?\s*[:：])\s*(.+)$/i,
+        );
+        if (pm) {
+          if (!people.length) people = sanitizePeopleList(pm[1]);
+          consumed++;
+          continue;
+        }
+      }
+      if (consumed > 0 && consumed === segments.length) continue;
+    }
+
+    const timeMatch = trimmed.match(
+      /^(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前|剧情|故事)?(?:时间|日期|Time|Date)(?:】|\])\s*[:：]?|(?:当前|剧情|故事)?(?:时间|日期|Time|Date)(?:\*\*|__)?\s*[:：])\s*(.+)$/i,
+    );
+    if (timeMatch && !time) {
+      time = sanitizeStructuredField(timeMatch[1]);
+      continue;
+    }
+    const locMatch = trimmed.match(
+      /^(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前|剧情)?(?:地点|位置|场景|Location|Place)(?:】|\])\s*[:：]?|(?:当前|剧情)?(?:地点|位置|场景|Location|Place)(?:\*\*|__)?\s*[:：])\s*(.+)$/i,
+    );
+    if (locMatch && !location) {
+      location = sanitizeStructuredField(locMatch[1]);
+      continue;
+    }
+    const pplMatch = trimmed.match(
+      /^(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:出场|在场|相关)?(?:人物|角色|Characters?|People)(?:】|\])\s*[:：]?|(?:出场|在场|相关)?(?:人物|角色|Characters?|People)(?:\*\*|__)?\s*[:：])\s*(.+)$/i,
+    );
+    if (pplMatch && !people.length) {
+      people = sanitizePeopleList(pplMatch[1]);
+      continue;
+    }
+    const sumMatch = trimmed.match(
+      /^(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:摘要(?:内容|正文)?|剧情(?:摘要|概述|总结)?|事件(?:经过|概要)?|总结(?:内容)?)(?:】|\])\s*[:：]?|(?:摘要(?:内容|正文)?|剧情(?:摘要|概述|总结)?|事件(?:经过|概要)?|总结(?:内容)?)(?:\*\*|__)?\s*[:：])\s*(.*)$/i,
+    );
+    if (sumMatch) {
+      if (sumMatch[1].trim()) narrativeLines.push(sumMatch[1].trim());
+      continue;
+    }
+    narrativeLines.push(line);
+  }
+  const text = narrativeLines.join("\n").trim() || String(rawText ?? "").trim();
+  return { time, location, people, text };
+}
+
 export function parseStructuredSummary(input, fallbackDate = "") {
   let time = "";
   let location = "";
@@ -55,7 +150,16 @@ export function parseStructuredSummary(input, fallbackDate = "") {
     time = sanitizeStructuredField(input.time ?? input.date ?? "");
     location = sanitizeStructuredField(input.location ?? input.place ?? "");
     people = sanitizePeopleList(input.people ?? input.characters ?? []);
-    text = String(input.text ?? input.summary ?? input.content ?? "").trim();
+    const rawBody = String(input.text ?? input.summary ?? input.content ?? "").trim();
+    if (rawBody && (!time || !location || !people.length)) {
+      const fromText = parseLabeledTextFields(rawBody);
+      if (!time && fromText.time) time = fromText.time;
+      if (!location && fromText.location) location = fromText.location;
+      if (!people.length && fromText.people.length) people = fromText.people;
+      text = fromText.text || rawBody;
+    } else {
+      text = rawBody;
+    }
   } else {
     let raw = String(input ?? "").trim();
     const fenced = raw
@@ -70,33 +174,11 @@ export function parseStructuredSummary(input, fallbackDate = "") {
         }
       } catch {}
     }
-    const lines = raw.split(/\r?\n/);
-    const narrativeLines = [];
-    for (const line of lines) {
-      const trimmed = line.trim();
-      const timeMatch = trimmed.match(/^(?:[-*•]\s*)?(?:剧情)?时间\s*[:：]\s*(.+)$/);
-      if (timeMatch && !time) {
-        time = sanitizeStructuredField(timeMatch[1]);
-        continue;
-      }
-      const locMatch = trimmed.match(/^(?:[-*•]\s*)?(?:地点|场景)\s*[:：]\s*(.+)$/);
-      if (locMatch && !location) {
-        location = sanitizeStructuredField(locMatch[1]);
-        continue;
-      }
-      const pplMatch = trimmed.match(/^(?:[-*•]\s*)?(?:出场)?(?:人物|角色)\s*[:：]\s*(.+)$/);
-      if (pplMatch && !people.length) {
-        people = sanitizePeopleList(pplMatch[1]);
-        continue;
-      }
-      const sumMatch = trimmed.match(/^(?:[-*•]\s*)?(?:摘要(?:内容|正文)?|剧情(?:摘要|概述)?)\s*[:：]\s*(.+)$/);
-      if (sumMatch) {
-        narrativeLines.push(sumMatch[1].trim());
-        continue;
-      }
-      narrativeLines.push(line);
-    }
-    text = narrativeLines.join("\n").trim() || raw;
+    const parsed = parseLabeledTextFields(raw);
+    time = parsed.time;
+    location = parsed.location;
+    people = parsed.people;
+    text = parsed.text;
   }
 
   if (!time && fallbackDate) {
@@ -124,6 +206,7 @@ export const defaults = {
   injectMode: "slot",
   autoHide: true,
   autoExtract: true,
+  pluginDisabled: false,
   summaryMode: "extract",
   deliveryMode: "independent",
   apiMode: "follow",
@@ -149,7 +232,10 @@ export const defaults = {
   monthPrompt:
     "整理成连贯的月份剧情，合并重复日常，保留事件经过、实际结果及重要关联细节。",
   yearPrompt: "整理为精炼的年度经历，保留重要事件经过、结果与有意义的细节。",
-  excludeTags: "think,thinking,options,ooc",
+  excludeTags: "think,thinking,options,ooc,drama,mutter,btztl,back_to_index2",
+  tagFilterMode: "blacklist",
+  whitelistTags: "",
+  whitelistFallback: "cleaned",
   keepTag: "",
   excluded: [],
   rules: {
@@ -166,7 +252,7 @@ export const defaults = {
 export function fresh(owner) {
   return {
     schema: 1,
-    formatVersion: "1.1",
+    formatVersion: "1.2",
     bookId: uid(),
     owner,
     revision: 0,
@@ -199,7 +285,7 @@ export function fresh(owner) {
 
 export function migrateDb(db) {
   if (!db || typeof db !== "object") return db;
-  db.formatVersion = "1.1";
+  db.formatVersion = "1.2";
   db.activeBranchId = db.activeBranchId || DEFAULT_BRANCH_ID;
   if (!Array.isArray(db.branches) || !db.branches.length) {
     db.branches = [
@@ -231,7 +317,9 @@ export function migrateDb(db) {
     if (!r) continue;
     r.branchId ??= db.activeBranchId;
     r.contentVersion ??= r.hash;
-    r.compositeKey = makeCompositeKey(r.sourceId, r.hash, r.branchId);
+    r.sourceIds ??= r.sourceId ? [r.sourceId] : [];
+    r.floorRange ??= [r.index ?? 0, r.index ?? 0];
+    r.compositeKey = makeCompositeKey(r.sourceId, r.contentVersion, r.branchId);
     r.archivedState ??= "archived";
     if (!r.structured && typeof r.text === "string" && r.text) {
       const parsed = parseStructuredSummary(r.text, r.date?.value ?? "");
@@ -277,6 +365,70 @@ export function setOwnedHidden(message, value) {
     else delete extra.storyJournalHidden;
   }
 }
+const SYSTEM_MESSAGE_TYPES = new Set([
+  "generic",
+  "help",
+  "welcome",
+  "comment",
+  "narrator",
+  "slash_commands",
+  "hotkeys",
+  "macros",
+  "group",
+  "welcome_prompt",
+  "assistant_note",
+  "apple",
+]);
+
+export function isTrueSystemMessage(m) {
+  if (!m || !m.is_system) return false;
+  if (hiddenOwner(m)) return false;
+  const extraType = String(m.extra?.type ?? "").trim().toLowerCase();
+  if (extraType && SYSTEM_MESSAGE_TYPES.has(extraType)) return true;
+  if (
+    !m.is_user &&
+    /^system$/i.test(String(m.name ?? "").trim()) &&
+    !Array.isArray(m.swipes)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const MANUAL_SUMMARY_HEADING_RE =
+  /^(?:#{1,4}\s*)?(?:(?:【|\[)(?:前情提要|剧情总结|阶段总结|本轮总结|手动总结|历史摘要|剧情摘要|摘要总结|Story\s+Summary|Recap)(?:】|\])|(?:前情提要|剧情总结|阶段总结|本轮总结|手动总结|历史摘要|剧情摘要|摘要总结|Story\s+Summary|Recap)\s*[:：]?(?:\s|$))/i;
+const MANUAL_SUMMARY_ONLY_TAG_RE =
+  /<(?:manual_summary|recap|前情提要|总结)[^>]*>[\s\S]*?<\/(?:manual_summary|recap|前情提要|总结)>/gi;
+
+export function isManualSummaryFloor(source) {
+  if (!source) return false;
+  if (source.manualSummary === true) return true;
+  if (source.index === 0) return false;
+  const raw = String(source.raw ?? "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .trim();
+  if (!raw) return false;
+  const unwrapped = raw
+    .replace(/^<user[_-]?input\b[^>]*>([\s\S]*)<\/user[_-]?input>$/i, "$1")
+    .trim();
+  if (MANUAL_SUMMARY_HEADING_RE.test(unwrapped)) {
+    return true;
+  }
+  if (MANUAL_SUMMARY_ONLY_TAG_RE.test(unwrapped)) {
+    const rest = unwrapped.replace(MANUAL_SUMMARY_ONLY_TAG_RE, "").trim();
+    if (!rest || rest.length <= 16) return true;
+  }
+  if (source.user || isUserInputSource(source)) {
+    if (/<summary\b[^>]*>[\s\S]*?<\/summary>/i.test(unwrapped)) {
+      const rest = unwrapped
+        .replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/gi, "")
+        .trim();
+      if (!rest) return true;
+    }
+  }
+  return false;
+}
+
 export async function sources(chat) {
   const seen = new Set();
   return Promise.all(
@@ -299,14 +451,19 @@ export async function sources(chat) {
       }
       const owned = hiddenOwner(m);
       if (owned && m.is_system) m.extra.storyJournalHidden = true;
+      const trueSystem = isTrueSystemMessage(m);
       const snapshot = {
         id,
         index,
         raw: String(m.mes ?? ""),
         user: !!m.is_user,
         system: !!m.is_system,
+        hidden: !!m.is_system,
+        systemType: String(m.extra?.type ?? ""),
+        isTrueSystem: trueSystem,
         owned,
       };
+      snapshot.manualSummary = isManualSummaryFloor(snapshot);
       const cached = sourceHashCache.get(m);
       const hash =
         cached?.raw === snapshot.raw
@@ -342,35 +499,332 @@ export function extract(raw, rule) {
       ? matches.join("\n")
       : matches[0];
 }
-export function clean(raw, s) {
-  let t = raw;
-  if (s.keepTag) {
+function parseTagList(value) {
+  if (Array.isArray(value)) {
+    return value.map((x) => String(x ?? "").trim()).filter(Boolean);
+  }
+  return String(value ?? "")
+    .split(/[,，;；\r\n]+/)
+    .map((x) => x.trim().replace(/^<|\/?>$/g, "").trim())
+    .filter(Boolean);
+}
+
+function stripNoiseAndExcludeTags(text, excludeList) {
+  let t = String(text ?? "");
+  // Strip HTML comments and non-narrative directive markers like <Request:...> and <back_to_index2>
+  t = t
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<Request:[^>]*>/gi, "")
+    .replace(
+      /<back_to_index2\b[^>]*>(?:[\s\S]*?<\/back_to_index2\s*>)?/gi,
+      "",
+    );
+  for (const tag of excludeList) {
+    const esc = escape(tag);
+    // Remove paired blocks <tag ...>...</tag>
+    t = t.replace(
+      new RegExp(`<${esc}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${esc}\\s*>`, "gi"),
+      "",
+    );
+    // Remove standalone / self-closing / stray tags like <back_to_index2> or <btztl/>
+    t = t.replace(new RegExp(`<\\/?${esc}(?:\\s[^>]*)?\\/?>`, "gi"), "");
+  }
+  return t.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function clean(raw, s = defaults) {
+  let t = String(raw ?? "");
+  const excludeList = parseTagList(
+    s?.excludeTags ?? defaults.excludeTags,
+  );
+  const whitelistList = parseTagList(s?.whitelistTags ?? "");
+  const isWhitelistMode =
+    s?.tagFilterMode === "whitelist" && whitelistList.length > 0;
+
+  if (isWhitelistMode) {
+    const union = whitelistList.map((tag) => escape(tag)).join("|");
+    const re = new RegExp(
+      `<(${union})(?:\\s[^>]*)?>([\\s\\S]*?)<\\/\\1\\s*>`,
+      "gi",
+    );
+    const extracted = [];
+    for (const m of t.matchAll(re)) {
+      const inner = stripNoiseAndExcludeTags(m[2], excludeList);
+      if (inner) extracted.push(inner);
+    }
+    if (extracted.length) {
+      return extracted.join("\n").trim();
+    }
+    if (s?.whitelistFallback === "strict") {
+      throw Error("正文白名单标签未匹配");
+    }
+    return stripNoiseAndExcludeTags(t, excludeList);
+  }
+
+  if (s?.keepTag) {
     const x = t.match(
       new RegExp(
         "<" +
           escape(s.keepTag) +
-          "[^>]*>([\\s\\S]*?)<\\/" +
+          "(?:\\s[^>]*)?>([\\s\\S]*?)<\\/" +
           escape(s.keepTag) +
-          ">",
+          "\\s*>",
+        "i",
       ),
     );
     if (!x) throw Error("正文保留范围未匹配");
     t = x[1];
   }
-  for (const tag of s.excludeTags
-    .split(",")
-    .map((x) => x.trim())
-    .filter(Boolean))
-    t = t.replace(
-      new RegExp(
-        "<" + escape(tag) + "[^>]*>[\\s\\S]*?<\\/" + escape(tag) + ">",
-        "gi",
-      ),
-      "",
-    );
-  return t.trim();
+  return stripNoiseAndExcludeTags(t, excludeList);
+}
+
+const COMMON_HTML_TAGS = new Set([
+  "p",
+  "br",
+  "hr",
+  "b",
+  "i",
+  "u",
+  "s",
+  "em",
+  "strong",
+  "span",
+  "div",
+  "a",
+  "img",
+  "ul",
+  "ol",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "code",
+  "pre",
+  "table",
+  "tr",
+  "td",
+  "th",
+  "font",
+  "center",
+  "small",
+  "sub",
+  "sup",
+  "style",
+  "script",
+]);
+const KNOWN_NOISE_TAGS = new Set([
+  "think",
+  "thinking",
+  "options",
+  "ooc",
+  "drama",
+  "mutter",
+  "btztl",
+  "back_to_index2",
+  "status",
+  "status_bar",
+  "statusbar",
+  "hud",
+  "details",
+  "summary",
+]);
+
+export function scanChatTags(src = []) {
+  const counts = new Map();
+  for (const s of src ?? []) {
+    const raw = String(s?.raw ?? "");
+    const seenInFloor = new Set();
+    for (const m of raw.matchAll(/<([A-Za-z\u4e00-\u9fff][\w\u4e00-\u9fff-]*)(?:\s[^>]*)?>/g)) {
+      const tag = m[1];
+      const lower = tag.toLowerCase();
+      if (COMMON_HTML_TAGS.has(lower) || lower === "request") continue;
+      if (seenInFloor.has(tag)) continue;
+      seenInFloor.add(tag);
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .map(([tag, count]) => ({
+      tag,
+      count,
+      isNoise: KNOWN_NOISE_TAGS.has(tag.toLowerCase()),
+    }))
+    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
 }
 export const dateInfo = recognizeDate;
+function recordContentVersionMatch(r, by) {
+  const ids =
+    Array.isArray(r.sourceIds) && r.sourceIds.length
+      ? r.sourceIds
+      : r.sourceId
+        ? [r.sourceId]
+        : [];
+  if (!ids.length) return { status: "missing", primary: null, resolved: [], currentVersion: "" };
+  const resolved = ids.map((id) => by.get(id));
+  if (resolved.some((x) => !x)) {
+    return { status: "missing", primary: by.get(r.sourceId) ?? null, resolved: [], currentVersion: "" };
+  }
+  const expectedVersion = r.contentVersion ?? r.hash;
+  const currentVersion =
+    resolved.length === 1
+      ? resolved[0].hash
+      : resolved.map((x) => x.hash).join("+");
+  const matches =
+    currentVersion === expectedVersion ||
+    (resolved.length === 1 && resolved[0].hash === r.hash);
+  return {
+    status: matches ? "match" : "changed",
+    primary: by.get(r.sourceId) ?? resolved.at(-1),
+    resolved,
+    currentVersion,
+  };
+}
+
+export function buildRpTurns(db, src = []) {
+  const branchId = activeBranchId(db);
+  const excludedIds = db?.settings?.excludedSourceIds
+    ? new Set(db.settings.excludedSourceIds)
+    : null;
+  const excludedIndexes = new Set(db?.settings?.excluded ?? []);
+  const isExcluded = (s) =>
+    excludedIds ? excludedIds.has(s.id) : excludedIndexes.has(s.index);
+
+  const turns = [];
+  let pendingUsers = [];
+
+  for (const s of src ?? []) {
+    if (!s) continue;
+    // Never skip user-hidden RP floors (s.hidden / s.system without isTrueSystem).
+    // Only skip genuine SillyTavern system notices, explicitly excluded floors,
+    // and user manually-inserted summary floors.
+    if (s.isTrueSystem || isExcluded(s) || isManualSummaryFloor(s)) continue;
+
+    if (s.index === 0) {
+      turns.push({
+        turnIndex: 0,
+        isOpening: true,
+        sources: [s],
+        primary: s,
+        userSources: [],
+        id: s.id,
+        sourceId: s.id,
+        sourceIds: [s.id],
+        index: s.index,
+        startIndex: s.index,
+        endIndex: s.index,
+        hash: s.hash,
+        primaryHash: s.hash,
+        contentVersion: s.hash,
+        branchId,
+        compositeKey: makeCompositeKey(s.id, s.hash, branchId),
+        raw: s.raw,
+        user: !!s.user,
+      });
+      continue;
+    }
+
+    if (s.user || isUserInputSource(s)) {
+      const alreadyOwnArchived = (db?.records ?? []).some(
+        (r) =>
+          !r.imported &&
+          (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+          r.valid &&
+          r.sourceId === s.id &&
+          r.hash === s.hash,
+      );
+      if (!alreadyOwnArchived) pendingUsers.push(s);
+      continue;
+    }
+
+    const turnSources = [...pendingUsers, s];
+    pendingUsers = [];
+    const contentVersion =
+      turnSources.length === 1
+        ? s.hash
+        : turnSources.map((x) => x.hash).join("+");
+    turns.push({
+      turnIndex: turns.length,
+      isOpening: false,
+      sources: turnSources,
+      primary: s,
+      userSources: turnSources.slice(0, -1),
+      id: s.id,
+      sourceId: s.id,
+      sourceIds: turnSources.map((x) => x.id),
+      index: s.index,
+      startIndex: turnSources[0].index,
+      endIndex: s.index,
+      hash: contentVersion,
+      primaryHash: s.hash,
+      contentVersion,
+      branchId,
+      compositeKey: makeCompositeKey(s.id, contentVersion, branchId),
+      raw: turnSources.map((x) => x.raw).join("\n"),
+      user: false,
+    });
+  }
+
+  turns.trailingUsers = pendingUsers;
+  return turns;
+}
+
+export function isTurnTombstoned(db, turn, branchId = activeBranchId(db)) {
+  const version = turn.contentVersion ?? turn.hash;
+  return (db?.tombstones ?? []).some(
+    (t) =>
+      (!t.branchId || t.branchId === branchId) &&
+      t.sourceId === turn.primary.id &&
+      (t.hash === version || t.hash === turn.primary.hash),
+  );
+}
+
+export function findTurnRecord(db, turn, branchId = activeBranchId(db)) {
+  const version = turn.contentVersion ?? turn.hash;
+  const direct = (db?.records ?? []).find(
+    (r) =>
+      !r.imported &&
+      (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+      r.valid &&
+      r.sourceId === turn.primary.id &&
+      (r.contentVersion === version ||
+        r.hash === version ||
+        r.hash === turn.primary.hash),
+  );
+  if (direct) return direct;
+  // Backward compatibility: legacy v1.1 single-floor records covering every floor in this turn
+  if (turn.sources.length > 1) {
+    const primaryRec = (db?.records ?? []).find(
+      (r) =>
+        !r.imported &&
+        (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+        r.valid &&
+        r.sourceId === turn.primary.id &&
+        r.hash === turn.primary.hash,
+    );
+    if (primaryRec) return primaryRec;
+  }
+  return null;
+}
+
+export function isTurnArchived(db, turn, branchId = activeBranchId(db)) {
+  return !!findTurnRecord(db, turn, branchId);
+}
+
+export function pendingTurns(db, src = [], start = 0, end = src.length - 1) {
+  const branchId = activeBranchId(db);
+  return buildRpTurns(db, src).filter(
+    (turn) =>
+      turn.endIndex >= start &&
+      turn.startIndex <= end &&
+      !isTurnTombstoned(db, turn, branchId) &&
+      !isTurnArchived(db, turn, branchId),
+  );
+}
+
 export function detectTimelineState(db, src = []) {
   const branchId = activeBranchId(db);
   const by = new Map((src ?? []).map((x) => [x.id, x]));
@@ -408,16 +862,21 @@ export function detectTimelineState(db, src = []) {
   const changed = [];
   let matchedCount = 0;
   let lastMatchedIndex = -1;
-  const archivedSourceIds = new Set(uniqueArchived.map((r) => r.sourceId));
+  const archivedSourceIds = new Set(
+    uniqueArchived.flatMap((r) =>
+      Array.isArray(r.sourceIds) && r.sourceIds.length ? r.sourceIds : [r.sourceId],
+    ),
+  );
   for (const r of uniqueArchived) {
-    const s = by.get(r.sourceId);
-    if (!s) {
+    const check = recordContentVersionMatch(r, by);
+    if (check.status === "missing") {
       missing.push({ sourceId: r.sourceId, hash: r.hash, index: r.index });
-    } else if (s.hash !== r.hash) {
-      changed.push({ sourceId: r.sourceId, hash: r.hash, index: s.index });
+    } else if (check.status === "changed") {
+      changed.push({ sourceId: r.sourceId, hash: r.hash, index: check.primary?.index ?? r.index });
     } else {
       matchedCount++;
-      if (s.index > lastMatchedIndex) lastMatchedIndex = s.index;
+      const idx = check.primary?.index ?? r.index;
+      if (idx > lastMatchedIndex) lastMatchedIndex = idx;
     }
   }
   const hasNewTailAfterRollback =
@@ -476,7 +935,7 @@ export function forkMemoryBranch(db, src = [], options = {}) {
     (r) =>
       !r.imported &&
       (r.branchId ?? DEFAULT_BRANCH_ID) === prevBranchId &&
-      by.get(r.sourceId)?.hash === r.hash,
+      recordContentVersionMatch(r, by).status === "match",
   );
   const forkedFrom = matchingPrefix
     .slice()
@@ -499,15 +958,18 @@ export function forkMemoryBranch(db, src = [], options = {}) {
   const idRemap = new Map();
   for (const r of matchingPrefix) {
     const s = by.get(r.sourceId);
+    const check = recordContentVersionMatch(r, by);
     const nextId = uid();
     idRemap.set(r.id, nextId);
+    const ver = check.currentVersion || s.hash;
     db.records.push({
       ...clone(r),
       id: nextId,
       index: s.index,
       branchId: newBranchId,
-      contentVersion: s.hash,
-      compositeKey: makeCompositeKey(s.id, s.hash, newBranchId),
+      hash: ver,
+      contentVersion: ver,
+      compositeKey: makeCompositeKey(s.id, ver, newBranchId),
       inheritedFrom: r.id,
       valid: true,
       updatedAt: Date.now(),
@@ -552,24 +1014,42 @@ export function switchMemoryBranch(db, src = [], branchId) {
 }
 
 export function slidingWindowState(db, src = []) {
+  const branchId = activeBranchId(db);
   const windowSize = Math.max(0, Number(db?.settings?.window ?? 5));
-  const cutoff = Math.max(0, src.length - windowSize);
+  const turns = buildRpTurns(db, src);
+  const cutoffTurn = Math.max(0, turns.length - windowSize);
+  const windowTurns = turns.slice(cutoffTurn);
+  const outsideTurns = turns.slice(0, cutoffTurn);
+  const slidOutPendingTurns = outsideTurns.filter(
+    (t) => !isTurnArchived(db, t, branchId) && !isTurnTombstoned(db, t, branchId),
+  );
+  const allPendingTurns = turns.filter(
+    (t) => !isTurnArchived(db, t, branchId) && !isTurnTombstoned(db, t, branchId),
+  );
+  const cutoff =
+    windowTurns.length > 0 ? windowTurns[0].startIndex : src.length;
   const windowFloors = src.slice(cutoff);
   const outsideFloors = src.slice(0, cutoff);
-  const slidOutPending = cutoff > 0 ? pending(db, src, 0, cutoff - 1) : [];
-  const allPending = pending(db, src, 0, src.length - 1);
+  const slidOutPending = slidOutPendingTurns.map((t) => t.primary);
   const defaultRange = {
-    start: allPending[0]?.index ?? Math.max(0, src.length - 1),
-    end: allPending.at(-1)?.index ?? Math.max(0, src.length - 1),
-    hasPending: allPending.length > 0,
-    pendingCount: allPending.length,
+    start: allPendingTurns[0]?.startIndex ?? Math.max(0, src.length - 1),
+    end: allPendingTurns.at(-1)?.endIndex ?? Math.max(0, src.length - 1),
+    hasPending: allPendingTurns.length > 0,
+    pendingCount: allPendingTurns.length,
+    pendingTurns: allPendingTurns.length,
   };
   return {
     windowSize,
     cutoff,
+    cutoffTurn,
+    turns,
+    windowTurns,
+    outsideTurns,
     windowFloors,
     outsideFloors,
     slidOutPending,
+    slidOutPendingTurns,
+    pendingTurns: allPendingTurns,
     defaultRange,
   };
 }
@@ -577,19 +1057,27 @@ export function slidingWindowState(db, src = []) {
 export function reconcile(db, src) {
   const branchId = activeBranchId(db);
   const by = new Map(src.map((x) => [x.id, x]));
+  const excludedSet = new Set(db.settings.excludedSourceIds ?? []);
   for (const r of db.records) {
     if (r.imported) continue;
     const recBranch = r.branchId ?? DEFAULT_BRANCH_ID;
     r.branchId = recBranch;
     r.contentVersion ??= r.hash;
-    r.compositeKey = makeCompositeKey(r.sourceId, r.hash, recBranch);
-    const s = by.get(r.sourceId);
+    r.sourceIds ??= r.sourceId ? [r.sourceId] : [];
+    r.compositeKey = makeCompositeKey(r.sourceId, r.contentVersion, recBranch);
+    const check = recordContentVersionMatch(r, by);
+    const anyExcluded = r.sourceIds.some((id) => excludedSet.has(id));
     r.valid =
       recBranch === branchId &&
-      !!s &&
-      s.hash === r.hash &&
-      !(db.settings.excludedSourceIds ?? []).includes(r.sourceId);
-    r.index = s?.index ?? r.index;
+      check.status === "match" &&
+      !anyExcluded;
+    if (check.primary) r.index = check.primary.index;
+    if (check.resolved.length) {
+      r.floorRange = [
+        check.resolved[0].index,
+        check.resolved.at(-1).index,
+      ];
+    }
     if (r.date?.anchor) {
       const a = by.get(r.date.anchor.sourceId);
       r.date.anchorInvalid = !a || a.hash !== r.date.anchor.hash;
@@ -659,13 +1147,28 @@ export function active(db, src) {
   reconcile(db, src);
   return db.records.filter((r) => r.valid && !r.retired);
 }
-export function upsert(db, s, text, extra = {}) {
+export function upsert(db, sOrTurn, text, extra = {}) {
+  const isTurn = Boolean(sOrTurn?.primary && Array.isArray(sOrTurn?.sources));
+  const primary = isTurn ? sOrTurn.primary : sOrTurn;
+  const turnSources = isTurn ? sOrTurn.sources : [primary];
+  const sourceIds = turnSources.map((x) => x.id);
+  const contentVersion = isTurn
+    ? sOrTurn.contentVersion
+    : (extra.contentVersion ?? primary.hash);
+  const combinedRaw = isTurn
+    ? sOrTurn.raw
+    : String(primary.raw ?? "");
+  const floorRange = isTurn
+    ? [sOrTurn.startIndex, sOrTurn.endIndex]
+    : [primary.index, primary.index];
   const branchId = extra.branchId ?? activeBranchId(db);
-  const compositeKey = makeCompositeKey(s.id, s.hash, branchId);
+  const compositeKey = makeCompositeKey(primary.id, contentVersion, branchId);
   const old = db.records.find(
     (r) =>
-      r.sourceId === s.id &&
-      r.hash === s.hash &&
+      r.sourceId === primary.id &&
+      (r.contentVersion === contentVersion ||
+        r.hash === contentVersion ||
+        r.hash === primary.hash) &&
       (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
       !r.imported,
   );
@@ -673,13 +1176,15 @@ export function upsert(db, s, text, extra = {}) {
   if (
     db.tombstones.some(
       (t) =>
-        t.sourceId === s.id &&
-        t.hash === s.hash &&
+        t.sourceId === primary.id &&
+        (t.hash === contentVersion || t.hash === primary.hash) &&
         (!t.branchId || t.branchId === branchId),
     )
   )
     return false;
-  const parsed = parseStructuredSummary(extra.structured ? { ...extra.structured, text } : text);
+  const parsed = parseStructuredSummary(
+    extra.structured ? { ...extra.structured, text } : text,
+  );
   const cleanText = parsed.text || String(text ?? "").trim();
   const previous = db.records
     .filter(
@@ -687,17 +1192,24 @@ export function upsert(db, s, text, extra = {}) {
         r.valid &&
         !r.imported &&
         (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
-        r.index < s.index &&
+        r.index < primary.index &&
         r.date.value &&
         !r.date.conflict &&
         !r.date.anchorInvalid,
     )
     .sort((a, b) => b.index - a.index)[0];
   const anchor = previous?.date.value ?? db.settings.timeAnchor ?? "";
-  let date = detectStoryDate(s.raw, parsed.time ? `${parsed.time} ${cleanText}` : cleanText, anchor);
+  // Extract explicitly written time/location/people from status bar & raw text as reliable non-fabricated fallback
+  const rawMeta = extractRawMetadata(combinedRaw, cleanText, anchor);
+  const effectiveTimeText = parsed.time || rawMeta.time;
+  let date = detectStoryDate(
+    combinedRaw,
+    effectiveTimeText ? `${effectiveTimeText} ${cleanText}` : cleanText,
+    anchor,
+  );
   if (date.inferred || date.historicalCandidates?.length) {
     if (previous)
-      date.anchor = { sourceId: previous.sourceId, hash: previous.hash };
+      date.anchor = { sourceId: previous.sourceId, hash: previous.primaryHash ?? previous.hash };
   }
   if (db.settings.timeTag || db.settings.timePattern) {
     try {
@@ -715,9 +1227,9 @@ export function upsert(db, s, text, extra = {}) {
             group: 1,
             multiple: "review",
           };
-      const status = dateInfo(extract(s.raw, rule), anchor);
+      const status = dateInfo(extract(combinedRaw, rule), anchor);
       if (status.value) {
-        let body = s.raw;
+        let body = combinedRaw;
         if (db.settings.timeTag)
           body = body.replace(
             new RegExp(
@@ -755,16 +1267,24 @@ export function upsert(db, s, text, extra = {}) {
     }
   }
   const structured = {
-    time: parsed.time || (date.value && !date.conflict ? date.value : ""),
-    location: parsed.location,
-    people: parsed.people,
+    time:
+      parsed.time ||
+      (date.value && !date.conflict ? date.value : "") ||
+      rawMeta.time,
+    location: parsed.location || rawMeta.location,
+    people: parsed.people.length ? parsed.people : rawMeta.people,
   };
   const r = {
     id: old?.id ?? uid(),
-    sourceId: s.id,
-    index: s.index,
-    hash: s.hash,
-    contentVersion: s.hash,
+    sourceId: primary.id,
+    sourceIds,
+    index: primary.index,
+    floorRange,
+    isOpening: isTurn ? !!sOrTurn.isOpening : primary.index === 0,
+    turnIndex: isTurn ? sOrTurn.turnIndex : undefined,
+    hash: contentVersion,
+    primaryHash: primary.hash,
+    contentVersion,
     branchId,
     compositeKey,
     archivedState: "archived",
@@ -778,8 +1298,12 @@ export function upsert(db, s, text, extra = {}) {
     createdAt: old?.createdAt ?? Date.now(),
     updatedAt: Date.now(),
     ...extra,
+    sourceIds,
+    floorRange,
     branchId,
-    contentVersion: s.hash,
+    hash: contentVersion,
+    primaryHash: primary.hash,
+    contentVersion,
     compositeKey,
     structured: extra.structured
       ? {
@@ -793,7 +1317,7 @@ export function upsert(db, s, text, extra = {}) {
   };
   if (old) Object.assign(old, r);
   else db.records.push(r);
-  refreshBranchSignature(db, [s]);
+  refreshBranchSignature(db, turnSources);
   return r;
 }
 export function pending(db, src, start = 0, end = src.length - 1) {
@@ -802,7 +1326,8 @@ export function pending(db, src, start = 0, end = src.length - 1) {
     (s) =>
       s.index >= start &&
       s.index <= end &&
-      (!s.system || s.owned) &&
+      !s.isTrueSystem &&
+      !isManualSummaryFloor(s) &&
       !(db.settings.excludedSourceIds
         ? db.settings.excludedSourceIds.includes(s.id)
         : db.settings.excluded.includes(s.index)) &&
@@ -816,9 +1341,10 @@ export function pending(db, src, start = 0, end = src.length - 1) {
         (r) =>
           !r.imported &&
           (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
-          r.sourceId === s.id &&
-          r.hash === s.hash &&
-          r.valid,
+          r.valid &&
+          ((r.sourceId === s.id &&
+            (r.hash === s.hash || r.primaryHash === s.hash)) ||
+            (Array.isArray(r.sourceIds) && r.sourceIds.includes(s.id))),
       ),
   );
 }
@@ -1082,9 +1608,10 @@ export function health(db, src) {
     分支数量: (db.branches ?? []).length,
     窗口长度N: win.windowSize,
     大总结阈值M: Number(db.settings?.consolidateThreshold ?? 20),
-    滑出待摘要: win.slidOutPending.length,
+    滑出待摘要: win.slidOutPendingTurns.length,
     有效摘要: db.records.filter((x) => x.valid && !x.retired).length,
     失效摘要: db.records.filter((x) => !x.valid).length,
+    待摘要回合: win.pendingTurns.length,
     待摘要: pending(db, src).length,
     待核对日期: db.records.filter((x) => x.date?.conflict).length,
     失效归档: db.archives.filter((x) => !x.valid).length,
@@ -1096,12 +1623,16 @@ export function health(db, src) {
 // Select representations as one coverage chain. Coverage is committed only after a
 // representation fits the budget, so a rejected year falls back to month/floor.
 export async function chooseLayers(db, src, count, available = null) {
-  const rs = active(db, src),
-    recent = new Set(
-      (db.settings.window > 0 ? src.slice(-db.settings.window) : []).map(
-        (x) => x.id,
-      ),
-    );
+  const rs = active(db, src);
+  const win = slidingWindowState(db, src);
+  const recent = new Set([
+    ...(db.settings.window > 0
+      ? win.windowTurns.flatMap((t) => t.sources.map((x) => x.id))
+      : []),
+    ...(db.settings.window > 0
+      ? (win.turns.trailingUsers ?? []).map((x) => x.id)
+      : []),
+  ]);
   const eligible = rs.filter(
     (r) =>
       !recent.has(r.sourceId) &&

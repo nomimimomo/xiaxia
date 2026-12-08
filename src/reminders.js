@@ -1,18 +1,23 @@
-import { pending, currentStoryDate, anniversaryNear } from "./model.js";
+import {
+  slidingWindowState,
+  currentStoryDate,
+  anniversaryNear,
+} from "./model.js";
 import { holidaysOn, unarchivedRecords } from "./important-dates.js";
 
 export function reminderItems(j) {
-  if (!j?.db) return [];
+  if (!j?.db || j.isPluginDisabled?.()) return [];
   const s = j.db.settings,
     items = [],
     now = currentStoryDate(j.db, j.src);
+  if (s.pluginDisabled || s.summaryMode === "disabled") return [];
   if (s.reminderManual !== false && s.summaryMode !== "auto") {
-    const n = pending(j.db, j.src).length;
+    const n = slidingWindowState(j.db, j.src).pendingTurns.length;
     if (n >= Math.max(1, s.remind ?? 5)) {
       items.push({
         key: "manual:" + Math.floor(n / 5),
         type: "manual",
-        text: `有 ${n} 楼剧情待整理，可到「整理」生成摘要。`,
+        text: `有 ${n} 个回合剧情待整理，可到「整理」生成总结。`,
         view: "tasks",
       });
     }

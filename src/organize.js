@@ -1,5 +1,10 @@
 import * as M from "./model.js";
 
+// v1.2 Trigger Separation:
+// - Automatic sliding-window rolling (`automatic.js`) exclusively uses the "摘要" (floor) pipeline.
+// - All manual range/batch organize & redo operations (`organize`) route through the "总结" (manual)
+//   pipeline using RP turn units and full chat history (including hidden floors), unless explicitly
+//   invoked with `options.extractOnly === true` to extract existing inline tags without calling a model.
 export async function organize(
   j,
   start = 0,
@@ -7,6 +12,7 @@ export async function organize(
   redo = false,
   options = {},
 ) {
+  j.assertEnabled?.();
   j.assertWritable();
   j.assertNotBusy?.();
   if (j.busy || j.isMainGenerating?.() || j.generation)
@@ -34,23 +40,31 @@ export async function organize(
         throw Error("所选批次范围无效");
     }
   }
-  j.db.settings.autoHide = true;
-  if (j.db.settings.summaryMode !== "extract") {
-    return j.batch(start, end, !!options?.single, redo, {
-      ranges: hasRanges ? options.ranges : null,
-      batchSize: options?.batchSize,
-    });
-  }
-  if (!redo) {
-    if (hasRanges) {
-      const minStart = Math.min(...options.ranges.map((r) => r.start));
-      const maxEnd = Math.max(...options.ranges.map((r) => r.end));
-      return j.extractRange(minStart, maxEnd, { ranges: options.ranges });
+  // Explicit inline-tag extraction (no model call) ONLY when caller opts in with extractOnly: true
+  if (options?.extractOnly === true) {
+    if (!redo) {
+      if (hasRanges) {
+        const minStart = Math.min(...options.ranges.map((r) => r.start));
+        const maxEnd = Math.max(...options.ranges.map((r) => r.end));
+        return j.extractRange(minStart, maxEnd, { ranges: options.ranges });
+      }
+      return j.extractRange(start, end);
     }
-    return j.extractRange(start, end);
+    return extractRedo(j, start, end, hasRanges ? options.ranges : null);
   }
 
+  // All manual range/batch organize & redo operations go through the unified "总结" pipeline!
+  return j.batch(start, end, !!options?.single, redo, {
+    ranges: hasRanges ? options.ranges : null,
+    batchSize: options?.batchSize,
+    trigger: "manual",
+    promptKind: options?.promptKind ?? "manual",
+  });
+}
+
+async function extractRedo(j, start, end, ranges) {
   const epoch = j.epoch;
+  const runToken = j.beginRunToken ? j.beginRunToken() : ++j.runToken;
   j.busy = true;
   j.setTaskState?.({
     running: true,
@@ -81,23 +95,24 @@ export async function organize(
         raw: "",
       };
     const inScope = (idx) =>
-      hasRanges
-        ? options.ranges.some((r) => idx >= r.start && idx <= r.end)
+      Array.isArray(ranges) && ranges.length
+        ? ranges.some((r) => idx >= r.start && idx <= r.end)
         : idx >= start && idx <= end;
     for (const source of j.src.filter((s) => inScope(s.index))) {
+      if (j.runToken !== runToken) break;
       const record = j.db.records.find(
         (r) =>
           r.valid &&
           !r.retired &&
           (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId &&
           r.sourceId === source.id &&
-          r.hash === source.hash,
+          (r.hash === source.hash || r.primaryHash === source.hash),
       );
       if (!record) continue;
-      const cKey = M.makeCompositeKey(source.id, source.hash, branchId);
+      const cKey = record.compositeKey ?? M.makeCompositeKey(source.id, record.hash, branchId);
       task.targets.push({
         id: source.id,
-        hash: source.hash,
+        hash: record.hash,
         branchId,
         compositeKey: cKey,
         index: source.index,
@@ -110,7 +125,7 @@ export async function organize(
           branchId,
           recordId: record.id,
           sourceId: source.id,
-          hash: source.hash,
+          hash: record.hash,
           revision: record.revision,
           text: parsed.text || extractedRaw,
           structured: {
@@ -125,6 +140,7 @@ export async function organize(
         task.details.push({
           compositeKey: cKey,
           sourceId: source.id,
+          recordId: record.id,
           index: source.index,
           status: "draft",
           time: parsed.time,
@@ -134,10 +150,11 @@ export async function organize(
           reason: "",
         });
       } catch (e) {
-        task.failed.push({ id: source.id, hash: source.hash, branchId, compositeKey: cKey, reason: e.message });
+        task.failed.push({ id: source.id, hash: record.hash, branchId, compositeKey: cKey, reason: e.message });
         task.details.push({
           compositeKey: cKey,
           sourceId: source.id,
+          recordId: record.id,
           index: source.index,
           status: "failed",
           time: "",
@@ -148,6 +165,7 @@ export async function organize(
         });
       }
     }
+    if (j.runToken !== runToken) return;
     if (!task.targets.length) throw Error("选定范围没有可重做的已有摘要");
     task.status = task.failed.length ? "partial" : "done";
     j.db.tasks = j.db.tasks.slice(-2);
@@ -170,7 +188,7 @@ export async function organize(
         : "选定范围均未匹配到新摘要，原摘要保持不变。",
     });
   } catch (e) {
-    if (epoch === j.epoch) {
+    if (epoch === j.epoch && j.runToken === runToken) {
       j.setTaskState?.({
         running: false,
         kind: "extract",
@@ -181,12 +199,13 @@ export async function organize(
     }
     throw e;
   } finally {
-    if (epoch === j.epoch) j.busy = false;
+    if (epoch === j.epoch && j.runToken === runToken) j.busy = false;
     j.onUpdate?.();
   }
 }
 
 export async function consolidate(j) {
+  j.assertEnabled?.();
   j.assertWritable();
   j.assertNotBusy?.();
   await j.refresh();
@@ -235,6 +254,7 @@ export async function consolidate(j) {
   }
 
   let created = 0;
+  j.stopped = false;
   j.setTaskState?.({
     running: true,
     kind: "consolidate",
@@ -247,6 +267,7 @@ export async function consolidate(j) {
   });
   try {
     for (let i = 0; i < pendingPeriods.length; i++) {
+      if (j.stopped) break;
       const period = pendingPeriods[i];
       if (epoch !== j.epoch) throw Error("聊天已切换，停止整理");
       j.setTaskState?.({
@@ -269,6 +290,18 @@ export async function consolidate(j) {
       created++;
       j.onUpdate?.();
     }
+    if (j.stopped) {
+      j.setTaskState?.({
+        running: false,
+        kind: "consolidate",
+        phase: "",
+        done: created,
+        total: pendingPeriods.length,
+        outcome: "stopped",
+        message: `已取消阶段总结（已生成 ${created} 份草稿），任务锁已释放。`,
+      });
+      return;
+    }
     j.setTaskState?.({
       running: false,
       kind: "consolidate",
@@ -281,6 +314,18 @@ export async function consolidate(j) {
     });
   } catch (e) {
     if (epoch === j.epoch) {
+      if (e?.isCancelled || j.stopped || /clicked stop button|已取消/i.test(String(e?.message ?? ""))) {
+        j.setTaskState?.({
+          running: false,
+          kind: "consolidate",
+          phase: "",
+          done: created,
+          total: pendingPeriods.length,
+          outcome: "stopped",
+          message: `已取消阶段总结（已生成 ${created} 份草稿），任务锁已释放。`,
+        });
+        return;
+      }
       j.setTaskState?.({
         running: false,
         kind: "consolidate",

@@ -41,6 +41,7 @@ const sync = () => {
   scheduled = setTimeout(async () => {
     if (
       epoch !== journal.epoch ||
+      journal.isPluginDisabled() ||
       journal.busy ||
       journal.isMainGenerating() ||
       !hasActiveChat(getContext())
@@ -88,15 +89,16 @@ for (const name of [
 let completedIds = new Set(),
   normalGeneration = false;
 listen("MESSAGE_RECEIVED", async (index) => {
+  if (journal.isPluginDisabled()) return;
   await journal.refresh();
   const source = journal.src.find((x) => x.index === index);
   if (source && normalGeneration) completedIds.add(source.id);
   sync();
 });
 listen("GENERATION_STARTED", (type, params, dryRun) => {
-  // Ignore dry-runs, quiet prompts (including plugin's own API calls), and busy plugin tasks
-  // so main-chat generation lock never triggers false positives!
-  if (dryRun || type === "quiet" || journal.busy) return;
+  // Ignore when plugin is disabled, dry-runs, quiet prompts, and busy plugin tasks
+  if (journal.isPluginDisabled() || dryRun || type === "quiet" || journal.busy)
+    return;
   journal.generation = true;
   journal.generationStartedAt = Date.now();
   // Only normal responses advance the sliding window; swipe/regenerate/continue rolls are isolated.
@@ -111,6 +113,7 @@ listen("GENERATION_ENDED", async () => {
   completedIds.clear();
   const wasNormal = normalGeneration;
   normalGeneration = false;
+  if (journal.isPluginDisabled()) return;
   if (wasNormal && ids.length) {
     await summarizeCompleted(journal, ids);
   }
@@ -122,10 +125,15 @@ listen("GENERATION_STOPPED", () => {
   normalGeneration = false;
   journal.generation = false;
   journal.generationStartedAt = 0;
+  if (journal.isPluginDisabled()) return;
   sync();
   if (ui.root.open) ui.render();
 });
 listen("GENERATION_AFTER_COMMANDS", async (type, params, dryRun) => {
+  if (journal.isPluginDisabled()) {
+    journal.suppressNative = true;
+    return;
+  }
   journal.suppressNative =
     ["quiet", "impersonate"].includes(type) || journal.busy;
   if (journal.suppressNative || dryRun) return;
@@ -137,6 +145,7 @@ await journal.load();
 if (hasActiveChat(getContext())) await journal.inject();
 
 ctx.registerMacro("story_memory", () =>
+  !journal.isPluginDisabled() &&
   journal.db?.settings.inject &&
   journal.db.settings.injectMode === "macro" &&
   journal.identity() === journal.owner

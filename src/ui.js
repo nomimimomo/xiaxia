@@ -38,7 +38,13 @@ export class JournalUI {
     this.lastLiveOwner = null;
     this.userChoseShelf = false;
     this.selectedBatches = new Set();
+    this.floorDrafts = new Map();
+    this.confirmDeleteKey = "";
     this.promptSaveStatus = "";
+    this.cleanSaveStatus = "";
+    this.rangeStateKey = "";
+    this.rangeStartInput = "";
+    this.rangeEndInput = "";
     this.root = E("dialog", undefined, "sj-book");
     this.root.id = "sj-journal";
     document.body.append(this.root);
@@ -134,7 +140,11 @@ export class JournalUI {
         this.j.taskState?.updatedAt,
         this.j.db?.activeBranchId,
         this.j.db?.branchAlert?.kind,
+        this.j.isPluginDisabled?.(),
+        this.floorDrafts.size,
+        this.confirmDeleteKey,
         this.promptSaveStatus,
+        this.cleanSaveStatus,
         this.view,
         this.query,
         this.error,
@@ -198,7 +208,11 @@ export class JournalUI {
     this.userChoseShelf = false;
     this.error = "";
     this.promptSaveStatus = "";
+    this.cleanSaveStatus = "";
+    this.floorDrafts.clear();
+    this.confirmDeleteKey = "";
     this.selectedBatches.clear();
+    this.rangeStateKey = "";
     this.resetCalendarState();
 
     if (hasChat) {
@@ -484,6 +498,9 @@ export class JournalUI {
     ) {
       this.drafts.clear();
       this.openEditors.clear();
+      this.floorDrafts.clear();
+      this.confirmDeleteKey = "";
+      this.rangeStateKey = "";
       this.renderBook = this.j.db?.bookId;
       this.renderEpoch = this.j.epoch;
     }
@@ -586,6 +603,19 @@ export class JournalUI {
       r.append(alertBox);
     }
 
+    if (this.view !== "shelf" && !this.isReadonly() && this.j.isPluginDisabled?.()) {
+      const disabledBanner = E(
+        "aside",
+        "当前已启用「不启用插件」：已暂停自动摘要、手动总结、状态拦截与上下文注入，原始聊天与角色数据完全只读。",
+        "sj-disabled-banner",
+      );
+      const enableBtn = this.button(disabledBanner, "重新启用插件", () =>
+        this.j.setPluginDisabled(false),
+      );
+      enableBtn.className = "sj-btn-accent";
+      r.append(disabledBanner);
+    }
+
     if (
       this.view !== "shelf" &&
       this.view !== "tasks" &&
@@ -596,9 +626,14 @@ export class JournalUI {
         this.j.taskState?.phase || "整理任务正在后台运行中…",
         "sj-task-banner",
       );
-      this.button(banner, "查看进度", () => {
+      const bRow = E("div", undefined, "sj-inline-row");
+      this.button(bRow, "查看进度", () => {
         this.view = "tasks";
       });
+      this.button(bRow, "取消摘要", () => {
+        this.j.cancelTask();
+      });
+      banner.append(bRow);
       r.append(banner);
     }
 

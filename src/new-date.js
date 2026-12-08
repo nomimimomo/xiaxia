@@ -20,16 +20,93 @@ export function isUserInputSource(source) {
   return /<user[_-]?input\b/i.test(raw) && !stripped;
 }
 
+const STATUS_BLOCK_RE =
+  /<(?:time|date|datetime|status|status_bar|statusbar|hud|panel|info|meta|btztl|状态栏|日期|时间|当前时间|剧情时间)[^>]*>([\s\S]*?)<\/(?:time|date|datetime|status|status_bar|statusbar|hud|panel|info|meta|btztl|状态栏|日期|时间|当前时间|剧情时间)>/gi;
+
+const META_PLACEHOLDER_RE =
+  /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|待确认|待定|不详|—+|-+|空)$/i;
+
+function cleanMetaValue(val) {
+  const s = String(val ?? "")
+    .replace(/\*\*|__|`/g, "")
+    .replace(/^[\s:：|｜\-•*]+/, "")
+    .replace(/[\s|｜]+$/, "")
+    .trim();
+  if (!s || META_PLACEHOLDER_RE.test(s)) return "";
+  return s;
+}
+
+function splitMetaPeople(val) {
+  const cleaned = cleanMetaValue(val);
+  if (!cleaned) return [];
+  const seen = new Set();
+  const out = [];
+  for (const part of cleaned.split(/[、,，/／;；]+/)) {
+    const p = cleanMetaValue(part);
+    if (!p || p.length > 32 || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
+export function extractRawMetadata(raw, summary = "", anchor = "") {
+  const rawText = String(raw ?? "");
+  const sumText = String(summary ?? "");
+  const statusBlocks = [...rawText.matchAll(STATUS_BLOCK_RE)].map((x) => x[1]);
+  const pools = [...statusBlocks, sumText, rawText].filter(Boolean);
+
+  let time = "";
+  let location = "";
+  let people = [];
+
+  const TIME_LABEL_RE =
+    /(?:^|[\n|｜])\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前日期|剧情日期|故事日期|当前时间|剧情时间|日期|时间|Time|Date)(?:】|\])\s*[:：]?|(?:当前日期|剧情日期|故事日期|当前时间|剧情时间|日期|时间|Time|Date)(?:\*\*|__)?\s*[:：])\s*([^\n<>|｜【\]]+)/gim;
+  const LOC_LABEL_RE =
+    /(?:^|[\n|｜])\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:当前地点|剧情地点|所在地点|地点|位置|场景|Location|Place)(?:】|\])\s*[:：]?|(?:当前地点|剧情地点|所在地点|地点|位置|场景|Location|Place)(?:\*\*|__)?\s*[:：])\s*([^\n<>|｜【\]]+)/gim;
+  const PPL_LABEL_RE =
+    /(?:^|[\n|｜])\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:(?:【|\[)(?:在场人物|出场人物|相关人物|人物|角色|Characters?|People)(?:】|\])\s*[:：]?|(?:在场人物|出场人物|相关人物|人物|角色|Characters?|People)(?:\*\*|__)?\s*[:：])\s*([^\n<>|｜【\]]+)/gim;
+
+  for (const pool of pools) {
+    if (!time) {
+      for (const m of pool.matchAll(TIME_LABEL_RE)) {
+        const cand = cleanMetaValue(m[1]);
+        if (cand && cand.length <= 64) {
+          time = cand;
+          break;
+        }
+      }
+    }
+    if (!location) {
+      for (const m of pool.matchAll(LOC_LABEL_RE)) {
+        const cand = cleanMetaValue(m[1]);
+        if (cand && cand.length <= 64) {
+          location = cand;
+          break;
+        }
+      }
+    }
+    if (!people.length) {
+      for (const m of pool.matchAll(PPL_LABEL_RE)) {
+        const list = splitMetaPeople(m[1]);
+        if (list.length) {
+          people = list;
+          break;
+        }
+      }
+    }
+    if (time && location && people.length) break;
+  }
+
+  return { time, location, people };
+}
+
 export function detectStoryDate(raw, summary = "", anchor = "") {
   const text = String(raw ?? "").replace(/<\/?user[_-]?input\b[^>]*>/gi, " ");
-  const blocks = [
-    ...text.matchAll(
-      /<(?:time|date|datetime|status|状态栏|日期|时间|当前时间|剧情时间)[^>]*>([\s\S]*?)<\/(?:time|date|datetime|status|状态栏|日期|时间|当前时间|剧情时间)>/gi,
-    ),
-  ].map((x) => x[1]);
+  const blocks = [...text.matchAll(STATUS_BLOCK_RE)].map((x) => x[1]);
   const labels = [
     ...text.matchAll(
-      /(?:当前日期|剧情日期|故事日期|日期|当前时间|剧情时间|时间)\s*[:：|｜]\s*([^\n<>]+)/g,
+      /(?:\*\*|__)?(?:【|\[)?(?:当前日期|剧情日期|故事日期|日期|当前时间|剧情时间|时间)(?:】|\])?(?:\*\*|__)?\s*[:：|｜]\s*([^\n<>|｜]+)/g,
     ),
   ].map((x) => x[1]);
 
@@ -122,8 +199,12 @@ export function storyCalendarIndex(db, src = []) {
   const rawSources = sourceDates(db, src).filter(
     (s) =>
       !s.excluded &&
-      !(s.system && !s.owned) &&
-      !records.some((r) => !r.imported && r.sourceId === s.id),
+      !s.isTrueSystem &&
+      !records.some(
+        (r) =>
+          !r.imported &&
+          (r.sourceId === s.id || (r.sourceIds ?? []).includes(s.id)),
+      ),
   );
 
   const entries = [

@@ -1,4 +1,5 @@
 import { readWorld, removeNote, mirrorNote } from "./mirrors.js";
+import { resolveChatId } from "./host-bridge.js";
 import { clone, fingerprint, KEY, exportBook } from "./model.js";
 // The complete graph stays in chat metadata; native locations contain a saved,
 // budgeted projection and (for world books) a non-prompt recovery snapshot.
@@ -44,7 +45,7 @@ export async function deliver(j, plan) {
       uid,
       key: [],
       keysecondary: [],
-      comment: "往事手账 · " + c.chatId,
+      comment: "往事手账 · " + (resolveChatId(c) ?? ""),
       content: "",
       constant: true,
       selective: false,

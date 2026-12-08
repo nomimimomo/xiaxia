@@ -1,5 +1,6 @@
 import { fingerprint, clone, exportBook } from "./model.js";
 import { validateBook } from "./transfer.js";
+import { setFloatingPromptDom } from "./host-bridge.js";
 export async function readWorld(j, name) {
   j.assert();
   if (!name.trim()) throw Error("请选择目标 User 世界书");
@@ -135,10 +136,7 @@ export async function mirrorNote(j) {
   j.db.noteMirrorSources = snapshot;
   try {
     await j.save();
-    const field = globalThis.document?.querySelector(
-      "#extension_floating_prompt",
-    );
-    if (field) field.value = c.chatMetadata.note_prompt;
+    setFloatingPromptDom(c.chatMetadata.note_prompt);
     await j.refreshAuthorsNote?.();
   } catch (e) {
     if (epoch === j.epoch) {
@@ -147,10 +145,7 @@ export async function mirrorNote(j) {
     }
     throw e;
   }
-  const input = globalThis.document?.querySelector(
-    "#extension_floating_prompt",
-  );
-  if (input) input.value = c.chatMetadata.note_prompt;
+  setFloatingPromptDom(c.chatMetadata.note_prompt);
 }
 export async function removeNote(j) {
   j.assert();
@@ -160,15 +155,9 @@ export async function removeNote(j) {
   delete j.db.noteMirrorHash;
   delete j.db.noteMirrorSources;
   await j.save();
-  const field = globalThis.document?.querySelector(
-    "#extension_floating_prompt",
-  );
-  if (field) field.value = parts.outside;
+  setFloatingPromptDom(parts.outside);
   await j.refreshAuthorsNote?.();
-  const input = globalThis.document?.querySelector(
-    "#extension_floating_prompt",
-  );
-  if (input) input.value = parts.outside;
+  setFloatingPromptDom(parts.outside);
 }
 export async function guardNote(j) {
   if (!j.db?.noteMirrorHash) return;

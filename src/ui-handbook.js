@@ -1,0 +1,327 @@
+import * as M from "./model.js";
+import { formatDateLabel, validDate } from "./time.js";
+import { sourceDates } from "./new-date.js";
+import { searchMemories } from "./reading.js";
+import { growthProfiles, saveGrowthCorrection } from "./growth.js";
+import { countdownDates, importantCandidates } from "./important-dates.js";
+import { calendar, calendarMatch } from "./calendar.js";
+import { E, disclosure } from "./ui-dom.js";
+import {
+  renderMemoryRows,
+  renderRecordCard,
+  renderSourceReader,
+} from "./ui-memories.js";
+
+export function renderHandbook(ui, parent) {
+  const db = ui.j.db;
+  const profiles = growthProfiles(db, ui.j.src, ui.j.context());
+  ui.growthProfiles = profiles;
+
+  // 1. 日历（含无摘要正文与仅年份浏览）
+  calendar(ui, parent, profiles);
+
+  if (ui.calendarFilter) {
+    const reading = E("section", undefined, "sj-day-memories");
+    const heading =
+      ui.calendarDay ||
+      (ui.calendarFilter === "undated"
+        ? "日期待确认"
+        : formatDateLabel(ui.calendarFilter));
+    reading.append(E("h2", heading));
+
+    const matchedRecords = (db.records ?? [])
+      .filter((r) => r.valid && calendarMatch(ui, r))
+      .sort((a, b) => b.index - a.index);
+    for (const rec of matchedRecords) renderRecordCard(ui, reading, rec);
+
+    const matchedSources = sourceDates(db, ui.j.src)
+      .filter(
+        (s) =>
+          !s.excluded &&
+          calendarMatch(ui, s) &&
+          !matchedRecords.some((r) => !r.imported && r.sourceId === s.id),
+      )
+      .sort((a, b) => b.index - a.index);
+
+    for (const source of matchedSources) {
+      const card = E("article", undefined, "sj-entry");
+      card.append(
+        E(
+          "small",
+          `${formatDateLabel(source.date)} · 第 ${source.index} 楼 · 原始正文`,
+          "sj-entry-meta",
+        ),
+        E(
+          "p",
+          source.raw.replace(/<[^>]+>/g, " ").trim().slice(0, 180) || "（暂无纯文本片段）",
+          "sj-narrative",
+        ),
+      );
+      ui.button(card, "阅读原文", () =>
+        renderSourceReader(ui, card, {
+          sourceId: source.id,
+          hash: source.hash,
+          index: source.index,
+        }),
+      );
+      reading.append(card);
+    }
+
+    if (!matchedRecords.length && !matchedSources.length) {
+      reading.append(E("p", "这一时间范围暂未记录到对应剧情。", "sj-empty"));
+    }
+    parent.append(reading);
+  }
+
+  // 2. 搜索（直接返回带日期与来源入口的记忆，不再设独立回看页）
+  const searchBox = E("section");
+  searchBox.append(E("h2", "搜索记忆"));
+  const searchRow = E("div", undefined, "sj-shelf-bar");
+  const input = ui.field(searchRow, "人物、地点、物品、日期或经历", ui.query);
+  input.placeholder = "输入关键词搜索往事";
+  ui.button(searchRow, "搜索", () => {
+    ui.query = input.value;
+    ui.render();
+  });
+  if (ui.query) {
+    ui.button(searchRow, "清空", () => {
+      ui.query = "";
+      ui.render();
+    });
+  }
+  searchBox.append(searchRow);
+  if (ui.query) {
+    const result = searchMemories(db, ui.query);
+    searchBox.append(
+      E("small", result.length ? `找到 ${result.length} 条相关记忆` : "没有找到匹配的历史记录"),
+    );
+    if (result.length) {
+      const found = E("div");
+      renderMemoryRows(ui, found, result);
+      searchBox.append(found);
+    }
+  }
+  parent.append(searchBox);
+
+  // 3. 重要日期（含倒计时、增删改与线索确认）
+  const datesBox = E("section");
+  datesBox.id = "sj-important-dates";
+  datesBox.append(E("h2", "重要日期"));
+
+  const now = M.currentStoryDate(db, ui.j.src);
+  if (now) {
+    datesBox.append(E("small", `按当前剧情日期 ${formatDateLabel(now)} 计算`));
+  }
+  const countdowns = countdownDates(db, now, { profiles });
+  if (countdowns.length) {
+    for (const item of countdowns.slice(0, 16)) {
+      const row = E("article", undefined, "sj-date-row");
+      const left = E("div");
+      left.append(
+        E("strong", item.name),
+        E("small", " " + (item.date ? formatDateLabel(item.date) : "")),
+      );
+      row.append(left, E("span", item.label));
+      datesBox.append(row);
+    }
+  } else {
+    datesBox.append(
+      E("p", "还没有记录重要日期，可手动新增，或长按重要事件加入。", "sj-help"),
+    );
+  }
+  renderImportantDateManager(ui, datesBox);
+
+  if (!ui.isReadonly()) {
+    const candidates = importantCandidates(db);
+    if (candidates.length) {
+      const candBox = disclosure(
+        datesBox,
+        `${candidates.length} 条重要日期线索待确认`,
+      );
+      for (const candidate of candidates) {
+        const item = E("article", undefined, "sj-entry");
+        item.append(
+          E("small", formatDateLabel(candidate.date)),
+          E("p", candidate.text),
+        );
+        const row = E("div", undefined, "sj-inline-row");
+        ui.button(row, "收录这条日期", () => ui.seedImportant(candidate));
+        ui.button(row, "暂不提示", () =>
+          ui.j.change((d) => {
+            d.settings.dismissedDates ??= [];
+            if (!d.settings.dismissedDates.includes(candidate.id))
+              d.settings.dismissedDates.push(candidate.id);
+          }, "忽略重要日期线索"),
+        );
+        item.append(row);
+        candBox.append(item);
+      }
+    }
+  }
+  parent.append(datesBox);
+
+  // 4. 人物与成长（简洁融入手账，不扩展为数值养成面板）
+  const growthSection = disclosure(
+    parent,
+    profiles.length ? `人物与成长（${profiles.length}）` : "人物与成长",
+  );
+  if (profiles.length) {
+    for (const profile of profiles) {
+      const card = E("article", undefined, "sj-date-row sj-growth-row");
+      const info = E("div");
+      const ageText =
+        profile.currentAge === null ? "年龄待确认" : `${profile.currentAge} 岁`;
+      const parts = [ageText];
+      if (profile.birthday) parts.push(`生日 ${profile.birthday}`);
+      info.append(
+        E("strong", profile.name),
+        E("small", " · " + parts.join(" · ")),
+      );
+      if (profile.basis) info.append(E("small", profile.basis, "sj-help"));
+      for (const change of profile.changes ?? []) {
+        info.append(
+          E(
+            "small",
+            `${change.date ? formatDateLabel(change.date) + " · " : ""}${change.text}`,
+            "sj-help",
+          ),
+        );
+      }
+      card.append(info);
+      if (!ui.isReadonly()) {
+        ui.button(card, "校正", () => renderGrowthCorrector(ui, growthSection, profile));
+      }
+      growthSection.append(card);
+    }
+  } else {
+    growthSection.append(
+      E("p", "当前暂无可靠依据的人物年龄或成长记录，不会自动编造。", "sj-help"),
+    );
+  }
+}
+
+function renderImportantDateManager(ui, parent) {
+  if (ui.isReadonly()) return;
+  const db = ui.j.db;
+
+  const openEditor = (existing, seed = {}) => {
+    parent.querySelector(".sj-important-editor")?.remove();
+    const form = E("section", undefined, "sj-important-editor");
+    form.dataset.recordId = existing?.id ?? "important-date";
+    const name = ui.field(form, "名称", existing?.name ?? seed.name ?? "");
+    const date = ui.field(
+      form,
+      "日期（YYYY-MM-DD 或 YYYY-MM 或 YYYY）",
+      existing?.date ?? seed.date ?? "",
+    );
+    const repeat = ui.select(form, "重复方式", existing?.repeat ?? "year", [
+      ["year", "每年重复"],
+      ["once", "仅一次"],
+    ]);
+    const events = ui.select(
+      form,
+      "关联事件（可选）",
+      existing?.eventId ?? seed.eventId ?? "",
+      [
+        ["", "不指定"],
+        ...(db.events ?? []).filter((x) => x.valid).map((x) => [x.id, x.title]),
+      ],
+    );
+    const row = E("div", undefined, "sj-inline-row");
+    ui.button(row, "保存重要日期", () =>
+      ui.j.change(() => {
+        const cleanName = name.value.trim();
+        const cleanDate = date.value.trim();
+        if (!cleanName || !validDate(cleanDate))
+          throw Error("请填写名称和有效日期（如 2030-04-01）");
+        const event = db.events.find((e) => e.id === events.value);
+        const item = {
+          id: existing?.id ?? M.uid(),
+          name: cleanName,
+          date: cleanDate,
+          precision: M.dateInfo(cleanDate).precision,
+          repeat: repeat.value,
+          eventId: events.value,
+          sources: [
+            ...new Set([
+              ...(existing?.sources ?? seed.sources ?? []),
+              ...(event?.sources ?? []),
+            ]),
+          ],
+          valid: true,
+        };
+        if (existing) Object.assign(existing, item);
+        else db.anniversaries.push(item);
+        ui.anniversarySeed = null;
+      }, "保存重要日期"),
+    );
+    ui.button(row, "取消", () => {
+      ui.anniversarySeed = null;
+      form.remove();
+    });
+    form.append(row);
+    parent.prepend(form);
+    form.scrollIntoView?.({ block: "nearest" });
+  };
+
+  ui.button(parent, "新增重要日期", () => openEditor());
+  if (ui.anniversarySeed) openEditor(null, ui.anniversarySeed);
+
+  if (db.anniversaries?.length) {
+    const manage = disclosure(parent, `管理已记录日期（${db.anniversaries.length}）`);
+    for (const item of db.anniversaries) {
+      const row = E("div", undefined, "sj-date-row");
+      row.append(
+        E(
+          "span",
+          `${item.name} · ${formatDateLabel(item.date)}${item.repeat === "once" ? " · 仅一次" : " · 每年"}`,
+        ),
+      );
+      const btns = E("div", undefined, "sj-inline-row");
+      ui.button(btns, "编辑", () => openEditor(item));
+      ui.button(btns, "删除", () =>
+        ui.j.change(() => {
+          db.anniversaries = db.anniversaries.filter((x) => x.id !== item.id);
+        }, "删除重要日期"),
+      );
+      row.append(btns);
+      manage.append(row);
+    }
+  }
+}
+
+function renderGrowthCorrector(ui, parent, profile) {
+  parent.querySelector(".sj-growth-editor")?.remove();
+  const form = E("section", undefined, "sj-growth-editor");
+  form.dataset.recordId = "growth:" + profile.name;
+  form.append(E("h3", `校正 ${profile.name} 的年龄与生日`));
+  const birthday = ui.field(
+    form,
+    "生日（YYYY-MM-DD 或 MM-DD，留空为未知）",
+    profile.birthday ?? "",
+  );
+  const anchorAge = ui.field(
+    form,
+    "已知年龄（岁，留空不指定）",
+    profile.currentAge ?? profile.initialAge ?? "",
+    "number",
+  );
+  const anchorDate = ui.field(
+    form,
+    "该年龄对应的剧情日期（可选，YYYY-MM-DD）",
+    M.currentStoryDate(ui.j.db, ui.j.src),
+  );
+  const row = E("div", undefined, "sj-inline-row");
+  ui.button(row, "保存校正", () =>
+    ui.j.change((db) => {
+      saveGrowthCorrection(db, profile.name, {
+        birthday: birthday.value.trim(),
+        anchorAge: anchorAge.value.trim() === "" ? null : Number(anchorAge.value),
+        anchorDate: anchorDate.value.trim(),
+      });
+    }, "校正人物成长"),
+  );
+  ui.button(row, "取消", () => form.remove());
+  form.append(row);
+  parent.append(form);
+}

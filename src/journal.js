@@ -1,15 +1,33 @@
 import { deliver } from "./native-delivery.js";
+import { contextPlan } from "./auto-context.js";
 import {
+  listAvailablePresets,
   presetEntries,
   detectPromptIds,
+  defaultSelectedPromptIds,
   inferRule,
   promptText,
 } from "./presets.js";
 import { archiveInput } from "./archive.js";
 import { validDate } from "./time.js";
+import { storyCalendarIndex } from "./new-date.js";
 import { runSummaryTask } from "./tasks.js";
 import { recordUndo, restoreUndo } from "./recovery.js";
+import {
+  canonicalJson,
+  chatIdentity,
+  extractChatMetadata,
+  hasActiveChat,
+  listConnectionProfiles,
+  normalizeCharacterId,
+  normalizeChatFileName,
+  normalizeGroupId,
+  resolveChatId,
+  setMessageHiddenDom,
+  withMaskedFloatingPrompt,
+} from "./host-bridge.js";
 import * as M from "./model.js";
+
 export class Journal {
   constructor(getContext) {
     this.context = getContext;
@@ -17,122 +35,232 @@ export class Journal {
     this.stopped = false;
     this.generation = false;
     this.saved = false;
+    this.hasChat = false;
     this.epoch = 0;
     this.queue = Promise.resolve();
   }
+
   identity(c = this.context()) {
-    return JSON.stringify([
-      c.groupId ?? null,
-      c.characterId ?? null,
-      c.chatId ?? null,
-    ]);
+    return chatIdentity(c);
   }
+
+  hasActiveChat(c = this.context()) {
+    return hasActiveChat(c);
+  }
+
+  isReadOnly(c = this.context()) {
+    return !!c?.readOnly;
+  }
+
   assert() {
-    if (this.identity() !== this.owner) throw Error("聊天已切换，取消当前操作");
-    if (!this.context().chatId) throw Error("请先打开一个已保存的聊天");
+    const c = this.context();
+    if (this.identity(c) !== this.owner) throw Error("聊天已切换，取消当前操作");
+    if (!hasActiveChat(c)) throw Error("当前未打开聊天存档，请在书架中选择一本存档");
   }
+
+  assertWritable() {
+    this.assert();
+    if (this.isReadOnly())
+      throw Error("正在只读翻阅存档，请先打开对应聊天再进行保存或整理");
+  }
+
+  listConnections() {
+    return listConnectionProfiles(this.context());
+  }
+
+  listPresets() {
+    return listAvailablePresets(this.context());
+  }
+
+  calendarIndex() {
+    return storyCalendarIndex(this.db, this.src);
+  }
+
   async load() {
     const epoch = ++this.epoch;
     this.preview = null;
     this.stopped = true;
-    this.context().setExtensionPrompt(M.KEY, "", 1, 0);
     const c = this.context();
+    if (!c.readOnly) c.setExtensionPrompt?.(M.KEY, "", 1, 0);
     this.owner = this.identity(c);
-    if (!c.chatId) {
+    const chatId = resolveChatId(c);
+    this.hasChat = chatId !== null;
+    if (!this.hasChat) {
       this.db = M.fresh(this.owner);
       this.src = [];
+      this.saved = false;
       return;
     }
-    this.db = M.clone(c.chatMetadata[M.KEY] ?? M.fresh(this.owner));
+    this.db = M.clone(c.chatMetadata?.[M.KEY] ?? M.fresh(this.owner));
     if (this.db.schema !== 1) throw Error("不兼容的手账版本");
-    const previousSettings = this.db.settings;
+    const previousSettings = this.db.settings ?? {};
     this.db.settings = { ...M.clone(M.defaults), ...previousSettings };
-    if (previousSettings.summaryMode === undefined)
+    if (previousSettings.summaryMode === undefined) {
       this.db.settings.summaryMode =
         previousSettings.autoExtract === false ? "manual" : "extract";
-    if(!this.db.settings.summaryHidePolicy){this.db.settings.autoHide=true;this.db.settings.summaryHidePolicy=1;}
+    }
+    if (previousSettings.apiMode === undefined) {
+      this.db.settings.apiMode = previousSettings.profile ? "profile" : "follow";
+    }
+    if (!this.db.settings.summaryHidePolicy) {
+      this.db.settings.autoHide = true;
+      this.db.settings.summaryHidePolicy = 1;
+    }
+    // Clean up removed legacy settings per latest specification.
     delete this.db.settings.autoMetabolism;
+    delete this.db.settings.displayCount;
+    delete this.db.settings.presetApi;
     delete this.db.settings.panelWidth;
     delete this.db.settings.panelHeight;
+    this.db.growthCorrections ??= {};
     this.db.owner = this.owner;
     this.db.bookId ??= M.uid();
-    const src = await M.sources(c.chat);
+    const src = await M.sources(Array.isArray(c.chat) ? c.chat : []);
     if (epoch !== this.epoch) return;
     this.src = src;
-    if (!this.db.settings.excludedSourceIds)
+    if (!this.db.settings.excludedSourceIds) {
       this.db.settings.excludedSourceIds = this.src
-        .filter((x) => this.db.settings.excluded.includes(x.index))
+        .filter((x) => (this.db.settings.excluded ?? []).includes(x.index))
         .map((x) => x.id);
+    }
     this.hydratePreset();
     M.reconcile(this.db, this.src);
     M.pruneRecovery(this.db);
     this.saved = false;
     M.log(this.db, "读取", "读取当前存档，校验来源与派生记录");
   }
+
   async refresh() {
     this.assert();
     const epoch = this.epoch,
-      src = await M.sources(this.context().chat);
+      c = this.context(),
+      src = await M.sources(Array.isArray(c.chat) ? c.chat : []);
     if (epoch !== this.epoch) throw Error("读取期间聊天已切换");
     this.src = src;
     this.assert();
-    for (const source of this.src) {
-      if (source.owned && !source.system) {
-        const message = this.context().chat[source.index];
-        M.setOwnedHidden(message, false);
-        this.db.settings.hideExempt ??= [];
-        if (!this.db.settings.hideExempt.includes(source.id))
-          this.db.settings.hideExempt.push(source.id);
-        source.owned = false;
+    if (!c.readOnly) {
+      for (const source of this.src) {
+        if (source.owned && !source.system) {
+          const message = c.chat[source.index];
+          M.setOwnedHidden(message, false);
+          this.db.settings.hideExempt ??= [];
+          if (!this.db.settings.hideExempt.includes(source.id))
+            this.db.settings.hideExempt.push(source.id);
+          source.owned = false;
+        }
       }
     }
     M.reconcile(this.db, this.src);
     return this.src;
   }
-  async readServer(c) {
-    const group = !!c.groupId;
-    const ch = c.characters[c.characterId];
+
+  async readServer(c = this.context()) {
+    const groupId = normalizeGroupId(c.groupId);
+    const group = groupId !== null;
+    const chatId = resolveChatId(c);
+    if (!chatId) throw Error("服务端读回失败：缺少聊天标识");
+    const cid = normalizeCharacterId(c.characterId);
+    const ch = !group && cid !== null ? c.characters?.[cid] : null;
+    if (!group && (!ch || !ch.avatar))
+      throw Error("服务端读回失败：未找到当前角色信息");
     const r = await fetch(group ? "/api/chats/group/get" : "/api/chats/get", {
       method: "POST",
       cache: "no-store",
-      headers: c.getRequestHeaders(),
+      headers: c.getRequestHeaders?.() ?? {},
       body: JSON.stringify(
         group
-          ? { id: c.chatId }
-          : { ch_name: ch.name, file_name: c.chatId, avatar_url: ch.avatar },
+          ? { id: chatId }
+          : {
+              ch_name: ch.name,
+              file_name: normalizeChatFileName(chatId),
+              avatar_url: ch.avatar,
+            },
       ),
     });
     if (!r.ok) throw Error("服务端读回失败 " + r.status);
     const data = await r.json();
-    return data[0]?.chat_metadata?.[M.KEY];
+    const meta = extractChatMetadata(data);
+    return meta?.[M.KEY];
   }
+
   async save() {
     const epoch = this.epoch,
       owner = this.owner;
     const work = async () => {
-      this.assert();
+      this.assertWritable();
       if (epoch !== this.epoch || owner !== this.owner)
         throw Error("保存任务所属聊天已经切换");
       const c = this.context(),
         db = this.db;
       db.revision++;
-      const snapshot = M.clone(db),
-        expected = await M.fingerprint(JSON.stringify(snapshot));
+      const snapshot = M.clone(db);
+      const expectedCanonical = canonicalJson(snapshot);
+      const expected = await M.fingerprint(expectedCanonical);
       if (epoch !== this.epoch) throw Error("保存前存档切换");
+      c.chatMetadata ??= {};
       c.chatMetadata[M.KEY] = snapshot;
+      c.updateChatMetadata?.({ [M.KEY]: snapshot });
       this.saved = false;
       try {
-        await c.saveChat();
+        if (typeof c.saveChat === "function") await c.saveChat();
+        else if (typeof c.saveMetadata === "function") await c.saveMetadata();
+        else throw Error("当前酒馆环境缺少保存接口");
+
         if (epoch !== this.epoch || this.identity() !== owner)
           throw Error("保存期间存档切换");
-        const stored = await this.readServer(c);
+
+        const verify = async (doc) => {
+          if (!doc || typeof doc !== "object")
+            return { ok: false, reason: "missing" };
+          if (doc.owner !== owner)
+            return { ok: false, reason: "owner_mismatch" };
+          if (doc.revision !== snapshot.revision)
+            return { ok: false, reason: "stale_revision" };
+          const hash = await M.fingerprint(canonicalJson(doc));
+          if (hash !== expected)
+            return { ok: false, reason: "content_mismatch" };
+          return { ok: true, reason: "" };
+        };
+
+        let stored = await this.readServer(c);
+        let check = await verify(stored);
+
+        // Retry readback ONCE only for transient save-lock / stale revision timing.
+        // Never weakens the full canonical SHA-256 verification.
         if (
-          epoch !== this.epoch ||
-          stored?.owner !== owner ||
-          (await M.fingerprint(JSON.stringify(stored))) !== expected
-        )
-          throw Error("保存读回内容不一致，禁止自动隐藏");
-        this.saved = JSON.stringify(this.db) === JSON.stringify(snapshot);
+          !check.ok &&
+          (check.reason === "stale_revision" ||
+            (check.reason === "missing" && typeof c.saveMetadata === "function")) &&
+          epoch === this.epoch &&
+          this.identity() === owner
+        ) {
+          if (typeof c.saveMetadata === "function" && c.saveMetadata !== c.saveChat) {
+            await c.saveMetadata();
+          } else {
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          if (epoch !== this.epoch || this.identity() !== owner)
+            throw Error("保存读回期间存档切换");
+          stored = await this.readServer(c);
+          check = await verify(stored);
+        }
+
+        if (epoch !== this.epoch || !check.ok) {
+          const message =
+            check.reason === "missing"
+              ? "保存读回为空：服务端未读回手账数据，禁止自动隐藏"
+              : check.reason === "owner_mismatch"
+                ? "保存读回存档归属不一致，禁止自动隐藏"
+                : check.reason === "stale_revision"
+                  ? `保存读回版本未更新（期望 v${snapshot.revision}，读回 v${stored?.revision ?? 0}），禁止自动隐藏`
+                  : "保存读回内容不一致，禁止自动隐藏";
+          const err = Error(message);
+          err.verifyReason = check.reason;
+          err.storedRevision = stored?.revision ?? null;
+          throw err;
+        }
+
+        this.saved = canonicalJson(this.db) === expectedCanonical;
         this.lastSave = {
           at: Date.now(),
           revision: snapshot.revision,
@@ -140,7 +268,14 @@ export class Journal {
         };
       } catch (e) {
         this.saved = false;
-        this.lastSave = { at: Date.now(), verified: false, error: e.message };
+        this.lastSave = {
+          at: Date.now(),
+          revision: snapshot.revision,
+          verified: false,
+          reason: e.verifyReason ?? "save_error",
+          storedRevision: e.storedRevision ?? null,
+          error: e.message,
+        };
         throw e;
       }
     };
@@ -148,8 +283,9 @@ export class Journal {
     this.queue = queued.catch(() => {});
     return queued;
   }
+
   async change(fn, reason = "编辑") {
-    this.assert();
+    this.assertWritable();
     if (this.busy) throw Error("任务正在运行，请先停止并等待当前请求结束");
     const before = M.clone(this.db);
     try {
@@ -163,14 +299,17 @@ export class Journal {
     } catch (e) {
       if (this.owner === before.owner) {
         this.db = before;
-        this.context().chatMetadata[M.KEY] = M.clone(before);
-        this.context().setExtensionPrompt(M.KEY, "", 1, 0);
+        const restored = M.clone(before);
+        this.context().chatMetadata[M.KEY] = restored;
+        this.context().updateChatMetadata?.({ [M.KEY]: restored });
+        this.context().setExtensionPrompt?.(M.KEY, "", 1, 0);
       }
       throw e;
     }
   }
+
   async undo() {
-    this.assert();
+    this.assertWritable();
     if (this.busy) throw Error("请先结束当前任务");
     const before = M.clone(this.db);
     try {
@@ -184,26 +323,28 @@ export class Journal {
       throw e;
     }
   }
+
   preset() {
-    return this.context().getPresetManager()?.getSelectedPresetName() ?? "";
+    return this.context().getPresetManager?.()?.getSelectedPresetName?.() ?? "";
   }
+
   presetData() {
     const s = this.db.settings,
-      pm = this.context().getPresetManager(
-        s.promptMode === "preset" ? s.presetApi || undefined : undefined,
-      );
-    const live = this.context().chatCompletionSettings;
+      c = this.context(),
+      pm = c.getPresetManager?.();
+    const live = c.chatCompletionSettings;
     return presetEntries(
       s.promptMode !== "preset" &&
-        this.context().mainApi === "openai" &&
+        c.mainApi === "openai" &&
         Array.isArray(live?.prompts)
         ? live
         : pm?.getCompletionPresetByName?.(
             s.promptMode === "preset" ? s.preset : pm.getSelectedPresetName(),
           ),
-      this.context().characterId,
+      c.characterId,
     );
   }
+
   hydratePreset() {
     const s = this.db.settings,
       entries = this.presetData(),
@@ -212,6 +353,7 @@ export class Journal {
       s.promptMode = "follow";
       s.promptIds = ids;
       s.archivePromptIds = detectPromptIds(entries, "archive");
+      s.selectedPromptIds = defaultSelectedPromptIds(entries);
       s.presetInitialized = true;
     }
     const key = (this.context().mainApi ?? "current") + ":" + this.preset();
@@ -221,6 +363,7 @@ export class Journal {
         s.promptBindings[s.activePromptPresetKey] = {
           promptIds: s.promptIds,
           archivePromptIds: s.archivePromptIds,
+          selectedPromptIds: s.selectedPromptIds,
           promptOverrides: s.promptOverrides,
           entryOverrides: s.entryOverrides ?? {},
         };
@@ -229,6 +372,7 @@ export class Journal {
       else if (s.activePromptPresetKey) {
         s.promptIds = ids;
         s.archivePromptIds = detectPromptIds(entries, "archive");
+        s.selectedPromptIds = defaultSelectedPromptIds(entries);
         s.promptOverrides = {};
         s.entryOverrides = {};
       }
@@ -239,6 +383,7 @@ export class Journal {
       if (inferred) s.rules[key] = inferred;
     }
   }
+
   rule() {
     return (
       this.db.settings.rules[
@@ -248,7 +393,9 @@ export class Journal {
       this.db.settings.rules.default
     );
   }
+
   async extractRange(start = 0, end = this.src.length - 1) {
+    this.assertWritable();
     if (this.busy) throw Error("摘要任务正在运行");
     await this.refresh();
     this.hydratePreset();
@@ -266,6 +413,7 @@ export class Journal {
     await this.hide();
     await this.inject();
   }
+
   prompts(kind = "floor") {
     this.hydratePreset();
     return promptText(
@@ -275,55 +423,75 @@ export class Journal {
       (t) => this.context().substituteParams?.(t) ?? t,
     );
   }
+
   async request(prompt, settings = this.db.settings) {
     if (this.generation) throw Error("正文生成中，请稍后执行摘要");
     const c = this.context();
-    const input = globalThis.document?.querySelector(
-        "#extension_floating_prompt",
-      ),
-      previous = input?.value;
-    if (input && this.db.noteMirrorHash)
-      input.value = String(previous).replace(
-        /<!-- story-journal:start -->[\s\S]*?<!-- story-journal:end -->/,
-        "",
-      );
-    try {
-      if (settings.profile) {
-        const r = await c.ConnectionManagerRequestService.sendRequest(
-          settings.profile,
+    const useProfile =
+      settings.apiMode === "profile" ||
+      (settings.apiMode !== "follow" && !!settings.profile);
+
+    return withMaskedFloatingPrompt(
+      !!this.db.noteMirrorHash,
+      async () => {
+        if (useProfile) {
+          if (!settings.profile)
+            throw Error("已选择使用独立 API，请先选择一个可用的连接配置");
+          const svc = c.ConnectionManagerRequestService;
+          if (typeof svc?.sendRequest !== "function")
+            throw Error("当前酒馆未提供独立 API 请求服务，请检查连接管理器");
+          const info = listConnectionProfiles(c);
+          if (
+            info.profiles.length &&
+            !info.profiles.some((p) => p.id === settings.profile)
+          ) {
+            const bad = info.unsupported.find((p) => p.id === settings.profile);
+            throw Error(
+              bad
+                ? `所选独立连接「${bad.name}」暂不支持独立请求（${bad.reason}），未自动切换其他连接`
+                : "所选独立连接已不存在或不可用，请在设置中重新选择",
+            );
+          }
+          const r = await svc.sendRequest(
+            settings.profile,
+            prompt,
+            settings.outputBudget,
+            {
+              stream: false,
+              extractData: true,
+              includePreset: true,
+              includeInstruct: true,
+            },
+          );
+          return typeof r === "string" ? r : r.content;
+        }
+        return await c.generateRaw({
           prompt,
-          settings.outputBudget,
-          {
-            stream: false,
-            extractData: true,
-            includePreset: true,
-            includeInstruct: true,
-          },
-        );
-        return typeof r === "string" ? r : r.content;
-      }
-      return await c.generateRaw({
-        prompt,
-        responseLength: settings.outputBudget,
-        trimNames: false,
-      });
-    } finally {
-      if (input && previous !== undefined && this.identity() === this.owner)
-        input.value = previous;
-    }
+          responseLength: settings.outputBudget,
+          trimNames: false,
+        });
+      },
+      () => this.identity() === this.owner,
+    );
   }
+
   async batch(
     start = 0,
     end = this.src.length - 1,
     single = false,
     regenerate = false,
   ) {
+    this.assertWritable();
     return runSummaryTask(this, { start, end, single, regenerate });
   }
+
   async resumeTask(id, single = false) {
+    this.assertWritable();
     return runSummaryTask(this, { resumeId: id, single });
   }
+
   async generateFloorDraft(recordId) {
+    this.assertWritable();
     if (this.busy || this.generation) throw Error("请等待当前任务结束");
     await this.refresh();
     const record = this.db.records.find((r) => r.id === recordId),
@@ -367,7 +535,9 @@ export class Journal {
         this.context().activateSendButtons?.();
     }
   }
+
   async adoptFloorDraft(draft) {
+    this.assertWritable();
     await this.refresh();
     return this.change((db) => {
       const r = db.records.find((r) => r.id === draft.recordId);
@@ -384,7 +554,9 @@ export class Journal {
       r.protected = true;
     }, "采用单楼重做草稿");
   }
+
   async adoptSummaryDraft(taskId, sourceId) {
+    this.assertWritable();
     await this.refresh();
     return this.change((db) => {
       const task = db.tasks.find((t) => t.id === taskId),
@@ -410,7 +582,9 @@ export class Journal {
       draft.accepted = true;
     }, "采用批量重做草稿");
   }
+
   async archive(period) {
+    this.assertWritable();
     if (this.busy || this.generation)
       throw Error("请先等待当前任务或正文生成结束");
     if (!/^\d{4}(-\d{2})?$/.test(period) || !validDate(period))
@@ -461,7 +635,9 @@ export class Journal {
         this.context().activateSendButtons?.();
     }
   }
+
   async adoptArchive(draft) {
+    this.assertWritable();
     return this.change((db) => {
       if (
         draft.owner !== this.owner ||
@@ -482,27 +658,7 @@ export class Journal {
       );
     }, "采用长期归档");
   }
-  async metabolize(now, automatic = false) {
-    await this.refresh();
-    if (!validDate(now)) throw Error("当前剧情日期无效");
-    if (automatic && !this.db.settings.autoMetabolism) return;
-    const plan = M.metabolism(this.db, now);
-    if (
-      !plan.some(
-        (x) =>
-          x.action === "retire" ||
-          (x.action === "compress" &&
-            this.db.records.find((r) => r.id === x.id)?.compressedBy !==
-              x.archiveId),
-      )
-    )
-      return plan;
-    await this.change(
-      (db) => M.retire(db, plan),
-      automatic ? "自动代谢" : "采用代谢预览",
-    );
-    return plan;
-  }
+
   async readSource(record) {
     await this.refresh();
     if (record.imported) return null;
@@ -510,12 +666,14 @@ export class Journal {
     if (!source) return null;
     if (source.hash === record.hash) return { ...source, matches: true };
     const message = this.context().chat[source.index];
-    for (const swipe of message.swipes ?? [])
+    for (const swipe of message?.swipes ?? [])
       if ((await M.fingerprint(String(swipe))) === record.hash)
         return { ...source, raw: String(swipe), matches: true, oldSwipe: true };
     return { ...source, matches: false };
   }
+
   async restoreAllHidden() {
+    this.assertWritable();
     await this.change((db) => {
       db.settings.autoHide = false;
       for (const source of this.src) {
@@ -523,15 +681,14 @@ export class Journal {
         if (M.hiddenOwner(message)) {
           message.is_system = false;
           M.setOwnedHidden(message, false);
-          const node = globalThis.document?.querySelector(
-            `#chat .mes[mesid="${source.index}"]`,
-          );
-          node?.setAttribute("is_system", "false");
+          setMessageHiddenDom(source.index, false);
         }
       }
     }, "恢复插件负责的隐藏");
   }
+
   async restoreSource(id) {
+    this.assertWritable();
     return this.change((db) => {
       const source = this.src.find((x) => x.id === id);
       if (!source) throw Error("原楼层已不存在");
@@ -540,11 +697,14 @@ export class Journal {
         throw Error("这条隐藏不属于插件，请在酒馆原生界面处理");
       m.is_system = false;
       M.setOwnedHidden(m, false);
+      setMessageHiddenDom(source.index, false);
       db.settings.hideExempt ??= [];
       if (!db.settings.hideExempt.includes(id)) db.settings.hideExempt.push(id);
     }, "恢复指定楼层");
   }
+
   async hide() {
+    this.assertWritable();
     await this.refresh();
     if (!this.saved) return;
     const c = this.context(),
@@ -573,17 +733,14 @@ export class Journal {
         changes.push([m, false]);
         m.is_system = true;
         M.setOwnedHidden(m, true);
-      } else if (!ok && m.extra.storyJournalHidden) {
+      } else if (!ok && m.extra?.storyJournalHidden) {
         changes.push([m, true]);
         m.is_system = false;
         M.setOwnedHidden(m, false);
       }
-      const el = globalThis.document?.querySelector(
-        `#chat .mes[mesid="${s.index}"]`,
-      );
-      if (el) el.setAttribute("is_system", String(!!m.is_system));
+      setMessageHiddenDom(s.index, !!m.is_system);
     }
-    if (changes.length)
+    if (changes.length) {
       try {
         await this.save();
       } catch (e) {
@@ -593,17 +750,17 @@ export class Journal {
         }
         throw e;
       }
+    }
   }
+
   async inject() {
     this.assert();
+    if (this.isReadOnly()) return;
     await this.refresh();
     const epoch = this.epoch;
-    const p = await M.chooseLayers(this.db, this.src, (t) =>
-      this.context().getTokenCountAsync(t),
-    );
+    const p = await contextPlan(this);
     if (epoch !== this.epoch) return;
     this.preview = p;
-    const s = this.db.settings;
     await deliver(this, p);
   }
 }

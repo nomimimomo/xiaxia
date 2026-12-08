@@ -2,6 +2,7 @@ import { summarizeCompleted } from "./src/automatic.js";
 import { filterWorldEntries } from "./src/native-delivery.js";
 import { guardNote } from "./src/mirrors.js";
 import { currentStoryDate } from "./src/model.js";
+import { hasActiveChat } from "./src/host-bridge.js";
 import { handoff } from "./src/handoff.js";
 import { Journal } from "./src/journal.js";
 import { JournalUI } from "./src/ui.js";
@@ -38,7 +39,13 @@ const sync = () => {
   clearTimeout(scheduled);
   const epoch = journal.epoch;
   scheduled = setTimeout(async () => {
-    if (epoch !== journal.epoch || journal.busy || journal.generation) return;
+    if (
+      epoch !== journal.epoch ||
+      journal.busy ||
+      journal.generation ||
+      !hasActiveChat(getContext())
+    )
+      return;
     try {
       await journal.refresh();
       if (journal.db.settings.summaryMode === "extract")
@@ -60,7 +67,7 @@ const sync = () => {
 listen("CHAT_CHANGED", async () => {
   clearTimeout(scheduled);
   await journal.load();
-  if (getContext().chatId) {
+  if (hasActiveChat(getContext())) {
     await journal.inject();
     sync();
   }
@@ -110,7 +117,7 @@ listen("GENERATION_AFTER_COMMANDS", async (type, params, dryRun) => {
 });
 listen("WORLDINFO_ENTRIES_LOADED", (data) => filterWorldEntries(journal, data));
 await journal.load();
-if (getContext().chatId) await journal.inject();
+if (hasActiveChat(getContext())) await journal.inject();
 
 ctx.registerMacro("story_memory", () =>
   journal.db?.settings.inject &&

@@ -1,12 +1,13 @@
-import {contextPlan} from "./auto-context.js";
-import { KEY, chooseLayers } from "./model.js";
+import { contextPlan } from "./auto-context.js";
+import { hasActiveChat } from "./host-bridge.js";
+import { KEY } from "./model.js";
 
 export async function handoff(j, chat, contextSize, type) {
   const c = j.context(),
     s = j.db?.settings;
   if (
     !s?.inject ||
-    !c.chatId ||
+    !hasActiveChat(c) ||
     j.busy ||
     ["quiet", "impersonate"].includes(type)
   ) {

@@ -1,4 +1,4 @@
-import {detectStoryDate} from "./new-date.js";
+import { detectStoryDate, sourceDates } from "./new-date.js";
 import { mergeBook, validateBook } from "./transfer.js";
 import { randomId, digest } from "./crypto.js";
 import { recognizeDate } from "./time.js";
@@ -24,10 +24,14 @@ export const defaults = {
   autoHide: true,
   autoExtract: true,
   summaryMode: "extract",
-  displayCount: 30,
   deliveryMode: "independent",
+  apiMode: "follow",
+  selectedPromptIds: null,
   archivePromptIds: [],
   promptOverrides: {},
+  reminderDates: true,
+  reminderContext: true,
+  reminderManual: true,
   timeAnchor: "",
   timeTag: "",
   timePattern: "",
@@ -38,7 +42,6 @@ export const defaults = {
   profile: "",
   promptMode: "builtin",
   preset: "",
-  presetApi: "",
   promptIds: [],
   prompt:
     "忠实记录本楼实际发生的剧情，使用连贯自然语言，不分析情感、不把未来计划写成事实。",
@@ -73,6 +76,7 @@ export function fresh(owner) {
     tasks: [],
     logs: [],
     undo: [],
+    growthCorrections: {},
     settings: clone(defaults),
   };
 }
@@ -262,25 +266,8 @@ export function upsert(db, s, text, extra = {}) {
     )
     .sort((a, b) => b.index - a.index)[0];
   const anchor = previous?.date.value ?? db.settings.timeAnchor ?? "";
-  let date = detectStoryDate(s.raw,text,anchor);
-  if (date.inferred) {
-    if (
-      /计划|打算|希望|愿望|承诺|约定/.test(s.raw) &&
-      /后|明天|下个月/.test(s.raw)
-    )
-      date = {
-        value: "",
-        precision: "unknown",
-        basis: "未来计划不作为已发生日期",
-      };
-    else if (/回忆|想起|记得|曾经/.test(s.raw))
-      date = {
-        value: anchor,
-        precision:
-          anchor.length === 10 ? "day" : anchor.length === 7 ? "month" : "year",
-        basis: "回忆行为沿用当前时间；被回忆事件日期单独核对",
-        historicalCandidates: [date],
-      };
+  let date = detectStoryDate(s.raw, text, anchor);
+  if (date.inferred || date.historicalCandidates?.length) {
     if (previous)
       date.anchor = { sourceId: previous.sourceId, hash: previous.hash };
   }
@@ -731,8 +718,10 @@ export function pruneRecovery(db, now = Date.now()) {
 }
 
 export function currentStoryDate(db, src = []) {
-  for (const source of [...src].reverse()) {
-    const r = db.records.find(
+  const datedSources = sourceDates(db, src);
+  for (const source of [...datedSources].reverse()) {
+    if (source.excluded) continue;
+    const r = (db.records ?? []).find(
       (r) =>
         r.valid &&
         !r.imported &&
@@ -740,21 +729,20 @@ export function currentStoryDate(db, src = []) {
         r.hash === source.hash,
     );
     if (r) {
-      if (r.date.value && !r.date.conflict && !r.date.anchorInvalid)
+      if (r.date?.value && !r.date.conflict && !r.date.anchorInvalid)
         return r.date.value;
       continue;
     }
-    if (/计划|打算|愿望|回忆|想起|曾经/.test(source.raw)) continue;
-    const date = dateInfo(source.raw);
-    if (date.value && !date.conflict) return date.value;
+    const date = source.date;
+    if (date?.value && !date.conflict && !date.anchorInvalid) return date.value;
   }
   return (
-    db.records
+    (db.records ?? [])
       .filter(
         (r) =>
           r.valid &&
           !r.imported &&
-          r.date.value &&
+          r.date?.value &&
           !r.date.conflict &&
           !r.date.anchorInvalid,
       )

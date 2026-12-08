@@ -1,304 +1,420 @@
 import * as M from "./model.js";
-import { presetEntries, detectPromptIds, inferRule } from "./presets.js";
-const el = (tag, text) => {
-  const n = document.createElement(tag);
-  if (text !== undefined) n.textContent = text;
-  return n;
-};
-const disclosure = (p, title) => {
-  const d = el("details");
-  d.append(el("summary", title));
-  p.append(d);
-  return d;
-};
-export function summaryConfiguration(ui, p) {
-  const j = ui.j,
-    s = j.db.settings,
-    box = el("section");
-  p.append(box);
-  box.append(el("h2", "摘要方式与显示"));
-  const mode = ui.select(box, "摘要方式", s.summaryMode, [
-    ["extract", "正文提取（不额外调用 API）"],
-    ["auto", "自动摘要（每次正文完成后调用 API）"],
-    ["manual", "手动摘要（由整理任务发起）"],
-  ]);
-  const display = ui.field(box, "界面显示多少层摘要", s.displayCount, "number");
-  display.min = "1";
-  display.max = "1000";
-  box.append(
-    el(
-      "small",
-      "显示层数只影响手账阅读，不删除记录，也不改变模型上下文。自动摘要会使用下方「连接与保存」中选择的连接。",
-    ),
-  );
-  ui.button(box, "保存摘要方式与显示", () =>
-    j.change(() => {
-      const n = Number(display.value);
-      if (!Number.isSafeInteger(n) || n < 1 || n > 1000)
-        throw Error("显示层数须在 1–1000 之间");
-      s.summaryMode = mode.value;
-      s.autoExtract = mode.value === "extract";
-      s.displayCount = n;
-    }, "摘要方式与显示"),
-  );
+import {
+  presetEntries,
+  defaultSelectedPromptIds,
+  enabledPresetIds,
+  presetGroups,
+  togglePresetGroup,
+  inferRule,
+} from "./presets.js";
+import { mirrorWorld, worldBackup } from "./mirrors.js";
+import { E, disclosure, switchRow } from "./ui-dom.js";
+
+function radioOption(parent, name, value, label, checked, onChange) {
+  const row = E("label", undefined, "sj-radio-row");
+  const input = E("input");
+  input.type = "radio";
+  input.name = name;
+  input.value = value;
+  input.checked = !!checked;
+  input.onchange = () => {
+    if (input.checked) onChange(value);
+  };
+  row.append(input, document.createTextNode(label));
+  parent.append(row);
+  return input;
 }
+
+function makeSwitchButton(checked, ariaLabel, onToggle) {
+  const btn = E("button");
+  btn.type = "button";
+  btn.setAttribute("role", "switch");
+  btn.setAttribute("aria-checked", String(!!checked));
+  btn.setAttribute("aria-label", ariaLabel);
+  btn.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const next = btn.getAttribute("aria-checked") !== "true";
+    btn.setAttribute("aria-checked", String(next));
+    onToggle(next);
+  };
+  return btn;
+}
+
 export function configuration(ui, p) {
   const j = ui.j,
-    s = j.db.settings,
-    fields = {};
-  p.append(el("h2", "API 与预设"));
-  let profiles = [];
-  try {
-    profiles = j
-      .context()
-      .ConnectionManagerRequestService.getSupportedProfiles();
-  } catch {}
-  fields.profile = ui.select(p, "摘要与总结连接", s.profile, [
-    ["", "跟随当前酒馆 API"],
-    ...profiles.map((x) => [x.id, x.name]),
-  ]);
-  fields.presetApi = ui.select(p, "预设类型", s.presetApi ?? "", [
-    ["", "当前 API"],
-    ["openai", "Chat Completion"],
-    ["textgenerationwebui", "Text Completion"],
-    ["kobold", "Kobold"],
-    ["novel", "NovelAI"],
-  ]);
-  const holder = el("div");
-  p.append(holder);
-  let selectedPreset,
-    selectedMode = s.promptMode,
-    entries = [],
-    floorIds = new Set(s.promptIds),
-    archiveIds = new Set(s.archivePromptIds ?? []),
-    overrides = { ...(s.promptOverrides ?? {}) },
-    localRule,
-    entryEdits = { ...(s.entryOverrides ?? {}) };
-  const renderPreset = () => {
-    holder.replaceChildren();
-    const pm = j
-      .context()
-      .getPresetManager(fields.presetApi.value || undefined);
-    const names = pm?.getAllPresets?.() ?? [];
-    const preset = ui.select(
-      holder,
-      "酒馆已有预设",
-      s.promptMode === "preset" ? s.preset : "",
-      [["", "跟随当前预设"], ...names.map((x) => [x, x])],
+    s = j.db.settings;
+
+  // =========================================================================
+  // 1. API 与预设（API 明确二选一 + 直接读酒馆预设 + 单开关 + 分组总开关 + 整体可折叠）
+  // =========================================================================
+  const apiSection = E("section");
+  apiSection.append(E("h2", "API 与预设"));
+
+  let apiMode = s.apiMode ?? (s.profile ? "profile" : "follow");
+  const connInfo = j.listConnections();
+  let selectedProfile = s.profile ?? "";
+
+  const apiModeGroup = E("div", undefined, "sj-radio-group");
+  apiModeGroup.append(E("small", "摘要与总结使用的连接"));
+  const profileHolder = E("div", undefined, "sj-sub-panel");
+
+  const syncProfileVisibility = () => {
+    profileHolder.hidden = apiMode !== "profile";
+  };
+
+  radioOption(
+    apiModeGroup,
+    "sj-api-mode",
+    "follow",
+    "跟随当前酒馆 API",
+    apiMode === "follow",
+    (v) => {
+      apiMode = v;
+      syncProfileVisibility();
+    },
+  );
+  radioOption(
+    apiModeGroup,
+    "sj-api-mode",
+    "profile",
+    "使用独立 API（酒馆连接管理器方案）",
+    apiMode === "profile",
+    (v) => {
+      apiMode = v;
+      syncProfileVisibility();
+    },
+  );
+  apiSection.append(apiModeGroup);
+
+  if (connInfo.profiles.length) {
+    if (
+      selectedProfile &&
+      !connInfo.profiles.some((x) => x.id === selectedProfile)
+    ) {
+      selectedProfile = "";
+    }
+    const profileSelect = ui.select(
+      profileHolder,
+      "选择独立连接配置",
+      selectedProfile,
+      [
+        ["", "请选择独立连接"],
+        ...connInfo.profiles.map((x) => [
+          x.id,
+          x.model ? `${x.name}（${x.model}）` : x.name,
+        ]),
+      ],
     );
-    const content = el("div");
-    holder.append(content);
-    const load = (reset = false) => {
-      content.replaceChildren();
-      selectedMode = preset.value ? "preset" : "follow";
-      selectedPreset = preset.value || pm?.getSelectedPresetName?.();
-      const current = j.context().chatCompletionSettings;
-      const raw =
-        !preset.value &&
-        (!fields.presetApi.value ||
-          fields.presetApi.value === j.context().mainApi) &&
-        j.context().mainApi === "openai" &&
-        Array.isArray(current?.prompts)
-          ? current
-          : pm?.getCompletionPresetByName?.(selectedPreset);
-      entries = presetEntries(raw, j.context().characterId);
-      if (reset || !floorIds.size)
-        floorIds = new Set(detectPromptIds(entries, "floor"));
-      if (reset || !archiveIds.size)
-        archiveIds = new Set(detectPromptIds(entries, "archive"));
-      if (reset) {
-        overrides = {};
-        entryEdits = {};
-        for (const key of ui.drafts.keys())
-          if (key.startsWith(ui.view + ":")) ui.drafts.delete(key);
-      }
-      localRule = inferRule(entries, j.src.slice(-50));
-      content.append(
-        el(
-          "p",
-          entries.length
-            ? `已读取 ${entries.length} 条，保持酒馆原顺序。勾选用途，点开条目可阅读；修改只保存在插件。`
-            : "当前预设没有可读取的条目；可在下面编辑插件提示词。",
-        ),
-      );
-      const search = ui.field(content, "搜索预设条目", "");
-      const list = el("div");
-      list.className = "sj-preset-list";
-      content.append(list);
-      let previous, group;
-      for (const item of entries) {
-        const key = item.groupId || "ungrouped";
-        if (key !== previous) {
-          group = el("details");
-          group.className = "sj-preset-group";
-          group.open = !item.collapsed;
-          group.append(el("summary", item.group || "未分组条目"));
-          list.append(group);
-          previous = key;
+    profileSelect.onchange = () => {
+      selectedProfile = profileSelect.value;
+    };
+  }
+  if (connInfo.reason) {
+    profileHolder.append(E("small", connInfo.reason, "sj-help"));
+  }
+  if (connInfo.unsupported.length) {
+    profileHolder.append(
+      E(
+        "small",
+        `另有 ${connInfo.unsupported.length} 个方案暂不支持独立请求：${connInfo.unsupported
+          .map((x) => `${x.name}（${x.reason}）`)
+          .join("；")}`,
+        "sj-help",
+      ),
+    );
+  }
+  profileHolder.append(
+    E(
+      "small",
+      "独立摘要不会切换正文主聊天连接；若所选连接不可用，将直接提示而不会静默改用其他连接。",
+      "sj-help",
+    ),
+  );
+  syncProfileVisibility();
+  apiSection.append(profileHolder);
+
+  // 直接读取酒馆已有预设（删除“预设类型”下拉）
+  const presetListInfo = j.listPresets();
+  let selectedMode = s.promptMode === "preset" ? "preset" : "follow";
+  let selectedPreset =
+    selectedMode === "preset" ? s.preset : presetListInfo.selected;
+  let entries = [];
+  let selectedIds = new Set();
+  let overrides = { ...(s.promptOverrides ?? {}) };
+  let entryEdits = { ...(s.entryOverrides ?? {}) };
+  let localRule = null;
+
+  const presetSelect = ui.select(
+    apiSection,
+    "酒馆预设",
+    selectedMode === "preset" ? s.preset : "",
+    [
+      [
+        "",
+        presetListInfo.selected
+          ? `跟随当前预设（${presetListInfo.selected}）`
+          : "跟随当前预设",
+      ],
+      ...presetListInfo.names.map((x) => [x, x]),
+    ],
+  );
+
+  // 整个预设条目区域可收起
+  const presetCollapse = disclosure(apiSection, "展开预设条目与插件提示词", false);
+  const presetContent = E("div");
+  presetCollapse.append(presetContent);
+
+  const loadPresetEntries = (reset = false) => {
+    presetContent.replaceChildren();
+    selectedMode = presetSelect.value ? "preset" : "follow";
+    const c = j.context();
+    const pm = c.getPresetManager?.();
+    selectedPreset = presetSelect.value || pm?.getSelectedPresetName?.() || "";
+    const live = c.chatCompletionSettings;
+    const raw =
+      !presetSelect.value &&
+      c.mainApi === "openai" &&
+      Array.isArray(live?.prompts)
+        ? live
+        : pm?.getCompletionPresetByName?.(selectedPreset);
+    entries = presetEntries(raw, c.characterId);
+
+    if (reset) {
+      selectedIds = new Set(defaultSelectedPromptIds(entries));
+      overrides = {};
+      entryEdits = {};
+      for (const key of ui.drafts.keys())
+        if (key.startsWith(ui.view + ":")) ui.drafts.delete(key);
+    } else {
+      selectedIds = enabledPresetIds(s, entries);
+    }
+
+    localRule = inferRule(entries, j.src.slice(-50));
+
+    presetContent.append(
+      E(
+        "small",
+        entries.length
+          ? `已按酒馆原顺序读取 ${entries.length} 条；共用条目开关一次即可复用，摘要/总结专用条目按任务自动互斥，修改只存在插件副本。`
+          : "当前预设没有可读取的条目，可在下方直接编辑插件提示词。",
+        "sj-help",
+      ),
+    );
+
+    if (entries.length) {
+      const search = ui.field(presetContent, "搜索预设条目", "");
+      search.placeholder = "按标题或内容筛选";
+      const list = E("div", undefined, "sj-preset-list");
+      presetContent.append(list);
+
+      const renderGroups = () => {
+        list.replaceChildren();
+        const groups = presetGroups(entries, selectedIds);
+        for (const group of groups) {
+          const gDetails = E("details", undefined, "sj-preset-group");
+          gDetails.open = !group.collapsed;
+
+          const summary = E("summary");
+          const titleSpan = E(
+            "span",
+            `${group.name}（${group.items.filter((x) => x.selected).length}/${group.items.length}）`,
+          );
+          const masterSwitch = makeSwitchButton(
+            group.allEnabled,
+            `开关分组 ${group.name}`,
+            (next) => {
+              selectedIds = new Set(
+                togglePresetGroup([...selectedIds], entries, group.key, next),
+              );
+              renderGroups();
+              applySearch();
+            },
+          );
+          summary.append(titleSpan, masterSwitch);
+          gDetails.append(summary);
+
+          for (const item of group.items) {
+            const row = E("div", undefined, "sj-preset-row");
+            row.dataset.recordId = selectedPreset + ":" + item.identifier;
+            row.dataset.search = (
+              (item.name ?? "") +
+              " " +
+              (item.content ?? "")
+            ).toLowerCase();
+
+            const itemDetails = E("details");
+            const roleBadge =
+              item.taskRole === "floor"
+                ? "摘要专用"
+                : item.taskRole === "archive"
+                  ? "总结专用"
+                  : "共用";
+            itemDetails.append(
+              E(
+                "summary",
+                `${item.enabled ? "●" : "○"} ${item.name || item.identifier} · ${roleBadge}`,
+              ),
+              E("pre", entryEdits[item.identifier] ?? item.content ?? ""),
+            );
+            ui.button(itemDetails, "编辑插件副本", () => {
+              if (itemDetails.querySelector("textarea")) return;
+              const editInput = ui.field(
+                itemDetails,
+                `${item.name || item.identifier}（仅插件副本）`,
+                entryEdits[item.identifier] ?? item.content ?? "",
+                "textarea",
+              );
+              editInput.oninput = () => {
+                entryEdits[item.identifier] = editInput.value;
+              };
+            });
+
+            const entrySwitch = makeSwitchButton(
+              item.selected,
+              `启用条目 ${item.name || item.identifier}`,
+              (next) => {
+                if (next) selectedIds.add(item.identifier);
+                else selectedIds.delete(item.identifier);
+                renderGroups();
+                applySearch();
+              },
+            );
+            row.append(itemDetails, entrySwitch);
+            gDetails.append(row);
+          }
+          list.append(gDetails);
         }
-        const row = el("div");
-        row.className = "sj-preset-row";
-        row.dataset.recordId = selectedPreset + ":" + item.identifier;
-        row.dataset.search = (
-          (item.name ?? "") +
-          " " +
-          item.content
-        ).toLowerCase();
-        const name = el("details");
-        name.append(
-          el(
-            "summary",
-            `${item.enabled ? "●" : "○"} ${item.name || item.identifier}`,
-          ),
-          el("pre", item.content),
-        );
-        row.append(name);
-        ui.button(name, "编辑插件副本", () => {
-          const input = ui.field(
-            name,
-            (item.name || item.identifier) + "（插件副本）",
-            entryEdits[item.identifier] ?? item.content,
-            "textarea",
-          );
-          input.oninput = () => {
-            entryEdits[item.identifier] = input.value;
-          };
-        });
-        const f = ui.field(
-            row,
-            "摘要",
-            floorIds.has(item.identifier),
-            "checkbox",
-          ),
-          a = ui.field(
-            row,
-            "总结",
-            archiveIds.has(item.identifier),
-            "checkbox",
-          );
-        f.onchange = () =>
-          f.checked
-            ? floorIds.add(item.identifier)
-            : floorIds.delete(item.identifier);
-        a.onchange = () =>
-          a.checked
-            ? archiveIds.add(item.identifier)
-            : archiveIds.delete(item.identifier);
-        group.append(row);
-      }
-      search.oninput = () => {
-        for (const row of list.querySelectorAll(".sj-preset-row"))
-          row.hidden = !row.dataset.search.includes(search.value.toLowerCase());
+      };
+
+      const applySearch = () => {
+        const term = search.value.trim().toLowerCase();
+        for (const row of list.querySelectorAll(".sj-preset-row")) {
+          row.hidden = !!term && !row.dataset.search.includes(term);
+        }
         for (const g of list.children) {
           g.hidden = ![...g.querySelectorAll(".sj-preset-row")].some(
             (r) => !r.hidden,
           );
-          if (search.value) g.open = true;
+          if (term) g.open = true;
         }
       };
-      const edits = disclosure(content, "插件提示词与提取预览");
-      const join = (ids) =>
-        entries
-          .filter((x) => ids.has(x.identifier))
-          .map((x) => entryEdits[x.identifier] ?? x.content)
-          .join("\n");
-      for (const [kind, label, ids, fallback] of [
-        ["floor", "楼层摘要提示词", floorIds, s.prompt],
-        ["month", "总结提示词", archiveIds, s.monthPrompt],
-        ["year", "年度总结提示词", archiveIds, s.yearPrompt],
-      ]) {
-        const initial = overrides[kind] ?? (join(ids) || fallback);
-        const input = ui.field(edits, label, initial, "textarea");
-        input.oninput = () => {
-          overrides[kind] = input.value;
-        };
-        ui.button(edits, "重新拉取" + label, () => {
-          input.value = join(ids) || fallback;
-          delete overrides[kind];
-        });
-      }
-      const result = el(
-        "p",
-        localRule
-          ? "已从预设识别摘要标签：<" + localRule.tag + ">"
-          : "未能唯一识别摘要格式；不会猜测提取。可展开手动校正。",
-      );
-      edits.append(result);
-      const sample = ui.field(
-        edits,
-        "预览原始楼层",
-        j.src.at(-1)?.index ?? 0,
-        "number",
-      );
-      ui.button(edits, "测试自动提取规则", () => {
-        const source = j.src.find((x) => x.index === Number(sample.value));
-        if (!source) throw Error("楼层不存在");
-        if (!localRule) throw Error("格式有歧义或不受支持，请校正");
-        result.textContent = M.extract(source.raw, localRule);
-      });
-      const correction = disclosure(edits, "手动校正规则（仅识别失败时需要）"),
-        type = ui.select(correction, "格式", localRule?.type ?? j.rule().type, [
-          ["tag", "标签"],
-          ["markers", "起止标记"],
-          ["regex", "正则"],
-        ]);
-      const old = localRule ?? j.rule(),
-        tag = ui.field(correction, "标签名称", old.tag ?? ""),
-        start = ui.field(correction, "起始标记", old.start ?? ""),
-        end = ui.field(correction, "结束标记", old.end ?? ""),
-        pattern = ui.field(correction, "正则", old.pattern ?? ""),
-        capture = ui.field(correction, "捕获组", old.group ?? 1, "number");
-      ui.button(correction, "采用校正规则", () => {
-        localRule = {
-          type: type.value,
-          tag: tag.value,
-          start: start.value,
-          end: end.value,
-          pattern: pattern.value,
-          group: Number(capture.value),
-          multiple: "review",
-          version: 1,
-          manual: true,
-        };
-        if (type.value === "regex") new RegExp(pattern.value);
-        result.textContent = "已校正，保存连接与预设后生效";
-      });
+      search.oninput = applySearch;
+      renderGroups();
+    }
+
+    const edits = disclosure(presetContent, "插件提示词与提取测试");
+    const joinKind = (kind) => {
+      const ids = new Set(selectedIds);
+      return entries
+        .filter((x) => {
+          if (!ids.has(x.identifier)) return false;
+          if (x.taskRole === "shared") return true;
+          return kind === "floor"
+            ? x.taskRole === "floor"
+            : x.taskRole === "archive";
+        })
+        .map((x) => entryEdits[x.identifier] ?? x.content)
+        .join("\n");
     };
-    preset.onchange = () => load(true);
-    load();
+    for (const [kind, label, fallback] of [
+      ["floor", "楼层摘要提示词", s.prompt],
+      ["month", "月份总结提示词", s.monthPrompt],
+      ["year", "年度总结提示词", s.yearPrompt],
+    ]) {
+      const initial = overrides[kind] ?? (joinKind(kind) || fallback);
+      const input = ui.field(edits, label, initial, "textarea");
+      input.oninput = () => {
+        overrides[kind] = input.value;
+      };
+      ui.button(edits, "重新拉取" + label, () => {
+        input.value = joinKind(kind) || fallback;
+        delete overrides[kind];
+      });
+    }
+
+    const ruleStatus = E(
+      "p",
+      localRule
+        ? `已从预设自动识别摘要格式：${localRule.tag ? `<${localRule.tag}>` : "折叠摘要"}`
+        : "未能唯一识别正文摘要格式，不会盲目猜测；如需正文提取可展开手动校正。",
+      "sj-help",
+    );
+    edits.append(ruleStatus);
+    const sample = ui.field(
+      edits,
+      "预览原始楼层编号",
+      j.src.at(-1)?.index ?? 0,
+      "number",
+    );
+    ui.button(edits, "测试自动提取", () => {
+      const source = j.src.find((x) => x.index === Number(sample.value));
+      if (!source) throw Error("该楼层不存在");
+      if (!localRule) throw Error("当前格式未唯一识别，请先校正");
+      ruleStatus.textContent = "提取预览：" + M.extract(source.raw, localRule);
+    });
+
+    const correction = disclosure(edits, "手动校正提取规则（仅识别失败时需要）");
+    const oldRule = localRule ?? j.rule();
+    const rType = ui.select(correction, "格式类型", oldRule.type, [
+      ["tag", "标签"],
+      ["markers", "起止标记"],
+      ["regex", "正则"],
+    ]);
+    const rTag = ui.field(correction, "标签名称", oldRule.tag ?? "");
+    const rStart = ui.field(correction, "起始标记", oldRule.start ?? "");
+    const rEnd = ui.field(correction, "结束标记", oldRule.end ?? "");
+    const rPattern = ui.field(correction, "正则表达式", oldRule.pattern ?? "");
+    const rGroup = ui.field(correction, "捕获组序号", oldRule.group ?? 1, "number");
+    ui.button(correction, "采用校正规则", () => {
+      if (rType.value === "regex") new RegExp(rPattern.value);
+      localRule = {
+        type: rType.value,
+        tag: rTag.value.trim(),
+        start: rStart.value,
+        end: rEnd.value,
+        pattern: rPattern.value,
+        group: Number(rGroup.value) || 1,
+        multiple: "review",
+        version: 1,
+        manual: true,
+      };
+      ruleStatus.textContent = "已暂存校正规则，点击「保存 API 与预设」后生效。";
+    });
   };
-  fields.presetApi.onchange = () => {
-    floorIds.clear();
-    archiveIds.clear();
-    overrides = {};
-    renderPreset();
-  };
-  renderPreset();
-  const budgets = disclosure(p, "请求预算与批处理");
-  for (const [key, label] of [
-    ["batch", "每批最多楼层"],
-    ["inputBudget", "请求输入 Token 预算"],
-    ["outputBudget", "输出 Token 上限"],
-  ])
-    fields[key] = ui.field(budgets, label, s[key], "number");
-  ui.button(p, "保存连接与预设", () =>
+
+  presetSelect.onchange = () => loadPresetEntries(true);
+  loadPresetEntries(false);
+
+  ui.button(apiSection, "保存 API 与预设", () =>
     j.change(() => {
-      s.profile = fields.profile.value;
-      s.presetApi = fields.presetApi.value;
+      if (apiMode === "profile" && !selectedProfile)
+        throw Error("已选择使用独立 API，请先选择一个可用的连接配置");
+      s.apiMode = apiMode;
+      s.profile = apiMode === "profile" ? selectedProfile : "";
       s.preset = selectedPreset ?? "";
       s.promptMode = entries.length ? selectedMode : "custom";
-      s.promptIds = [...floorIds];
-      s.archivePromptIds = [...archiveIds];
+      s.selectedPromptIds = [...selectedIds];
+      // Sync legacy arrays for compatibility with any downstream consumers
+      s.promptIds = entries
+        .filter(
+          (x) =>
+            selectedIds.has(x.identifier) &&
+            (x.taskRole === "floor" || x.taskRole === "shared"),
+        )
+        .map((x) => x.identifier);
+      s.archivePromptIds = entries
+        .filter(
+          (x) =>
+            selectedIds.has(x.identifier) &&
+            (x.taskRole === "archive" || x.taskRole === "shared"),
+        )
+        .map((x) => x.identifier);
       s.promptOverrides = overrides;
       s.entryOverrides = entryEdits;
-      if (selectedMode === "follow")
+      if (selectedMode === "follow") {
         s.activePromptPresetKey =
           (j.context().mainApi ?? "current") + ":" + selectedPreset;
-      for (const key of ["batch", "inputBudget", "outputBudget"]) {
-        const n = Number(fields[key].value);
-        if (!Number.isSafeInteger(n) || n < 1)
-          throw Error("请求参数须为正整数");
-        s[key] = key === "batch" ? Math.min(n, 50) : n;
       }
       if (localRule) {
         const key = (j.context().mainApi ?? "current") + ":" + selectedPreset;
@@ -307,124 +423,236 @@ export function configuration(ui, p) {
           version: (s.rules[key]?.version ?? 0) + 1,
         };
       }
-    }, "连接与预设"),
+    }, "保存 API 与预设"),
   );
-  p.append(el("h2", "保存与上下文"));
-  const mode = ui.select(p, "保存和插入方式", s.deliveryMode ?? "independent", [
-    ["independent", "插件独立保存 · 直接插入聊天上下文"],
-    ["world", "User 世界书 · 酒馆原生插入"],
-    ["note", "作者注释 · 酒馆原生插入"],
-  ]);
-  const world = ui.field(p, "User 世界书名称", s.worldName ?? "");
-  const depth = ui.field(p, "独立保存：插入深度", s.depth, "number");
-  const role = ui.select(p, "独立保存：角色", String(s.role), [
+  p.append(apiSection);
+
+  // =========================================================================
+  // 2. 提醒设置（三项开关，开关与说明同行 + 下方小字）
+  // =========================================================================
+  const remindSection = E("section");
+  remindSection.append(E("h2", "提醒设置"));
+  const remDates = switchRow(
+    ui,
+    remindSection,
+    "临近节日或重要日期时提醒",
+    s.reminderDates !== false,
+    "依据当前剧情日期提前提醒，不会自动修改剧情或调用模型。",
+  );
+  const remContext = switchRow(
+    ui,
+    remindSection,
+    "上下文偏长时提醒整理成总结",
+    s.reminderContext !== false,
+    "当历史记忆接近当前连接可用容量时，提示前往整理阶段总结。",
+  );
+  const remManual = switchRow(
+    ui,
+    remindSection,
+    "未开启自动摘要时提醒手动整理",
+    s.reminderManual !== false,
+    "待整理楼层累积到一定数量后提示，避免重复弹窗。",
+  );
+  ui.button(remindSection, "保存提醒设置", () =>
+    j.change(() => {
+      s.reminderDates = remDates.checked;
+      s.reminderContext = remContext.checked;
+      s.reminderManual = remManual.checked;
+    }, "提醒设置"),
+  );
+  p.append(remindSection);
+
+  // =========================================================================
+  // 3. 保存方式与插入深度（独立/世界书/作者注释 + 作者注释式单选与同行深度 + 合并世界书备份恢复）
+  // =========================================================================
+  const deliverySection = E("section");
+  deliverySection.append(E("h2", "保存方式与插入深度"));
+
+  const modeSelect = ui.select(
+    deliverySection,
+    "保存和插入方式",
+    s.deliveryMode ?? "independent",
+    [
+      ["independent", "插件独立保存（推荐）"],
+      ["world", "User 世界书（酒馆原生插入）"],
+      ["note", "作者注释（酒馆原生插入）"],
+    ],
+  );
+  const modeHelp = E("small", "", "sj-help");
+  deliverySection.append(modeHelp);
+
+  // 独立保存：作者注释式排法（插入位置单选 + 深度与角色同一行）
+  const independentBox = E("div", undefined, "sj-sub-panel");
+  let chosenPosition = Number(s.position ?? 1);
+  const posGroup = E("div", undefined, "sj-radio-group");
+  posGroup.append(E("small", "插入位置"));
+  for (const [val, label] of [
+    ["1", "聊天的特定深度（Chat History）"],
+    ["0", "故事字符串之后（After Story String）"],
+    ["2", "故事字符串之前（Before Story String）"],
+  ]) {
+    radioOption(
+      posGroup,
+      "sj-indep-pos",
+      val,
+      label,
+      String(chosenPosition) === val,
+      (v) => {
+        chosenPosition = Number(v);
+        syncDepthRow();
+      },
+    );
+  }
+  independentBox.append(posGroup);
+
+  const depthRow = E("div", undefined, "sj-depth-row");
+  const depthInput = ui.field(depthRow, "深度", s.depth ?? 1, "number");
+  depthInput.min = "0";
+  const roleSelect = ui.select(depthRow, "角色", String(s.role ?? 0), [
     ["0", "System"],
     ["1", "User"],
     ["2", "Assistant"],
   ]);
-  const enabled = ui.field(p, "向模型提供剧情记忆", s.inject, "checkbox"),
-    budget = ui.field(p, "记忆 Token 预算", s.budget, "number");
-  const help = el("p");
-  p.append(help);
-  const updateMode = () => {
-    world.parentElement.hidden = mode.value !== "world";
-    depth.parentElement.hidden = role.parentElement.hidden =
-      mode.value !== "independent";
-    help.textContent =
-      mode.value === "independent"
-        ? "完整手账随当前聊天存档保存在酒馆服务器，直接按所设深度插入。"
-        : mode.value === "world"
-          ? "只管理本手账的专属条目，深度和角色在酒馆世界书中设置。完整来源档案保留在聊天存档。"
-          : "只更新作者注释中的专属区域，深度、角色与插入频率在酒馆作者注释中设置。完整来源档案保留在聊天存档。";
+  independentBox.append(depthRow);
+  const syncDepthRow = () => {
+    depthRow.hidden = chosenPosition !== 1;
   };
-  mode.onchange = updateMode;
-  updateMode();
-  ui.button(p, "保存并应用保存方式", () =>
-    j.change(async () => {
-      if (mode.value === "world" && !world.value.trim())
-        throw Error("请填写 User 世界书名称");
-      s.deliveryMode = mode.value;
-      s.worldName = world.value.trim();
-      s.injectMode = "slot";
-      s.inject = enabled.checked;
-      for (const [key, input] of [
-        ["depth", depth],
-        ["budget", budget],
-      ]) {
-        const n = Number(input.value);
-        if (!Number.isSafeInteger(n) || n < 0)
-          throw Error("深度和预算须为非负整数");
-        s[key] = n;
-      }
-      s.role = Number(role.value);
-    }, "保存与上下文"),
-  );
-  const advanced = disclosure(p, "记忆整理与原文保护");
-  const more = {};
-  const position = ui.select(advanced, "独立插入位置", String(s.position), [
-    ["1", "Chat History"],
-    ["0", "After Story String"],
-    ["2", "Before Story String"],
-  ]);
-  const excluded = ui.field(
-    advanced,
-    "排除非剧情楼层（逗号分隔）",
-    j.src
-      .filter((x) => s.excludedSourceIds?.includes(x.id))
-      .map((x) => x.index)
-      .join(","),
-  );
-  for (const [key, label] of [
-    ["window", "模型保留多少层完整正文"],
-    ["remind", "待处理多少层时提醒"],
-    ["monthAge", "月份归档承接距离（月）"],
-    ["yearAge", "年份归档承接距离（月）"],
-    ["anniversaryDays", "临近重要日期范围（天）"],
-  ])
-    more[key] = ui.field(advanced, label, s[key], "number");
-  for (const [key, label] of [
-    ["injectFloors", "提供近期摘要"],
-    ["injectMonths", "提供月份总结"],
-    ["injectYears", "提供年份总结"],
-    ["injectEvents", "提供重要事件"],
-    ["anniversaryInject", "提供临近重要日期"],
-  ])
-    more[key] = ui.field(advanced, label, s[key], "checkbox");
-  for (const [key, label] of [
-    ["timeAnchor", "已知剧情日期锚点"],
-    ["timeTag", "状态栏日期标签"],
-    ["timePattern", "状态栏日期正则"],
-    ["keepTag", "正文标签（留空读取全文）"],
-    ["excludeTags", "排除辅助标签（逗号分隔）"],
-  ])
-    more[key] = ui.field(advanced, label, s[key]);
-  ui.button(advanced, "保存记忆与原文设置", () =>
+  syncDepthRow();
+  deliverySection.append(independentBox);
+
+  // 世界书保存：合并目标选择、保存、备份与恢复入口（删除导入导出区的重复配置）
+  const worldBox = E("div", undefined, "sj-sub-panel");
+  const worldInput = ui.field(worldBox, "目标 User 世界书名称", s.worldName ?? "");
+  worldInput.placeholder = "输入已存在的酒馆世界书名称";
+  const worldActions = E("div", undefined, "sj-inline-row");
+  ui.button(worldActions, "备份有效手账到该世界书", async () => {
+    const name = worldInput.value.trim();
+    if (!name) throw Error("请先填写目标 User 世界书名称");
+    const msg = await mirrorWorld(j, name);
+    worldStatus.textContent = msg;
+  });
+  ui.button(worldActions, "从该世界书读取备份恢复", async () => {
+    const name = worldInput.value.trim();
+    if (!name) throw Error("请先填写目标 User 世界书名称");
+    const backups = await worldBackup(j, name);
+    worldRestoreArea.replaceChildren();
+    if (!backups.length) {
+      worldRestoreArea.append(
+        E("small", "该世界书中未找到往事手账专属备份条目。", "sj-help"),
+      );
+      return;
+    }
+    for (const item of backups) {
+      const card = E("article", undefined, "sj-entry");
+      card.append(
+        E(
+          "p",
+          `${item.name || "手账备份"} · ${item.pack.records.length} 条记录`,
+        ),
+      );
+      ui.button(card, "追加恢复到当前手账", () =>
+        j.change((db) => M.importBook(db, item.pack), "从世界书恢复历史"),
+      );
+      worldRestoreArea.append(card);
+    }
+  });
+  const worldStatus = E("small", "", "sj-help");
+  const worldRestoreArea = E("div");
+  worldBox.append(worldActions, worldStatus, worldRestoreArea);
+  deliverySection.append(worldBox);
+
+  const syncModeUI = () => {
+    independentBox.hidden = modeSelect.value !== "independent";
+    worldBox.hidden = modeSelect.value !== "world";
+    modeHelp.textContent =
+      modeSelect.value === "independent"
+        ? "完整手账随当前聊天存档保存在酒馆服务器（不依赖浏览器缓存），由插件根据连接上下文自动控制记忆长度，并按下方深度插入。"
+        : modeSelect.value === "world"
+          ? "只管理本手账的专属条目，不改动世界书其他条目；深度和角色沿用酒馆世界书设置，完整来源档案仍保留在聊天存档中。"
+          : "只更新作者注释中的专属区域，保留你原有的注释文字；深度、角色和插入频率沿用酒馆作者注释。注意：该区域仅保存记忆文本，不能单独作为完整手账备份。";
+  };
+  modeSelect.onchange = syncModeUI;
+  syncModeUI();
+
+  ui.button(deliverySection, "保存并应用保存方式", () =>
     j.change(() => {
-      for (const [key, input] of Object.entries(more)) {
-        if (input.type === "checkbox") s[key] = input.checked;
-        else if (input.type === "number") {
-          const n = Number(input.value);
-          if (!Number.isSafeInteger(n) || n < 0) throw Error("请输入非负整数");
-          s[key] = n;
-        } else s[key] = input.value;
-      }
-      s.position = Number(position.value);
-      s.excludedSourceIds = excluded.value
-        .split(",")
-        .map((x) => x.trim())
-        .filter(Boolean)
-        .map((index) => {
-          const source = j.src.find((x) => String(x.index) === index);
-          if (!source) throw Error("排除楼层无效：" + index);
-          return source.id;
-        });
-      if (s.timeAnchor && !M.dateInfo(s.timeAnchor).value)
-        throw Error("日期锚点无效");
-      if (s.timePattern) new RegExp(s.timePattern);
-    }, "记忆与原文设置"),
+      if (modeSelect.value === "world" && !worldInput.value.trim())
+        throw Error("请填写目标 User 世界书名称");
+      const d = Number(depthInput.value);
+      if (!Number.isSafeInteger(d) || d < 0) throw Error("插入深度须为非负整数");
+      s.deliveryMode = modeSelect.value;
+      s.worldName = worldInput.value.trim();
+      s.inject = true;
+      s.injectMode = "slot";
+      s.position = chosenPosition;
+      s.depth = d;
+      s.role = Number(roleSelect.value);
+    }, "保存方式与插入深度"),
   );
-  const transfer = disclosure(p, "备份、导入与恢复");
-  ui.transfer(transfer);
-  const diagnostics = disclosure(p, "诊断与日志");
-  ui.diagnostics(diagnostics);
+  p.append(deliverySection);
+
+  // =========================================================================
+  // 4. 低频功能整体收起（文件备份导入导出 / 提取与日期排查 / 诊断与日志）
+  // =========================================================================
+  const transferBox = disclosure(p, "备份、导入与恢复（JSON 文件）");
+  ui.transfer(transferBox);
+
+  const troubleshoot = disclosure(p, "提取与日期排查（低频）");
+  troubleshoot.append(
+    E(
+      "small",
+      "正常情况下日期与记忆长度由插件自动处理；仅当特定预设格式无法识别或需调整辅助标签时使用。",
+      "sj-help",
+    ),
+  );
+  const windowField = ui.field(
+    troubleshoot,
+    "模型保留最近完整正文层数",
+    s.window ?? 5,
+    "number",
+  );
+  windowField.min = "0";
+  const timeAnchor = ui.field(
+    troubleshoot,
+    "剧情初始日期锚点（可选，YYYY / YYYY-MM / YYYY-MM-DD）",
+    s.timeAnchor ?? "",
+  );
+  const timeTag = ui.field(troubleshoot, "状态栏日期标签（可选）", s.timeTag ?? "");
+  const timePattern = ui.field(
+    troubleshoot,
+    "状态栏日期正则（可选）",
+    s.timePattern ?? "",
+  );
+  const keepTag = ui.field(
+    troubleshoot,
+    "正文保留标签（留空读取全文）",
+    s.keepTag ?? "",
+  );
+  const excludeTags = ui.field(
+    troubleshoot,
+    "排除辅助标签（逗号分隔）",
+    s.excludeTags ?? "think,thinking,options,ooc",
+  );
+  const tsRow = E("div", undefined, "sj-inline-row");
+  ui.button(tsRow, "保存排查规则", () =>
+    j.change(() => {
+      const w = Number(windowField.value);
+      if (!Number.isSafeInteger(w) || w < 0)
+        throw Error("保留完整正文层数须为非负整数");
+      if (timeAnchor.value.trim() && !M.dateInfo(timeAnchor.value.trim()).value)
+        throw Error("日期锚点格式无效");
+      if (timePattern.value.trim()) new RegExp(timePattern.value.trim());
+      s.window = w;
+      s.timeAnchor = timeAnchor.value.trim();
+      s.timeTag = timeTag.value.trim();
+      s.timePattern = timePattern.value.trim();
+      s.keepTag = keepTag.value.trim();
+      s.excludeTags = excludeTags.value.trim();
+    }, "排查规则设置"),
+  );
+  ui.button(tsRow, "选择排除楼层", () => ui.selectSources(troubleshoot));
+  troubleshoot.append(tsRow);
+
+  const diagBox = disclosure(p, "诊断与运行日志");
+  ui.diagnostics(diagBox);
 }

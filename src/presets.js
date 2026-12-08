@@ -1,4 +1,18 @@
-// Read native preset order and fish-noodle group metadata without editing either.
+// Read native SillyTavern preset order and fish-noodle group metadata without editing either.
+
+const FLOOR_RE = /摘要|楼层记忆|summary/i;
+const ARCHIVE_RE = /总结|归档|月度|年度|consolidat|long.?term/i;
+
+export function listAvailablePresets(ctx) {
+  const pm = ctx?.getPresetManager?.();
+  const names = pm?.getAllPresets?.();
+  const selected = pm?.getSelectedPresetName?.() ?? "";
+  return {
+    selected,
+    names: Array.isArray(names) ? names.filter(Boolean) : [],
+  };
+}
+
 export function presetEntries(preset, characterId = 100001) {
   const prompts = preset?.prompts ?? [];
   const orders = preset?.prompt_order ?? [];
@@ -17,6 +31,7 @@ export function presetEntries(preset, characterId = 100001) {
     if (!p || seen.has(p.identifier)) return [];
     seen.add(p.identifier);
     const group = groups.get(grouping?.prompts?.[p.identifier]?.groupId);
+    const roleKind = classifyPresetEntry(p);
     return [
       {
         ...p,
@@ -24,19 +39,108 @@ export function presetEntries(preset, characterId = 100001) {
         group: group?.name ?? "",
         groupId: group?.id ?? "",
         collapsed: !!group?.collapsed,
+        taskRole: roleKind,
       },
     ];
   });
 }
+
+export function classifyPresetEntry(entry) {
+  if (!entry || entry.marker) return "shared";
+  const name = String(entry.name ?? "");
+  const isFloor = FLOOR_RE.test(name);
+  const isArchive = ARCHIVE_RE.test(name);
+  if (isFloor && !isArchive) return "floor";
+  if (isArchive && !isFloor) return "archive";
+  return "shared";
+}
+
 export function detectPromptIds(entries, kind) {
-  const re =
-    kind === "floor"
-      ? /摘要|楼层记忆|summary/i
-      : /总结|归档|月度|年度|consolidat|long.?term/i;
+  const re = kind === "floor" ? FLOOR_RE : ARCHIVE_RE;
   return entries
     .filter((x) => !x.marker && re.test(x.name ?? ""))
     .map((x) => x.identifier);
 }
+
+export function defaultSelectedPromptIds(entries) {
+  return [
+    ...new Set([
+      ...detectPromptIds(entries, "floor"),
+      ...detectPromptIds(entries, "archive"),
+    ]),
+  ];
+}
+
+export function enabledPresetIds(settings, entries = []) {
+  if (Array.isArray(settings?.selectedPromptIds)) {
+    return new Set(settings.selectedPromptIds);
+  }
+  const merged = [
+    ...(settings?.promptIds ?? []),
+    ...(settings?.archivePromptIds ?? []),
+  ];
+  if (merged.length) return new Set(merged);
+  return new Set(defaultSelectedPromptIds(entries));
+}
+
+export function selectPromptIdsForKind(settings, entries, kind) {
+  const isFloor = kind === "floor";
+  if (Array.isArray(settings?.selectedPromptIds) && settings.selectedPromptIds.length) {
+    const selected = new Set(settings.selectedPromptIds);
+    const byOrder = entries.filter((e) => selected.has(e.identifier));
+    // Shared entries apply to both tasks; floor-only and archive-only entries are mutually exclusive.
+    const matched = byOrder.filter((e) => {
+      const role = e.taskRole ?? classifyPresetEntry(e);
+      if (role === "shared") return true;
+      return isFloor ? role === "floor" : role === "archive";
+    });
+    return matched.map((e) => e.identifier);
+  }
+  return isFloor ? (settings?.promptIds ?? []) : (settings?.archivePromptIds ?? []);
+}
+
+export function presetGroups(entries, enabledSet) {
+  const enabled = enabledSet instanceof Set ? enabledSet : new Set(enabledSet ?? []);
+  const segments = [];
+  let current = null;
+  for (const item of entries) {
+    const key = item.groupId || "ungrouped";
+    if (!current || current.key !== key) {
+      current = {
+        key,
+        id: item.groupId || "",
+        name: item.group || "未分组条目",
+        collapsed: !!item.collapsed,
+        items: [],
+      };
+      segments.push(current);
+    }
+    current.items.push({
+      ...item,
+      selected: enabled.has(item.identifier),
+    });
+  }
+  for (const seg of segments) {
+    const selectable = seg.items.filter((x) => !x.marker);
+    seg.allEnabled =
+      selectable.length > 0 && selectable.every((x) => x.selected);
+    seg.someEnabled = selectable.some((x) => x.selected);
+  }
+  return segments;
+}
+
+export function togglePresetGroup(enabledIds, entries, groupKey, enabled) {
+  const next = new Set(enabledIds ?? []);
+  for (const item of entries) {
+    if (item.marker) continue;
+    const key = item.groupId || "ungrouped";
+    if (key !== groupKey && item.groupId !== groupKey) continue;
+    if (enabled) next.add(item.identifier);
+    else next.delete(item.identifier);
+  }
+  return [...next];
+}
+
 export function inferRule(entries, sources = []) {
   const relevant = entries.filter((x) =>
     /摘要|summary/i.test((x.name ?? "") + " " + x.content),
@@ -96,6 +200,7 @@ export function inferRule(entries, sources = []) {
   const { score, ...rule } = ranked[0];
   return rule;
 }
+
 export function promptText(settings, entries, kind, substitute = (x) => x) {
   const key =
     kind === "floor"
@@ -107,7 +212,7 @@ export function promptText(settings, entries, kind, substitute = (x) => x) {
     return substitute(settings.promptOverrides[kind]);
   if (settings.promptMode === "builtin" || settings.promptMode === "custom")
     return substitute(settings[key]);
-  const ids = kind === "floor" ? settings.promptIds : settings.archivePromptIds;
+  const ids = selectPromptIdsForKind(settings, entries, kind);
   if (!ids?.length)
     throw Error(
       kind === "floor"

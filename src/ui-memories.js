@@ -2,7 +2,7 @@ import * as M from "./model.js";
 import { formatDateLabel } from "./time.js";
 import { memoryRows } from "./reading.js";
 import { bindLongPress } from "./ui-gestures.js";
-import { E } from "./ui-dom.js";
+import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
 
 const PAGE_SIZE = 60;
 
@@ -43,14 +43,24 @@ export function renderMemoryRows(ui, parent, rows) {
 
 export function renderMemories(ui, parent) {
   const rows = memoryRows(ui.j.db);
+  const activeRows = rows.filter((x) => !x.value?.imported);
+  const importedRows = rows.filter((x) => !!x.value?.imported);
+
   const head = E("div", undefined, "sj-section-head");
   head.append(
     E("h2", "最近的故事"),
-    E("small", rows.length ? `共 ${rows.length} 段记忆，按从近到远排列` : ""),
+    E(
+      "small",
+      activeRows.length
+        ? `当前存档 ${activeRows.length} 段记忆，按从近到远排列`
+        : importedRows.length
+          ? `当前存档暂无新摘要 · 下方含 ${importedRows.length} 段往期历史记忆`
+          : "",
+    ),
   );
   parent.append(head);
-  if (rows.length) {
-    renderMemoryRows(ui, parent, rows);
+  if (activeRows.length) {
+    renderMemoryRows(ui, parent, activeRows);
   } else {
     parent.append(
       E(
@@ -65,6 +75,41 @@ export function renderMemories(ui, parent) {
       });
       btn.className = "sj-btn-accent";
     }
+  }
+
+  // Dedicated isolated section for imported history memories (#12)
+  if (importedRows.length) {
+    const groups = new Map();
+    for (const item of importedRows) {
+      const key = item.value.historyId || "default-history";
+      if (!groups.has(key)) {
+        groups.set(key, {
+          label: item.value.historyLabel || "往期历史记忆",
+          items: [],
+        });
+      }
+      groups.get(key).items.push(item);
+    }
+    const histSection = E("section", undefined, "sj-history-imported");
+    histSection.append(
+      E("h2", `往期历史记忆（${importedRows.length} 段 · 已隔离，不参与当前聊天待摘要）`),
+      E(
+        "small",
+        "导入的历史档案保留原时间线与楼层编号，与当前聊天待整理队列完全隔离。",
+        "sj-help",
+      ),
+    );
+    for (const [gid, group] of groups.entries()) {
+      const box = disclosure(
+        histSection,
+        `${group.label}（${group.items.length} 段）`,
+        groups.size === 1 && importedRows.length <= 20,
+        "sj-history-group",
+        `history:${gid}`,
+      );
+      renderMemoryRows(ui, box, group.items);
+    }
+    parent.append(histSection);
   }
 }
 
@@ -109,7 +154,10 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
   if (!a) return;
   const card = E("article", undefined, "sj-archive");
   card.dataset.recordId = a.id;
-  const label = formatDateLabel(a.period);
+  card.dataset.sjRecordId = a.id;
+  const label = a.kind === "range"
+    ? a.label || (a.rangeStart != null && a.rangeEnd != null ? `第 ${a.rangeStart}–${a.rangeEnd} 楼范围总结` : "范围总结")
+    : formatDateLabel(a.period);
   card.append(
     E("h3", label),
     E(
@@ -134,13 +182,14 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
 export function renderRecordCard(ui, parent, r) {
   const card = E("article", undefined, "sj-entry");
   card.dataset.recordId = r.id;
+  card.dataset.sjRecordId = r.id;
   if (!ui.isReadonly() && !r.imported) ui.selection.attach(card, r.sourceId);
 
   const dateText = r.date?.value
     ? formatDateLabel(r.date)
     : r.structured?.time || "日期待确认";
   const floorBadge = r.imported
-    ? "往期历史"
+    ? `往期历史${r.originalIndex != null ? ` · 原第 ${r.originalIndex} 楼` : ""}`
     : r.isOpening || r.index === 0
       ? "开场白 · 第 0 楼"
       : Array.isArray(r.floorRange) && r.floorRange[0] !== r.floorRange[1]
@@ -216,41 +265,26 @@ export function renderRecordCard(ui, parent, r) {
         }
       });
       redraftBtn.disabled = ui.j.busy || ui.j.isPluginDisabled?.();
-      const delBtn = ui.button(card, "删除摘要", () => {
-        ui.confirmDeleteKey = "record:" + r.id;
-        ui.render();
-      });
-      delBtn.className = "sj-btn-danger";
+      const delBtn = inlineConfirmButton(
+        ui,
+        card,
+        "删除摘要",
+        "再次点击确认删摘",
+        async () => {
+          await ui.j.deleteRecord(r.id);
+          ui.floorDrafts.delete(r.id);
+          card.remove();
+        },
+        {
+          title: "仅移除插件侧已保存摘要并恢复该回合为待整理，绝不触碰酒馆原始聊天楼层",
+        },
+      );
       delBtn.disabled = ui.j.busy;
     }
     ui.button(card, "关联事件", () => renderEventEditor(ui, card, r));
     ui.button(card, "加入重要日期", () => ui.seedImportant(r));
   } else {
     ui.button(card, "原文来源", () => renderSourceReader(ui, card, r));
-  }
-
-  // Persistent inline two-step delete confirmation (never touches SillyTavern raw messages!)
-  if (!ui.isReadonly() && ui.confirmDeleteKey === "record:" + r.id) {
-    const confirmBox = E("section", undefined, "sj-confirm-box");
-    confirmBox.append(
-      E(
-        "p",
-        "确认删除这条摘要？仅移除插件侧已保存的摘要记录并将对应回合重新标回未摘要，绝不触碰或删除酒馆原始聊天楼层。",
-      ),
-    );
-    const cRow = E("div", undefined, "sj-inline-row");
-    const okBtn = ui.button(cRow, "确认删除摘要", async () => {
-      await ui.j.deleteRecord(r.id);
-      ui.floorDrafts.delete(r.id);
-      ui.confirmDeleteKey = "";
-    });
-    okBtn.className = "sj-btn-danger";
-    ui.button(cRow, "取消", () => {
-      ui.confirmDeleteKey = "";
-      ui.render();
-    });
-    confirmBox.append(cRow);
-    card.append(confirmBox);
   }
 
   // Persistent re-summarize draft box (survives re-renders cleanly!)

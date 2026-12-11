@@ -28,9 +28,17 @@ const PLACEHOLDER_VALUE_RE =
   /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|未明确|未说明|未提供|待确认|待定|时间待定|时间待确认|日期待定|日期待确认|地点未知|地点未提及|人物未提及|不详|—+|-+|空)$/i;
 
 export function stripThinkAndReasoning(text) {
-  return String(text ?? "")
-    .replace(/<(?:think|thinking|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thinking|reasoning)\s*>/gi, "")
-    .trim();
+  const input = String(text ?? "");
+  const tags = /<\/?(think|thinking|reasoning|milktea)\b[^>]*>/gi;
+  let depth = 0, cursor = 0, out = "";
+  for (const match of input.matchAll(tags)) {
+    if (!depth) out += input.slice(cursor, match.index);
+    if (/^<\//.test(match[0])) depth = Math.max(0, depth - 1);
+    else if (!/\/\s*>$/.test(match[0])) depth++;
+    cursor = match.index + match[0].length;
+  }
+  if (!depth) out += input.slice(cursor);
+  return out.replace(/<(?:think|thinking|reasoning|milktea)\b[^>]*$/gi, "").trim();
 }
 
 export function stripNestedTags(text) {
@@ -233,7 +241,7 @@ export function tolerantParseJson(raw) {
 }
 
 function sanitizeStructuredField(value) {
-  const clean = String(value ?? "")
+  const clean = stripThinkAndReasoning(value)
     .replace(/\*\*|__|`/g, "")
     .trim();
   if (!clean || PLACEHOLDER_VALUE_RE.test(clean)) return "";
@@ -439,6 +447,7 @@ export const defaults = {
   autoHide: true,
   autoExtract: true,
   pluginDisabled: false,
+  taskRetention: 20,
   summaryMode: "extract",
   deliveryMode: "independent",
   apiMode: "follow",
@@ -484,7 +493,7 @@ export const defaults = {
 export function fresh(owner) {
   return {
     schema: 1,
-    formatVersion: "1.3",
+    formatVersion: "1.4",
     bookId: uid(),
     owner,
     revision: 0,
@@ -504,6 +513,8 @@ export function fresh(owner) {
     branchAlert: null,
     records: [],
     archives: [],
+    archiveDrafts: [],
+    exportSnapshots: [],
     events: [],
     anniversaries: [],
     tombstones: [],
@@ -517,7 +528,7 @@ export function fresh(owner) {
 
 export function migrateDb(db) {
   if (!db || typeof db !== "object") return db;
-  db.formatVersion = "1.3";
+  db.formatVersion = "1.4";
   db.activeBranchId = db.activeBranchId || DEFAULT_BRANCH_ID;
   if (!Array.isArray(db.branches) || !db.branches.length) {
     db.branches = [
@@ -545,6 +556,7 @@ export function migrateDb(db) {
     });
   }
   db.branchAlert ??= null;
+  sanitizeMemories(db);
   for (const r of db.records ?? []) {
     if (!r) continue;
     r.branchId ??= db.activeBranchId;
@@ -574,6 +586,23 @@ export function migrateDb(db) {
   return db;
 }
 export const fingerprint = digest;
+export function sanitizeMemories(db) {
+  const sanitize = (item) => {
+    if (!item) return;
+    if (typeof item.text === "string") item.text = stripThinkAndReasoning(item.text);
+    if (typeof item.rawOutput === "string") item.rawOutput = stripThinkAndReasoning(item.rawOutput);
+    if (item.structured) {
+      item.structured.time = sanitizeStructuredField(item.structured.time);
+      item.structured.location = sanitizeStructuredField(item.structured.location);
+      item.structured.people = sanitizePeopleList(item.structured.people);
+    }
+  };
+  for (const collection of [db.records, db.archives, db.archiveDrafts, db.events]) for (const item of collection ?? []) sanitize(item);
+  for (const task of db.tasks ?? []) {
+    if (typeof task.raw === "string") task.raw = stripThinkAndReasoning(task.raw);
+    for (const item of [...(task.details ?? []), ...(task.drafts ?? [])]) sanitize(item);
+  }
+}
 const sourceHashCache = new WeakMap(),
   sourceIdentityCache = new WeakMap();
 export function hiddenOwner(message) {
@@ -770,7 +799,7 @@ function stripNoiseAndExcludeTags(text, excludeList) {
 }
 
 export function clean(raw, s = defaults) {
-  let t = String(raw ?? "");
+  let t = stripThinkAndReasoning(raw);
   const excludeList = parseTagList(
     s?.excludeTags ?? defaults.excludeTags,
   );
@@ -1029,7 +1058,7 @@ export function findTurnRecord(db, turn, branchId = activeBranchId(db)) {
       r.sourceId === turn.primary.id &&
       (r.contentVersion === version ||
         r.hash === version ||
-        r.hash === turn.primary.hash),
+        (!String(r.contentVersion ?? r.hash).includes("+") && r.hash === turn.primary.hash)),
   );
   if (direct) return direct;
   // Backward compatibility: legacy v1.1 single-floor records covering every floor in this turn
@@ -1163,6 +1192,7 @@ function refreshBranchSignature(db, src) {
 
 export function forkMemoryBranch(db, src = [], options = {}) {
   migrateDb(db);
+  repairTurnProvenance(db, src);
   const prevBranchId = activeBranchId(db);
   const state = detectTimelineState(db, src);
   const newBranchId = "branch-" + uid();
@@ -1206,6 +1236,8 @@ export function forkMemoryBranch(db, src = [], options = {}) {
       branchId: newBranchId,
       hash: ver,
       contentVersion: ver,
+      sourceIds: [...(r.sourceIds?.length ? r.sourceIds : [s.id])],
+      primaryHash: r.primaryHash ?? s.hash,
       compositeKey: makeCompositeKey(s.id, ver, newBranchId),
       inheritedFrom: r.id,
       valid: true,
@@ -1292,6 +1324,8 @@ export function slidingWindowState(db, src = []) {
 }
 
 export function reconcile(db, src) {
+  sanitizeMemories(db);
+  repairTurnProvenance(db, src);
   const branchId = activeBranchId(db);
   const by = new Map(src.map((x) => [x.id, x]));
   const excludedSet = new Set(db.settings.excludedSourceIds ?? []);
@@ -1323,11 +1357,11 @@ export function reconcile(db, src) {
   const valid = new Map(
     db.records.filter((r) => r.valid).map((r) => [r.id, r]),
   );
-  for (const a of db.archives) {
+  for (const a of [...db.archives, ...(db.archiveDrafts ?? [])]) {
     const arcBranch = a.branchId ?? DEFAULT_BRANCH_ID;
     a.branchId = arcBranch;
     a.valid =
-      arcBranch === branchId &&
+      (a.imported || arcBranch === branchId) &&
       a.sources.length > 0 &&
       a.sources.every(
         (x) =>
@@ -1337,12 +1371,12 @@ export function reconcile(db, src) {
   }
   for (const a of db.archives)
     a.needsUpdate =
-      (a.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+      !a.imported && a.kind !== "range" && (a.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
       db.records.some(
         (r) =>
           r.valid &&
           !r.retired &&
-          r.date.value.startsWith(a.period) &&
+          r.date.value.startsWith(a.period ?? "\u0000") &&
           !a.sources.some((s) => s.id === r.id),
       );
   for (const e of db.events)
@@ -1379,6 +1413,19 @@ export function reconcile(db, src) {
     refreshBranchSignature(db, src);
   }
   return db;
+}
+function repairTurnProvenance(db, src) {
+  const turns = new Map(buildRpTurns(db, src).map((t) => [t.sourceId, t]));
+  for (const record of db.records ?? []) {
+    if (record.imported || (record.branchId ?? DEFAULT_BRANCH_ID) !== activeBranchId(db)) continue;
+    const turn = turns.get(record.sourceId);
+    if (!turn) continue;
+    const expected = record.contentVersion ?? record.hash;
+    if (turn.contentVersion === expected) {
+      if (!record.sourceIds?.length || (record.sourceIds.length === 1 && String(expected).includes("+"))) record.sourceIds = [...turn.sourceIds];
+      record.primaryHash ??= turn.primaryHash;
+    } else if (turn.primaryHash === expected) record.primaryHash ??= turn.primaryHash;
+  }
 }
 export function active(db, src) {
   reconcile(db, src);
@@ -1422,7 +1469,8 @@ export function upsert(db, sOrTurn, text, extra = {}) {
   const parsed = parseStructuredSummary(
     extra.structured ? { ...extra.structured, text } : text,
   );
-  const cleanText = parsed.text || String(text ?? "").trim();
+  const cleanText = stripThinkAndReasoning(parsed.text || text);
+  if (!cleanText) throw Error("没有完整可用摘要");
   const previous = db.records
     .filter(
       (r) =>
@@ -1535,6 +1583,7 @@ export function upsert(db, sOrTurn, text, extra = {}) {
     createdAt: old?.createdAt ?? Date.now(),
     updatedAt: Date.now(),
     ...extra,
+    text: cleanText,
     sourceIds,
     floorRange,
     branchId,
@@ -1558,32 +1607,7 @@ export function upsert(db, sOrTurn, text, extra = {}) {
   return r;
 }
 export function pending(db, src, start = 0, end = src.length - 1) {
-  const branchId = activeBranchId(db);
-  return src.filter(
-    (s) =>
-      s.index >= start &&
-      s.index <= end &&
-      !s.isTrueSystem &&
-      !isManualSummaryFloor(s) &&
-      !(db.settings.excludedSourceIds
-        ? db.settings.excludedSourceIds.includes(s.id)
-        : db.settings.excluded.includes(s.index)) &&
-      !db.tombstones.some(
-        (t) =>
-          t.sourceId === s.id &&
-          t.hash === s.hash &&
-          (!t.branchId || t.branchId === branchId),
-      ) &&
-      !db.records.some(
-        (r) =>
-          !r.imported &&
-          (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
-          r.valid &&
-          ((r.sourceId === s.id &&
-            (r.hash === s.hash || r.primaryHash === s.hash)) ||
-            (Array.isArray(r.sourceIds) && r.sourceIds.includes(s.id))),
-      ),
-  );
+  return pendingTurns(db, src, start, end);
 }
 export function validateBatch(raw, targets) {
   const cleaned = stripThinkAndReasoning(raw)
@@ -1891,12 +1915,14 @@ export function retire(db, plan) {
   }
 }
 export function exportBook(db) {
-  const records = db.records.filter((r) => r.valid && !r.retired);
-  const archives = db.archives.filter((a) => a.valid),
-    events = db.events.filter((e) => e.valid),
-    anniversaries = db.anniversaries.filter((a) => a.valid);
+  const safe = (r) => ({ ...clone(r), text: stripThinkAndReasoning(r.text) });
+  const records = db.records.filter((r) => r.valid && !r.retired).map(safe);
+  const archives = db.archives.filter((a) => a.valid).map(safe),
+    events = db.events.filter((e) => e.valid).map(safe),
+    anniversaries = db.anniversaries.filter((a) => a.valid).map(clone);
   const referenced = new Set([
     ...archives.flatMap((a) => a.sources.map((s) => s.id)),
+    ...(db.archiveDrafts ?? []).flatMap((a) => a.sources.map((s) => s.id)),
     ...events.flatMap((e) => e.sources),
     ...anniversaries.flatMap((a) => a.sources ?? []),
   ]);
@@ -1908,7 +1934,7 @@ export function exportBook(db) {
       hash: r.hash,
       index: r.index,
       revision: r.revision,
-      date: r.date,
+      date: clone(r.date),
       origin: r.origin,
     }));
   return {
@@ -1918,6 +1944,7 @@ export function exportBook(db) {
     records,
     provenance,
     archives,
+    archiveDrafts: (db.archiveDrafts ?? []).filter((a) => a.valid).map(safe),
     events,
     anniversaries,
   };
@@ -1927,7 +1954,7 @@ export function importBook(db, p) {
   const copy = clone(db);
   const counts = mergeBook(copy, p, uid);
   checkpoint(db, "导入");
-  for (const key of ["records", "archives", "events", "anniversaries"])
+  for (const key of ["records", "archives", "archiveDrafts", "events", "anniversaries"])
     db[key] = copy[key];
   return counts;
 }
@@ -1955,6 +1982,9 @@ export function health(db, src) {
 // Select representations as one coverage chain. Coverage is committed only after a
 // representation fits the budget, so a rejected year falls back to month/floor.
 export async function chooseLayers(db, src, count, available = null) {
+  if (db.settings.pluginDisabled || db.settings.summaryMode === "disabled") {
+    return { text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], emptyReason: "插件或上下文注入已停用" };
+  }
   const rs = active(db, src);
   const win = slidingWindowState(db, src);
   const recent = new Set([
@@ -1990,20 +2020,20 @@ export async function chooseLayers(db, src, count, available = null) {
     .filter(
       (a) =>
         a.valid &&
-        (a.period.length === 4
+        (a.period?.length === 4
           ? db.settings.injectYears !== false
           : db.settings.injectMonths !== false) &&
         a.sources.length &&
         a.sources.every((x) => eligibleIds.has(x.id)) &&
-        (!now ||
+        (a.kind === "range" || !now ||
           monthNumber(now) - monthNumber(a.period) >=
-            (a.period.length === 4
+            (a.period?.length === 4
               ? db.settings.yearAge
               : db.settings.monthAge)),
     )
     .sort(
       (a, b) =>
-        a.period.length - b.period.length || b.period.localeCompare(a.period),
+        (a.period?.length ?? 0) - (b.period?.length ?? 0) || String(b.period ?? "").localeCompare(String(a.period ?? "")),
     );
   const events = db.events.filter(
     (e) =>
@@ -2041,7 +2071,9 @@ export async function chooseLayers(db, src, count, available = null) {
       omitted.push({ id: r.id, reason: "已包含同一事件正文" });
       continue;
     }
-    const line = `${r.date?.conflict || r.date?.anchorInvalid ? "时间待核对" : (r.date?.value ?? r.period ?? "")} ${r.text}\n`;
+    const body = stripThinkAndReasoning(r.text);
+    if (!body) continue;
+    const line = `${r.date?.conflict || r.date?.anchorInvalid ? "时间待核对" : (r.date?.value ?? r.period ?? r.label ?? "")} ${body}\n`;
     const n = await count(text + line);
     if (n > db.settings.budget) {
       omitted.push({ id: r.id, reason: "预算不足，下级记录仍可候选" });
@@ -2071,6 +2103,9 @@ export async function chooseLayers(db, src, count, available = null) {
     }
   return {
     text,
+    emptyReason: text ? "" : !rs.length ? "没有有效摘要" : !eligible.length
+      ? (rs.every((r) => recent.has(r.sourceId)) ? `所有已归档摘要均在最近 ${db.settings.window} 回合窗口内` : "本次请求没有可承接的摘要来源")
+      : omitted.some((x) => /预算/.test(x.reason)) ? "记忆预算不足" : "没有可用的记忆文本",
     tokens,
     chosen,
     omitted,

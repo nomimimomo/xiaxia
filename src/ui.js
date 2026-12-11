@@ -6,7 +6,8 @@ import { importantCandidates, importantWords } from "./important-dates.js";
 import { bindPanelViewport } from "./viewport.js";
 import { taskView } from "./task-view.js";
 import { configuration } from "./configuration.js";
-import { E, copyTextWithFallback, downloadJson } from "./ui-dom.js";
+import { E, copyTextWithFallback, downloadJson, disclosure } from "./ui-dom.js";
+import { exportPrecheck, completeExport, importConflicts } from "./transfer.js";
 import { renderShelf } from "./ui-shelf.js";
 import {
   renderMemories,
@@ -46,6 +47,16 @@ export class JournalUI {
     this.rangeStateKey = "";
     this.rangeStartInput = "";
     this.rangeEndInput = "";
+    this.exportPrecheckData = null;
+    this.exportStatusText = "";
+    this.turnFilter = "all";
+    this.turnPage = 1;
+    this.turnRangeMode = "floor";
+    this.turnRangeFrom = "";
+    this.turnRangeTo = "";
+    this._savedScrollTop = 0;
+    this._savedView = "";
+    this._savedDisclosures = new Set();
     this.root = E("dialog", undefined, "sj-book");
     this.root.id = "sj-journal";
     document.body.append(this.root);
@@ -391,34 +402,140 @@ export class JournalUI {
     p.append(
       E(
         "p",
-        "导出包含当前有效的摘要、总结、事件与重要日期，不包含密钥和临时任务缓存。导入以往期历史追加，不覆盖现有记录。",
+        "导出前将先检查未摘要回合与待更新阶段总结，经你确认后再导出或按快照分批补全（支持断点续传）。导入默认作为「往期历史记忆」隔离存放，不进入当前聊天待摘要队列。",
         "sj-help",
       ),
     );
+    const j = this.j;
     const exportRow = E("div", undefined, "sj-inline-row");
-    this.button(exportRow, "导出当前有效手账", () =>
-      this.download("story-journal.json", M.exportBook(this.j.db)),
+    const precheckBtn = this.button(exportRow, "导出前检查与导出", async () => {
+      await j.refresh();
+      this.exportPrecheckData = exportPrecheck(j);
+      this.exportStatusText = "";
+      this.render();
+    });
+    precheckBtn.className = "sj-btn-accent";
+    this.button(exportRow, "直接导出已有手账", () =>
+      this.download("story-journal.json", M.exportBook(j.db)),
     );
     p.append(exportRow);
-    const file = this.field(p, "选择手账 JSON 文件", "", "file");
+
+    if (this.exportPrecheckData) {
+      const pre = this.exportPrecheckData;
+      const box = E("section", undefined, "sj-precheck-card");
+      box.append(
+        E("h3", "导出预检查结果"),
+        E("p", pre.summaryText),
+        E(
+          "small",
+          `当前有效摘要：${pre.totalValidRecords} 条 · 待补摘要回合：${pre.pendingTurns.length} · 待更新阶段：${pre.stalePeriods.length} · 最少预计 API 调用：${pre.estimatedCalls} 次`,
+          "sj-help",
+        ),
+      );
+      const actRow = E("div", undefined, "sj-inline-row");
+      this.button(actRow, "不补全，直接导出当前已有", () => {
+        this.download("story-journal.json", M.exportBook(j.db));
+        this.exportStatusText = "✓ 已导出当前已有有效手账（未发起 API 调用）。";
+        this.exportPrecheckData = null;
+        this.render();
+      });
+      if (pre.pendingTurns.length || pre.stalePeriods.length) {
+        const compBtn = this.button(actRow, "确认按快照分批补全并导出", async () => {
+          const res = await completeExport(j, { precheck: pre });
+          if (res.status === "done" && res.pack) {
+            this.download("story-journal.json", res.pack);
+            this.exportStatusText = `✓ 已按快照补全并导出手账${res.draftIds?.length ? `（另有 ${res.draftIds.length} 份阶段总结草稿保留在「整理」待审阅）` : ""}。`;
+            this.exportPrecheckData = null;
+          } else {
+            this.exportStatusText = `导出补全已暂停（快照 ${res.snapshotId}），可随时点击下方续传继续，不重复消耗额度。`;
+          }
+          this.render();
+        });
+        compBtn.className = "sj-btn-accent";
+        compBtn.disabled = j.busy || !j.isPluginEnabled?.();
+      }
+      this.button(actRow, "关闭检查", () => {
+        this.exportPrecheckData = null;
+        this.render();
+      });
+      box.append(actRow);
+      p.append(box);
+    }
+
+    // Resumable unfinished export snapshots
+    const snapshots = (j.db?.exportSnapshots ?? []).filter(
+      (x) => x && x.status !== "done",
+    );
+    if (snapshots.length) {
+      const snapBox = E("section", undefined, "sj-precheck-card");
+      snapBox.append(E("h3", "未完成的导出补全快照（支持断点续传）"));
+      for (const snap of snapshots.slice(-3).reverse()) {
+        const row = E("div", undefined, "sj-date-row");
+        row.append(
+          E(
+            "span",
+            `快照 ${snap.id.slice(0, 8)} · 状态：${snap.status} · 目标 ${snap.targets?.length ?? 0} 回合 / 阶段 ${snap.donePeriods?.length ?? 0}/${snap.periods?.length ?? 0}`,
+          ),
+        );
+        const resumeBtn = this.button(row, "继续补全并导出", async () => {
+          const res = await completeExport(j, { snapshotId: snap.id });
+          if (res.status === "done" && res.pack) {
+            this.download("story-journal.json", res.pack);
+            this.exportStatusText = "✓ 已从断点完成快照补全并导出。";
+          } else {
+            this.exportStatusText = `快照 ${res.snapshotId} 已暂停，可稍后继续。`;
+          }
+          this.render();
+        });
+        resumeBtn.className = "sj-btn-accent";
+        resumeBtn.disabled = j.busy || !j.isPluginEnabled?.();
+        snapBox.append(row);
+      }
+      p.append(snapBox);
+    }
+
+    if (this.exportStatusText) {
+      p.append(E("small", this.exportStatusText, "sj-save-ok"));
+    }
+
+    const file = this.field(p, "选择手账 JSON 文件（导入为往期历史记忆）", "", "file");
     file.accept = ".json";
     this.button(p, "核验导入文件", async () => {
       const f = file.files?.[0];
       if (!f) throw Error("请先选择要导入的 JSON 文件");
       if (f.size > 20_000_000) throw Error("文件超过 20MB");
-      const pack = JSON.parse(await f.text()),
-        test = M.clone(this.j.db);
-      M.importBook(test, pack);
-      const d = E("section");
+      const pack = JSON.parse(await f.text());
+      const conflicts = importConflicts(j.db, pack);
+      if (conflicts.length) {
+        const cBox = E("section", undefined, "sj-conflict-list");
+        cBox.append(
+          E("h3", `检测到 ${conflicts.length} 处历史记录冲突（已中止，未写入任何数据）`),
+        );
+        for (const item of conflicts.slice(0, 20)) {
+          cBox.append(
+            E(
+              "small",
+              `[${item.collection}] 来源 ${item.origin} · 冲突字段：${(item.fields ?? []).join("、")}`,
+              "sj-help",
+            ),
+          );
+        }
+        p.append(cBox);
+        return;
+      }
+      const test = M.clone(j.db);
+      const counts = M.importBook(test, pack);
+      const d = E("section", undefined, "sj-precheck-card");
       d.append(
         E(
           "p",
-          `核验通过：${pack.records.length} 条往期记录，追加后共 ${test.records.length} 条。`,
+          `核验通过（0 冲突）：将隔离导入 ${counts.records} 条往期摘要、${counts.archives} 份阶段总结、${counts.events} 条事件与 ${counts.anniversaries} 个重要日期至「往期历史记忆」，绝不进入新聊天待摘要队列。`,
         ),
       );
-      this.button(d, "确认追加导入", () =>
-        this.j.change((db) => M.importBook(db, pack), "导入历史"),
+      const okBtn = this.button(d, "确认隔离导入", () =>
+        j.change((db) => M.importBook(db, pack), "隔离导入往期历史记忆"),
       );
+      okBtn.className = "sj-btn-accent";
       p.append(d);
     });
   }
@@ -441,6 +558,45 @@ export class JournalUI {
     this.button(bar, "更新注入预览", () => this.j.inject());
     p.append(bar);
 
+    // Read-only hidden floor ownership inspection (#1)
+    if (typeof this.j.hiddenOwnership === "function") {
+      const items = this.j.hiddenOwnership();
+      const ownedCount = items.filter((x) => x.owner === "storyJournalHidden").length;
+      const extCount = items.filter((x) => x.owner === "external").length;
+      const ownBox = disclosure(
+        p,
+        `楼层隐藏归属排查（只读 · 手账负责 ${ownedCount} / 非手账隐藏 ${extCount}）`,
+        false,
+        "sj-ownership-list",
+        "diag:hidden-ownership",
+      );
+      ownBox.append(
+        E(
+          "small",
+          "仅展示隐藏归属与状态（绝不修改原楼层）：带 storyJournalHidden 标记的楼层由手账管理，其余非手账隐藏（如酒馆或其他插件的 [system] 楼层）手账绝不触碰。",
+          "sj-help",
+        ),
+      );
+      const hiddenRows = items.filter((x) => x.hidden);
+      if (!hiddenRows.length) {
+        ownBox.append(E("small", "当前聊天没有处于隐藏状态的楼层。", "sj-help"));
+      } else {
+        for (const row of hiddenRows.slice(0, 60)) {
+          const badge =
+            row.owner === "storyJournalHidden"
+              ? "手账负责隐藏"
+              : "非手账隐藏（酒馆/其他扩展）";
+          ownBox.append(
+            E(
+              "small",
+              `第 ${row.index} 楼${row.userinput ? "（userinput）" : ""} · ${badge}${row.archived ? " · 已归档" : ""}`,
+              "sj-help",
+            ),
+          );
+        }
+      }
+    }
+
     p.append(
       E("h3", "最近保存读回状态"),
       E(
@@ -452,6 +608,9 @@ export class JournalUI {
         ),
       ),
       E("h3", "最近上下文选材预览"),
+      ...(this.j.preview?.emptyReason
+        ? [E("small", `当前未注入原因：${this.j.preview.emptyReason}`, "sj-save-ok")]
+        : []),
       E(
         "pre",
         JSON.stringify(
@@ -497,6 +656,23 @@ export class JournalUI {
   render() {
     for (const obs of this.observers) obs.disconnect();
     this.observers = [];
+    const r = this.root;
+    const prevMain = r.querySelector?.("main");
+    const sameContext =
+      this.renderBook === this.j.db?.bookId &&
+      this.renderEpoch === this.j.epoch &&
+      this._savedView === this.view;
+    if (sameContext && prevMain) {
+      this._savedScrollTop = prevMain.scrollTop || 0;
+      const openKeys = new Set();
+      r.querySelectorAll?.("details[data-sj-disclosure-key]").forEach?.((d) => {
+        if (d.open) openKeys.add(d.dataset.sjDisclosureKey);
+      });
+      this._savedDisclosures = openKeys;
+    } else {
+      this._savedScrollTop = 0;
+      this._savedDisclosures = new Set();
+    }
     if (
       this.renderBook !== this.j.db?.bookId ||
       this.renderEpoch !== this.j.epoch
@@ -507,12 +683,15 @@ export class JournalUI {
       this.openTaskDetails.clear();
       this.confirmDeleteKey = "";
       this.rangeStateKey = "";
+      this.exportPrecheckData = null;
+      this.exportStatusText = "";
+      this.turnPage = 1;
       this.renderBook = this.j.db?.bookId;
       this.renderEpoch = this.j.epoch;
     }
+    this._savedView = this.view;
     const db = this.j.db;
     if (!db) return;
-    const r = this.root;
     r.dataset.view = this.view;
     r.replaceChildren();
 
@@ -609,14 +788,14 @@ export class JournalUI {
       r.append(alertBox);
     }
 
-    if (this.view !== "shelf" && !this.isReadonly() && this.j.isPluginDisabled?.()) {
+    if (this.view !== "shelf" && !this.isReadonly() && !(this.j.isPluginEnabled?.() ?? !this.j.isPluginDisabled?.())) {
       const disabledBanner = E(
         "aside",
-        "当前已启用「不启用插件」：已暂停自动摘要、手动总结、状态拦截与上下文注入，原始聊天与角色数据完全只读。",
+        "当前已停用往事手账：已暂停自动摘要、手动总结、状态拦截与上下文注入，原始聊天与角色数据完全只读。",
         "sj-disabled-banner",
       );
-      const enableBtn = this.button(disabledBanner, "重新启用插件", () =>
-        this.j.setPluginDisabled(false),
+      const enableBtn = this.button(disabledBanner, "启用往事手账", () =>
+        this.j.setPluginEnabled ? this.j.setPluginEnabled(true) : this.j.setPluginDisabled(false),
       );
       enableBtn.className = "sj-btn-accent";
       r.append(disabledBanner);
@@ -660,6 +839,14 @@ export class JournalUI {
             ? `v${APP_VERSION} · 已保存并完成读回核验`
             : `v${APP_VERSION} · 原文保持完整 · 保存状态见诊断`;
     r.append(E("footer", footerText));
+    if (sameContext && this._savedDisclosures?.size) {
+      r.querySelectorAll?.("details[data-sj-disclosure-key]").forEach?.((d) => {
+        if (this._savedDisclosures.has(d.dataset.sjDisclosureKey)) d.open = true;
+      });
+    }
+    if (sameContext && this._savedScrollTop > 0) {
+      main.scrollTop = this._savedScrollTop;
+    }
     this.viewport.update();
     this.selection.paint();
   }

@@ -1,4 +1,5 @@
 import * as M from "./model.js";
+import { archiveRangeInput } from "./archive.js";
 
 // v1.2 Trigger Separation:
 // - Automatic sliding-window rolling (`automatic.js`) exclusively uses the "摘要" (floor) pipeline.
@@ -173,7 +174,6 @@ async function extractRedo(j, start, end, ranges) {
     if (j.runToken !== runToken) return;
     if (!task.targets.length) throw Error("选定范围没有可重做的已有摘要");
     task.status = task.failed.length ? "partial" : "done";
-    j.db.tasks = j.db.tasks.slice(-2);
     j.db.tasks.push(task);
     await j.save();
     j.setTaskState?.({
@@ -209,140 +209,64 @@ async function extractRedo(j, start, end, ranges) {
   }
 }
 
+export function stalePeriods(db, src) {
+  const now = M.currentStoryDate(db, src);
+  const number = (v) => Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7) || 1);
+  const branchId = M.activeBranchId(db);
+  const periods = [...new Set(db.records.filter((r) => !r.imported && r.valid &&
+    (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId && r.date?.value?.length >= 4 && !r.date.conflict && !r.date.anchorInvalid)
+    .map((r) => r.date.value.length === 4 || (now && number(now) - number(r.date.value) >= db.settings.yearAge)
+      ? r.date.value.slice(0, 4) : r.date.value.slice(0, 7)))].sort();
+  return periods.filter((period) => {
+    const old = db.archives.find((a) => !a.imported && (a.branchId ?? M.DEFAULT_BRANCH_ID) === branchId && a.period === period);
+    return !old?.manual && !old?.protected && (!old?.valid || old.needsUpdate);
+  });
+}
+
 export async function consolidate(j) {
   j.assertEnabled?.();
   j.assertWritable();
   j.assertNotBusy?.();
-  await j.refresh();
-  const db = j.db,
-    epoch = j.epoch,
-    now = M.currentStoryDate(db, j.src),
-    number = (v) => Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7) || 1);
-  const periods = [
-    ...new Set(
-      db.records
-        .filter(
-          (r) =>
-            r.valid &&
-            r.date?.value?.length >= 4 &&
-            !r.date.conflict &&
-            !r.date.anchorInvalid,
-        )
-        .map((r) => {
-          if (r.date.value.length === 4) return r.date.value;
-          return now && number(now) - number(r.date.value) >= db.settings.yearAge
-            ? r.date.value.slice(0, 4)
-            : r.date.value.slice(0, 7);
-        }),
-    ),
-  ].sort();
-  if (!periods.length) throw Error("尚未识别到可靠剧情时间，请先整理摘要");
-
-  const pendingPeriods = periods.filter((period) => {
-    const old = db.archives.find((a) => a.period === period);
-    if (old?.manual || old?.protected) return false;
-    if (old?.valid && !old.needsUpdate) return false;
-    return true;
-  });
-  if (!pendingPeriods.length) {
-    j.setTaskState?.({
-      running: false,
-      kind: "consolidate",
-      phase: "",
-      done: 0,
-      total: 0,
-      failed: 0,
-      outcome: "empty",
-      message: "所有已识别的剧情阶段均已有最新总结或处于保护状态，无需重新整理。",
-    });
-    return;
-  }
-
-  let created = 0;
-  const runToken = j.beginRunToken ? j.beginRunToken() : ++j.runToken;
+  const epoch = j.epoch, owner = j.owner;
+  const token = j.beginRunToken ? j.beginRunToken() : ++j.runToken;
+  j.busy = true;
   j.stopped = false;
-  j.setTaskState?.({
-    running: true,
-    kind: "consolidate",
-    phase: `正在整理阶段总结（0/${pendingPeriods.length}）…`,
-    done: 0,
-    total: pendingPeriods.length,
-    failed: 0,
-    outcome: "running",
-    message: `准备整理 ${pendingPeriods.length} 个剧情阶段…`,
-  });
+  let created = 0;
   try {
-    for (let i = 0; i < pendingPeriods.length; i++) {
-      if (j.stopped || j.runToken !== runToken) break;
-      const period = pendingPeriods[i];
-      if (epoch !== j.epoch) throw Error("聊天已切换，停止整理");
-      j.setTaskState?.({
-        running: true,
-        kind: "consolidate",
-        phase: `正在整理 ${period}（${i + 1}/${pendingPeriods.length}）…`,
-        done: created,
-        total: pendingPeriods.length,
-        outcome: "running",
-        message: `正在生成 ${period} 的阶段总结草稿…`,
-      });
-      const draft = await j.archive(period);
-      if (j.stopped || j.runToken !== runToken) break;
-      if (epoch !== j.epoch) throw Error("聊天已切换");
-      db.archiveDrafts ??= [];
-      db.archiveDrafts = db.archiveDrafts
-        .filter((x) => x.id !== draft.id)
-        .slice(-19);
-      db.archiveDrafts.push(draft);
+    await j.refresh();
+    if (epoch !== j.epoch || token !== j.runToken) return;
+    const periods = stalePeriods(j.db, j.src);
+    if (!periods.length) {
+      j.setTaskState?.({ running: false, kind: "consolidate", outcome: "empty", phase: "", message: "没有待更新的可靠剧情阶段；已有最新总结、受保护或日期待确认。" });
+      return;
+    }
+    j.setTaskState?.({ running: true, kind: "consolidate", outcome: "running", done: 0, total: periods.length, failed: 0 });
+    for (const period of periods) {
+      if (j.stopped || token !== j.runToken || epoch !== j.epoch) break;
+      j.setTaskState?.({ phase: "正在整理 " + period, message: "正在生成阶段总结草稿…" });
+      const draft = await j.archive(period, { parentToken: token });
+      if (j.stopped || token !== j.runToken || epoch !== j.epoch) break;
+      j.db.archiveDrafts ??= [];
+      j.db.archiveDrafts = j.db.archiveDrafts.filter((x) => x.id !== draft.id);
+      j.db.archiveDrafts.push(draft);
       await j.save();
       created++;
       j.onUpdate?.();
     }
-    if (j.stopped || j.runToken !== runToken) {
-      j.setTaskState?.({
-        running: false,
-        kind: "consolidate",
-        phase: "",
-        done: created,
-        total: pendingPeriods.length,
-        outcome: "stopped",
-        message: `已取消阶段总结（已生成 ${created} 份草稿），任务锁已释放。`,
-      });
-      return;
-    }
-    j.setTaskState?.({
-      running: false,
-      kind: "consolidate",
-      phase: "",
-      done: created,
-      total: pendingPeriods.length,
-      failed: 0,
-      outcome: "success",
-      message: `阶段总结草稿已生成（共 ${created} 份），请在下方审阅并采用。`,
-    });
+    if (epoch === j.epoch && token === j.runToken) j.setTaskState?.({ running: false, outcome: j.stopped ? "stopped" : "success", phase: "", done: created, message: "阶段总结已生成 " + created + " 份草稿，请审阅采用。" });
   } catch (e) {
-    if (epoch === j.epoch) {
-      if (e?.isCancelled || j.stopped || /clicked stop button|已取消/i.test(String(e?.message ?? ""))) {
-        j.setTaskState?.({
-          running: false,
-          kind: "consolidate",
-          phase: "",
-          done: created,
-          total: pendingPeriods.length,
-          outcome: "stopped",
-          message: `已取消阶段总结（已生成 ${created} 份草稿），任务锁已释放。`,
-        });
-        return;
-      }
-      j.setTaskState?.({
-        running: false,
-        kind: "consolidate",
-        phase: "",
-        done: created,
-        total: pendingPeriods.length,
-        outcome: "error",
-        message: "整理成总结未完成：" + e.message,
-      });
+    if (epoch === j.epoch && token === j.runToken) j.setTaskState?.({ running: false, outcome: e.isCancelled ? "stopped" : "error", phase: "", message: "阶段总结未完成：" + e.message });
+    if (!e.isCancelled) throw e;
+  } finally {
+    if (epoch === j.epoch && owner === j.owner && token === j.runToken) {
+      j.busy = false;
+      if (j.taskState?.running) j.taskState.running = false;
+      try { if (!j.isMainGenerating?.()) j.context().activateSendButtons?.(); }
+      finally { j.onUpdate?.(); }
     }
-    throw e;
   }
+}
+
+export async function consolidateRange(j, options = {}) {
+  return j._archiveDraft(() => archiveRangeInput(j.db, j.src, options), { kind: "range" }, { saveDraft: true });
 }

@@ -172,10 +172,12 @@
 
 #sj-journal section {
   margin: 12px 0;
-  padding: 14px;
+  padding: 14px 14px 16px;
   border: 1px solid var(--sj-line);
   border-radius: 11px;
   background: var(--sj-surface);
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 #sj-journal .sj-sub-panel {
   margin: 8px 0 10px;
@@ -183,6 +185,24 @@
   border: 1px solid var(--sj-line);
   border-radius: 9px;
   background: var(--sj-paper);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+#sj-journal .sj-guide-card,
+#sj-journal .sj-precheck-card,
+#sj-journal .sj-conflict-list {
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--sj-accent);
+  border-radius: 9px;
+  background: var(--sj-accent-soft);
+  overflow-wrap: anywhere;
+}
+#sj-journal .sj-guide-card strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 4px;
+  color: var(--sj-ink);
 }
 
 #sj-journal label {
@@ -804,6 +824,83 @@
 #sj-journal .sj-btn-danger {
   border-color: color-mix(in srgb, var(--sj-accent) 65%, var(--sj-ink) 35%);
   color: var(--sj-ink);
+}
+#sj-journal .sj-btn-confirming {
+  background: var(--sj-accent-soft);
+  border-color: var(--sj-accent);
+  font-weight: 600;
+}
+/* Range Selector, Filters, Pager, Task Cleanup & Imported History (v1.4) */
+#sj-journal .sj-filter-bar,
+#sj-journal .sj-range-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+#sj-journal .sj-range-chip {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  margin: 0;
+}
+#sj-journal .sj-range-chip.sj-active {
+  background: var(--sj-accent-soft);
+  border-color: var(--sj-accent);
+  font-weight: 600;
+}
+#sj-journal .sj-range-mode {
+  width: auto;
+  min-width: 96px;
+  margin: 0;
+  min-height: 30px;
+  padding: 4px 8px;
+}
+#sj-journal .sj-range-num {
+  width: 78px;
+  min-width: 64px;
+  margin: 0;
+  min-height: 30px;
+  padding: 4px 8px;
+}
+#sj-journal .sj-range-sep {
+  color: var(--sj-muted);
+  font-size: 13px;
+}
+#sj-journal .sj-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--sj-line) 55%, transparent);
+}
+#sj-journal .sj-task-cleanup-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--sj-line);
+  border-radius: 9px;
+  background: var(--sj-paper);
+}
+#sj-journal .sj-retention-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#sj-journal .sj-history-imported {
+  border-style: dashed;
+  margin-top: 18px;
+}
+#sj-journal .sj-ownership-list {
+  margin: 8px 0;
 }
 #sj-journal .sj-confirm-box {
   margin: 8px 0;

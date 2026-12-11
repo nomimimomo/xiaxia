@@ -50,16 +50,16 @@ drawerRow.append(openBookBtn, versionTag);
 const quickToggleLabel = document.createElement("label");
 quickToggleLabel.className = "checkbox_label sj-drawer-quick-toggle";
 quickToggleLabel.title =
-  "开启后立即暂停自动摘要、手动整理/总结、状态检测拦截与上下文注入";
-const quickDisabledInput = document.createElement("input");
-quickDisabledInput.id = "sj-quick-disabled";
-quickDisabledInput.type = "checkbox";
+  "勾选即启用往事手账；取消勾选暂停摘要、总结与上下文注入";
+const quickEnabledInput = document.createElement("input");
+quickEnabledInput.id = "sj-quick-enabled";
+quickEnabledInput.type = "checkbox";
 const quickToggleText = document.createElement("span");
-quickToggleText.textContent = "不启用插件（暂停摘要与上下文注入）";
-quickToggleLabel.append(quickDisabledInput, quickToggleText);
-quickDisabledInput.onchange = () => {
+quickToggleText.textContent = "启用往事手账（勾选即启用）";
+quickToggleLabel.append(quickEnabledInput, quickToggleText);
+quickEnabledInput.onchange = () => {
   ui.run(async () => {
-    await journal.setPluginDisabled(quickDisabledInput.checked);
+    await journal.setPluginEnabled(quickEnabledInput.checked);
     syncDrawerControls();
   });
 };
@@ -90,7 +90,7 @@ if (extMenu) {
 }
 
 const syncDrawerControls = () => {
-  quickDisabledInput.checked = !!journal.isPluginDisabled?.();
+  quickEnabledInput.checked = !!journal.isPluginEnabled?.();
 };
 const prevOnUpdate = journal.onUpdate;
 journal.onUpdate = () => {

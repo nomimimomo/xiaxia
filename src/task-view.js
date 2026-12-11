@@ -4,7 +4,8 @@ import { unarchivedRecords } from "./important-dates.js";
 import { organize, consolidate } from "./organize.js";
 import { computeBatchChunks, formatTaskDetails } from "./tasks.js";
 import { renderDraftBox } from "./ui-memories.js";
-import { E, disclosure } from "./ui-dom.js";
+import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
+import { renderRangeControls, renderRangePager } from "./ui-range.js";
 
 function formatItemFloorLabel(item) {
   if (item.isOpening || item.index === 0) return "开场白 · 第 0 楼";
@@ -33,6 +34,7 @@ function renderStructuredDetails(ui, parent, task, db) {
   const list = E("div", undefined, "sj-detail-list");
   for (const item of items) {
     const card = E("article", undefined, "sj-detail-card");
+    if (item.recordId) card.dataset.sjRecordId = item.recordId;
     const floorLabel = formatItemFloorLabel(item);
     const head = E("div", undefined, "sj-detail-head");
     head.append(
@@ -97,38 +99,22 @@ function renderStructuredDetails(ui, parent, task, db) {
         });
         redoBtn.disabled = j.busy || disabled;
 
-        const delKey = `detail:${task.id}:${item.recordId}`;
-        const delBtn = ui.button(actRow, "删除摘要", () => {
-          ui.openTaskDetails?.add(task.id);
-          ui.confirmDeleteKey = delKey;
-          ui.render();
-        });
-        delBtn.className = "sj-btn-danger";
-        delBtn.disabled = j.busy;
-        card.append(actRow);
-
-        if (ui.confirmDeleteKey === delKey) {
-          const confirmBox = E("div", undefined, "sj-confirm-box");
-          confirmBox.append(
-            E(
-              "p",
-              "确认删除该回合已保存的摘要？（仅移除插件摘要并将对应回合标回未整理，严禁触碰酒馆原始聊天楼层）",
-            ),
-          );
-          const cRow = E("div", undefined, "sj-inline-row");
-          const okBtn = ui.button(cRow, "确认删除摘要", async () => {
+        const delBtn = inlineConfirmButton(
+          ui,
+          actRow,
+          "删除摘要",
+          "再次点击确认删摘",
+          async () => {
+            ui.openTaskDetails?.add(task.id);
             await j.deleteRecord(item.recordId);
             ui.floorDrafts.delete(item.recordId);
-            ui.confirmDeleteKey = "";
-          });
-          okBtn.className = "sj-btn-danger";
-          ui.button(cRow, "取消", () => {
-            ui.confirmDeleteKey = "";
-            ui.render();
-          });
-          confirmBox.append(cRow);
-          card.append(confirmBox);
-        }
+          },
+          {
+            title: "仅移除插件侧已保存摘要并将对应回合恢复为待整理，绝不触碰酒馆原始聊天楼层",
+          },
+        );
+        delBtn.disabled = j.busy;
+        card.append(actRow);
 
         const pendingDraft = ui.floorDrafts?.get(item.recordId);
         if (pendingDraft) {
@@ -158,7 +144,8 @@ export function taskView(ui, p) {
     db = j.db,
     s = db.settings;
 
-  const disabled = j.isPluginDisabled?.();
+  const enabled = j.isPluginEnabled?.() ?? !j.isPluginDisabled?.();
+  const disabled = !enabled;
   const winState = j.windowState();
   const pendingCount = winState.defaultRange.pendingCount;
   const thresholdM = Math.max(1, Number(s.consolidateThreshold ?? 20));
@@ -175,7 +162,7 @@ export function taskView(ui, p) {
     E(
       "p",
       disabled
-        ? "当前已停用（不启用插件）：自动摘要、手动总结与上下文注入均已暂停，原始聊天完全只读。"
+        ? "当前已停用往事手账：自动摘要、手动总结与上下文注入均已暂停，原始聊天完全只读。"
         : pendingCount
           ? `当前有 ${pendingCount} 个回合待整理（共 ${winState.turns.length} 个完整回合；窗口保留最近 ${winState.windowSize} 回合，滑出窗口待自动摘要 ${winState.slidOutPendingTurns.length} 回合）${j.busy ? " · 正在处理…" : ""}`
           : `全部 ${winState.turns.length} 个完整回合均已整理（窗口保留最近 ${winState.windowSize} 回合）${j.busy ? " · 正在处理…" : ""}`,
@@ -187,7 +174,7 @@ export function taskView(ui, p) {
     ),
     E(
       "small",
-      "按 RP 回合计量（第 0 楼开场白单算，其余「前一条 userinput + 紧随其后的 char」为 1 回合，跳过手动插入的总结楼层，不因楼层隐藏漏摘）。已取消多回合打包切分：自动推进逐回合走「摘要」链路，手动选范围/多选统一逐回合顺序走「总结」链路，累计达到 M 条单回合摘要后再进入阶段大总结。",
+      "按 RP 回合计量（第 0 楼开场白单算，其余「前一条 userinput + 紧随其后的 char」为 1 回合，跳过手动插入的总结楼层，不因楼层隐藏漏摘）。支持逐回合顺序摘要，也支持在下方手动选区间或勾选回合合并生成 1 份范围总结。",
       "sj-help",
     ),
   );
@@ -199,8 +186,8 @@ export function taskView(ui, p) {
   ui.button(actions, "整理成总结", () => consolidate(j)).disabled =
     locked || !db.records.some((r) => r.valid);
   if (disabled) {
-    const reenable = ui.button(actions, "重新启用插件", () =>
-      j.setPluginDisabled(false),
+    const reenable = ui.button(actions, "启用往事手账", () =>
+      j.setPluginEnabled ? j.setPluginEnabled(true) : j.setPluginDisabled(false),
     );
     reenable.className = "sj-btn-accent";
   }
@@ -305,7 +292,7 @@ export function taskView(ui, p) {
   }
   p.append(summarySection);
 
-  // 2. 逐回合整理列表（取消每批打包切分，逐回合独立列出与顺序执行，隐藏楼层不漏摘）
+  // 2. 逐回合整理列表（支持千层分页 ≤40 条/页、状态筛选、区间快选与范围合并总结）
   const chunks = computeBatchChunks(db, j.src, 1, latestBranchTask);
   if (chunks.length) {
     ui.selectedBatches ??= new Set();
@@ -316,16 +303,20 @@ export function taskView(ui, p) {
 
     const batchBox = disclosure(
       p,
-      `逐回合整理列表（共 ${chunks.length} 回合 · 顺序逐回合执行）`,
+      `逐回合整理列表（共 ${chunks.length} 回合 · 已勾选 ${ui.selectedBatches.size}）`,
       chunks.length > 0 && (chunks.some((c) => c.status === "failed") || chunks.length <= 20),
+      "",
+      "tasks:turn-list",
     );
     batchBox.append(
       E(
         "small",
-        "已取消多回合打包切分：每个完整 RP 回合独立列出（楼层号与酒馆一致，自第 0 楼起算，不会因隐藏楼层漏摘）；勾选多个回合后将按顺序逐回合依次执行「总结」，每完成 1 回合立即保存核验。",
+        "每个完整 RP 回合独立列出（楼层号自第 0 楼起算，隐藏楼层不漏摘）；支持按状态筛选与楼层/回合区间一键勾选，长对话自动分页防止卡顿。",
         "sj-help",
       ),
     );
+
+    const { pageInfo } = renderRangeControls(ui, batchBox, chunks);
 
     const toolbar = E("div", undefined, "sj-inline-row");
     ui.button(toolbar, "全选待整理回合", () => {
@@ -354,6 +345,21 @@ export function taskView(ui, p) {
     runSelectedBtn.className = "sj-btn-accent";
     runSelectedBtn.disabled = locked;
 
+    const mergeRangeBtn = ui.button(toolbar, "合并总结已选范围", async () => {
+      const selected = chunks.filter((c) => ui.selectedBatches.has(c.chunkId));
+      if (!selected.length) throw Error("请先勾选至少一个已整理回合");
+      const turnIds = selected.map((c) => c.turnId || c.primarySourceId).filter(Boolean);
+      const startFloor = Math.min(...selected.map((c) => c.startIndex));
+      const endFloor = Math.max(...selected.map((c) => c.endIndex));
+      await j.consolidateRange({
+        turnIds: turnIds.length ? turnIds : undefined,
+        startIndex: turnIds.length ? undefined : startFloor,
+        endIndex: turnIds.length ? undefined : endFloor,
+        label: `第 ${startFloor}–${endFloor} 楼范围总结`,
+      });
+    });
+    mergeRangeBtn.disabled = locked || !db.records.some((r) => r.valid);
+
     const redoSelectedBtn = ui.button(toolbar, "顺序重新摘已选（草稿）", () => {
       const selected = chunks
         .filter((c) => ui.selectedBatches.has(c.chunkId))
@@ -366,11 +372,36 @@ export function taskView(ui, p) {
       });
     });
     redoSelectedBtn.disabled = locked;
+
+    const batchDelBtn = inlineConfirmButton(
+      ui,
+      toolbar,
+      "删除已选摘要",
+      "再次点击确认批量删摘",
+      async () => {
+        const ids = chunks
+          .filter((c) => ui.selectedBatches.has(c.chunkId) && c.hasActiveRecord && c.recordId)
+          .map((c) => c.recordId);
+        if (!ids.length) throw Error("所选回合中没有已保存的插件摘要");
+        await j.deleteRecords(ids);
+        for (const id of ids) ui.floorDrafts.delete(id);
+        ui.selectedBatches.clear();
+      },
+      {
+        title: "仅移除插件侧已保存摘要并恢复对应回合为待整理，绝不触碰酒馆原始聊天楼层",
+      },
+    );
+    batchDelBtn.disabled = j.busy;
+
     batchBox.append(toolbar);
 
     const list = E("div", undefined, "sj-batch-list");
-    for (const chunk of chunks) {
+    if (!pageInfo.items.length) {
+      list.append(E("small", "当前筛选条件下没有匹配的回合。", "sj-help"));
+    }
+    for (const chunk of pageInfo.items) {
       const row = E("div", undefined, "sj-batch-row");
+      row.dataset.sjRecordId = chunk.recordId || chunk.chunkId;
       const left = E("label", undefined, "sj-batch-check");
       const cb = E("input");
       cb.type = "checkbox";
@@ -428,45 +459,25 @@ export function taskView(ui, p) {
         });
         redoBtn.disabled = locked;
         if (chunk.hasActiveRecord && chunk.recordId) {
-          const delKey = `turn:${chunk.recordId}`;
-          const delBtn = ui.button(right, "删除摘要", () => {
-            ui.confirmDeleteKey = delKey;
-            ui.render();
-          });
-          delBtn.className = "sj-btn-danger";
+          const delBtn = inlineConfirmButton(
+            ui,
+            right,
+            "删除摘要",
+            "再次点击确认删摘",
+            async () => {
+              await j.deleteRecord(chunk.recordId);
+              ui.floorDrafts.delete(chunk.recordId);
+            },
+            {
+              title: "仅移除插件侧已保存摘要并将对应回合恢复为待整理，绝不触碰酒馆原始聊天楼层",
+            },
+          );
           delBtn.disabled = j.busy;
         }
       }
 
       row.append(left, right);
       list.append(row);
-
-      if (
-        chunk.hasActiveRecord &&
-        chunk.recordId &&
-        ui.confirmDeleteKey === `turn:${chunk.recordId}`
-      ) {
-        const confirmBox = E("div", undefined, "sj-confirm-box");
-        confirmBox.append(
-          E(
-            "p",
-            `确认删除「${chunk.displayRange}」的插件摘要？（仅删插件记录并恢复为待整理，严禁触碰酒馆原始聊天楼层）`,
-          ),
-        );
-        const cRow = E("div", undefined, "sj-inline-row");
-        const okBtn = ui.button(cRow, "确认删除摘要", async () => {
-          await j.deleteRecord(chunk.recordId);
-          ui.floorDrafts.delete(chunk.recordId);
-          ui.confirmDeleteKey = "";
-        });
-        okBtn.className = "sj-btn-danger";
-        ui.button(cRow, "取消", () => {
-          ui.confirmDeleteKey = "";
-          ui.render();
-        });
-        confirmBox.append(cRow);
-        list.append(confirmBox);
-      }
 
       const pendingTurnDraft =
         chunk.hasActiveRecord && chunk.recordId
@@ -489,29 +500,33 @@ export function taskView(ui, p) {
       }
     }
     batchBox.append(list);
+    renderRangePager(ui, batchBox, pageInfo);
   }
 
-  // 3. 摘要方式（含「不启用插件」）
-  const modeBox = disclosure(p, "运行模式与摘要方式");
-  const currentModeValue = disabled ? "disabled" : (s.summaryMode ?? "extract");
+  // 3. 运行模式与摘要方式
+  const modeBox = disclosure(p, "运行模式与摘要方式", false, "", "tasks:mode");
+  const currentModeValue = disabled ? "disabled" : (s.summaryMode ?? "manual");
   const mode = ui.select(modeBox, "运行模式", currentModeValue, [
-    ["disabled", "不启用插件（暂停自动摘要、手动整理与上下文注入，保持完全只读）"],
-    ["extract", "正文提取（自动读取正文已有摘要标签，不调用 API）"],
-    ["auto", "自动摘要（滑动窗口滑出旧回合时逐回合走摘要链路）"],
     ["manual", "手动总结（不自动触发，仅在手动整理/选范围时走总结链路）"],
+    ["auto", "自动摘要（滑动窗口滑出旧回合时逐回合走摘要链路）"],
+    ["extract", "正文提取（自动读取正文已有摘要标签，不调用 API）"],
+    ["disabled", "停用插件（暂停自动摘要、手动整理与上下文注入，保持完全只读）"],
   ]);
   modeBox.append(
     E(
       "small",
-      "切换方式不会删除已有摘要与原文；选择「不启用插件」时完全不干预正常对话与上下文。",
+      "切换方式不会删除已有摘要与原文；停用插件时完全不干预正常对话与上下文。",
       "sj-help",
     ),
   );
   const modeRow = E("div", undefined, "sj-inline-row");
   ui.button(modeRow, "保存运行模式", async () => {
     if (mode.value === "disabled") {
-      await j.setPluginDisabled(true);
+      await (j.setPluginEnabled ? j.setPluginEnabled(false) : j.setPluginDisabled(true));
     } else {
+      if (disabled) {
+        await (j.setPluginEnabled ? j.setPluginEnabled(true) : j.setPluginDisabled(false));
+      }
       await j.change(() => {
         s.pluginDisabled = false;
         s.summaryMode = mode.value;
@@ -579,6 +594,14 @@ export function taskView(ui, p) {
     const [a, b] = parseRange();
     return organize(j, a, b, false);
   }).disabled = locked || !j.src.length;
+  ui.button(rangeRow, "合并总结该范围", () => {
+    const [a, b] = parseRange();
+    return j.consolidateRange({
+      startIndex: a,
+      endIndex: b,
+      label: `第 ${a}–${b} 楼范围总结`,
+    });
+  }).disabled = locked || !db.records.some((r) => r.valid);
   ui.button(rangeRow, "重新摘范围已有摘要", () => {
     const [a, b] = parseRange();
     return organize(j, a, b, true);
@@ -636,10 +659,14 @@ export function taskView(ui, p) {
   );
   ui.button(pickBox, "打开楼层选择器", () => ui.selectSources(pickBox));
 
-  // 总结草稿审核区
+  // 总结草稿审核区（兼容年月阶段总结与手动范围总结）
   for (const draft of db.archiveDrafts ?? []) {
     const card = E("section", undefined, "sj-draft");
-    card.append(E("h3", `${formatDateLabel(draft.period)} · 总结草稿`));
+    const draftTitle =
+      draft.kind === "range"
+        ? `${draft.label || `第 ${draft.rangeStart ?? 0}–${draft.rangeEnd ?? 0} 楼范围总结`} · 范围总结草稿（来源 ${draft.sources?.length ?? 0} 条）`
+        : `${formatDateLabel(draft.period)} · 总结草稿`;
+    card.append(E("h3", draftTitle));
     ui.draft(card, draft.text, () => j.adoptArchive(draft));
     ui.button(card, "丢弃草稿", () =>
       j.change(() => {
@@ -651,11 +678,68 @@ export function taskView(ui, p) {
     p.append(card);
   }
 
-  // 最近整理任务进度、断点续跑、重摘草稿与可读化处理详情（支持单条删除摘要/重新摘）
-  if (db.tasks?.length) {
+  // 最近整理任务进度、清理、保留上限、断点续跑与可读化处理详情
+  if (db.tasks?.length || !ui.isReadonly()) {
     const tasksSection = E("section");
-    tasksSection.append(E("h2", "整理任务记录"));
-    for (const task of [...db.tasks].reverse()) {
+    tasksSection.append(E("h2", `整理任务记录${db.tasks?.length ? `（${db.tasks.length} 条）` : ""}`));
+
+    if (!ui.isReadonly()) {
+      const cleanupBar = E("div", undefined, "sj-task-cleanup-bar");
+      const cleanupBtns = E("div", undefined, "sj-inline-row");
+      inlineConfirmButton(
+        ui,
+        cleanupBtns,
+        "清理已完成",
+        "确认清理已完成任务？",
+        () => j.clearTasks({ scope: "done" }),
+        { className: "", title: "仅清理已完成任务记录，不删除摘要与原楼层" },
+      ).disabled = !(db.tasks ?? []).some((t) => t.status === "done");
+
+      inlineConfirmButton(
+        ui,
+        cleanupBtns,
+        "清理失败/待继续",
+        "确认清理失败/待继续任务？",
+        () => j.clearTasks({ scope: "failed" }),
+        { className: "", title: "仅清理失败/暂停/停止任务记录，运行中自动跳过" },
+      ).disabled = !(db.tasks ?? []).some((t) =>
+        ["failed", "partial", "paused", "stopped", "interrupted"].includes(t.status),
+      );
+
+      inlineConfirmButton(
+        ui,
+        cleanupBtns,
+        "一键清空记录",
+        "再次点击确认清空全部任务记录",
+        () => j.clearTasks({ scope: "all" }),
+        { title: "仅清空非运行中任务记录，绝不删除已归档摘要与原楼层" },
+      ).disabled = !(db.tasks ?? []).some((t) => t.status !== "running");
+
+      const retRow = E("div", undefined, "sj-retention-row");
+      const retInput = E("input");
+      retInput.type = "number";
+      retInput.min = "0";
+      retInput.className = "sj-range-num";
+      retInput.setAttribute("aria-label", "已完成任务保留上限");
+      retInput.value = String(s.taskRetention ?? 20);
+      retRow.append(E("small", "自动保留已完成上限"), retInput);
+      ui.button(retRow, "保存上限", () =>
+        j.change(() => {
+          const val = Number.parseInt(String(retInput.value ?? "").trim(), 10);
+          if (!Number.isSafeInteger(val) || val < 0)
+            throw Error("任务保留上限须为非负整数");
+          s.taskRetention = val;
+        }, "保存任务记录保留上限"),
+      );
+      cleanupBar.append(cleanupBtns, retRow);
+      tasksSection.append(cleanupBar);
+    }
+
+    if (!db.tasks?.length) {
+      tasksSection.append(E("small", "暂无整理任务记录。", "sj-help"));
+    }
+
+    for (const task of [...(db.tasks ?? [])].reverse()) {
       const statusText =
         task.status === "done"
           ? "已完成"
@@ -673,6 +757,8 @@ export function taskView(ui, p) {
         tasksSection,
         `${statusText}${batchSummary} · ${task.done.length}/${task.targets.length} 回合${task.failed.length ? ` · ${task.failed.length} 项失败` : ""}`,
         task.status !== "done" || (task.drafts ?? []).some((x) => !x.accepted),
+        "",
+        `task:${task.id}`,
       );
       if (task.failed.length) {
         d.append(
@@ -683,18 +769,29 @@ export function taskView(ui, p) {
           ),
         );
       }
+      const taskCtrlRow = E("div", undefined, "sj-inline-row");
       if (!disabled && task.status !== "done" && task.kind !== "extract" && !j.busy) {
-        const resumeRow = E("div", undefined, "sj-inline-row");
         ui.button(
-          resumeRow,
+          taskCtrlRow,
           task.failed.length ? "从失败批次继续" : "从断点继续整理",
           () => j.resumeTask(task.id, false),
         );
-        ui.button(resumeRow, "逐回合补齐未完成项", () =>
+        ui.button(taskCtrlRow, "逐回合补齐未完成项", () =>
           j.resumeTask(task.id, true),
         );
-        d.append(resumeRow);
       }
+      if (!ui.isReadonly()) {
+        const delTaskBtn = inlineConfirmButton(
+          ui,
+          taskCtrlRow,
+          "删除此记录",
+          "确认删除此记录？",
+          () => j.deleteTask(task.id),
+          { title: "仅删除此条任务日志，不影响已归档摘要与原楼层" },
+        );
+        delTaskBtn.disabled = task.status === "running";
+      }
+      if (taskCtrlRow.children.length) d.append(taskCtrlRow);
       for (const draft of (task.drafts ?? []).filter((x) => !x.accepted)) {
         const card = E("article", undefined, "sj-entry sj-draft");
         const floorText =

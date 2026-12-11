@@ -36,7 +36,7 @@ export async function handoff(j, chat, contextSize, type) {
       }
     for (const source of j.src)
       if (source.owned && source.system) available.add(source.id);
-    const plan = await contextPlan(j,available);
+    const plan = await contextPlan(j, canReplace ? available : null);
     if (j.epoch !== epoch || j.identity() !== j.owner) return;
     if (canReplace && plan.sourceIds.length && !c.symbols?.ignore)
       throw Error("当前酒馆缺少请求副本忽略标记，未进行替换");

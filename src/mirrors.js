@@ -102,9 +102,10 @@ async function noteParts(j) {
     throw Error("作者注释专属区域不完整或重复，请核对");
   if (start < 0) return { note, region: null, outside: note };
   const region = note.slice(start, finish + end.length);
+  const emptyShell = !region.slice(begin.length, -end.length).trim();
   if (
-    !j.db.noteMirrorHash ||
-    (await fingerprint(region)) !== j.db.noteMirrorHash
+    !emptyShell && (!j.db.noteMirrorHash ||
+    (await fingerprint(region)) !== j.db.noteMirrorHash)
   )
     throw Error("作者注释专属区域已人工修改，未覆盖");
   return {
@@ -123,7 +124,10 @@ export async function mirrorNote(j) {
     epoch = j.epoch;
   const before = parts.note,
     oldHash = j.db.noteMirrorHash;
-  const region = begin + "\n" + (j.preview?.text ?? "") + "\n" + end;
+  const oldSources = j.db.noteMirrorSources;
+  const text = String(j.preview?.text ?? "").trim();
+  const region = text ? begin + "\n" + text + "\n" + end : "";
+  if (!text && !parts.region) return;
   const snapshot = {
     records: j.db.records
       .filter((r) => r.valid)
@@ -132,8 +136,13 @@ export async function mirrorNote(j) {
   };
   if (parts.region === region) return;
   c.chatMetadata.note_prompt = parts.outside + region;
-  j.db.noteMirrorHash = await fingerprint(region);
-  j.db.noteMirrorSources = snapshot;
+  if (text) {
+    j.db.noteMirrorHash = await fingerprint(region);
+    j.db.noteMirrorSources = snapshot;
+  } else {
+    delete j.db.noteMirrorHash;
+    delete j.db.noteMirrorSources;
+  }
   try {
     await j.save();
     setFloatingPromptDom(c.chatMetadata.note_prompt);
@@ -142,6 +151,7 @@ export async function mirrorNote(j) {
     if (epoch === j.epoch) {
       c.chatMetadata.note_prompt = before;
       j.db.noteMirrorHash = oldHash;
+      j.db.noteMirrorSources = oldSources;
     }
     throw e;
   }

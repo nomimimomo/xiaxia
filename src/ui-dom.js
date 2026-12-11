@@ -7,9 +7,10 @@ export function E(tag, text, cls) {
   return n;
 }
 
-export function disclosure(parent, title, open = false, cls = "") {
+export function disclosure(parent, title, open = false, cls = "", key = "") {
   const d = E("details", undefined, cls || undefined);
   d.open = !!open;
+  if (key) d.dataset.sjDisclosureKey = key;
   d.append(E("summary", title));
   parent.append(d);
   return d;
@@ -21,6 +22,46 @@ export function switchRow(ui, parent, label, checked, helpText = "") {
   if (helpText) wrap.append(E("small", helpText, "sj-help"));
   parent.append(wrap);
   return input;
+}
+
+// In-place two-step confirmation button (no extra modal/box, no scroll jump).
+// Click 1: switches label to confirmLabel & arms for 3s. Click 2: runs onConfirm.
+export function inlineConfirmButton(
+  ui,
+  parent,
+  label,
+  confirmLabel,
+  onConfirm,
+  { className = "sj-btn-danger", title = "", timeoutMs = 3200 } = {},
+) {
+  const b = E("button", label, className);
+  b.type = "button";
+  if (title) b.title = title;
+  let armed = false;
+  let timer = null;
+  const reset = () => {
+    armed = false;
+    clearTimeout(timer);
+    timer = null;
+    b.textContent = label;
+    b.classList.remove("sj-btn-confirming");
+    delete b.dataset.confirming;
+  };
+  b.onclick = () => {
+    if (!armed) {
+      armed = true;
+      b.textContent = confirmLabel;
+      b.classList.add("sj-btn-confirming");
+      b.dataset.confirming = "1";
+      timer = setTimeout(reset, timeoutMs);
+      timer?.unref?.();
+      return;
+    }
+    reset();
+    return ui.run(onConfirm);
+  };
+  parent.append(b);
+  return b;
 }
 
 export async function copyTextWithFallback(ui, text, parent) {

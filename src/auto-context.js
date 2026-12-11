@@ -1,6 +1,10 @@
 import { chooseLayers, slidingWindowState } from "./model.js";
 
 export async function contextPlan(j, available = null) {
+  if (j.isPluginDisabled?.()) return {
+    text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], capacity: null,
+    emptyReason: "插件已停用", position: j.db.settings.position, depth: j.db.settings.depth, role: j.db.settings.role,
+  };
   const c = j.context(),
     max = Number(c.maxContext),
     s = j.db.settings;

@@ -65,12 +65,12 @@ export function configuration(ui, p) {
   const disableSwitch = switchRow(
     ui,
     powerSection,
-    "不启用插件（暂停所有摘要、总结与上下文注入）",
-    j.isPluginDisabled?.(),
-    "开启「不启用」后将立即暂停自动摘要、手动整理/总结与状态检测拦截，不向模型注入上下文，保持原始聊天与角色数据完全只读。",
+    "启用往事手账（勾选/开启即启用）",
+    j.isPluginEnabled?.(),
+    "关闭后暂停摘要、总结与上下文注入；重新开启后恢复原摘要方式。",
   );
   disableSwitch.onchange = () => {
-    ui.run(() => j.setPluginDisabled(disableSwitch.checked));
+    ui.run(() => j.setPluginEnabled(disableSwitch.checked));
   };
   p.append(powerSection);
 
@@ -88,11 +88,16 @@ export function configuration(ui, p) {
   apiModeGroup.append(E("small", "摘要与总结使用的连接"));
   const profileHolder = E("div", undefined, "sj-sub-panel");
 
+  let saveApiBtn = null;
+  let followRadio = null;
   const syncProfileVisibility = () => {
     profileHolder.hidden = apiMode !== "profile";
+    if (saveApiBtn) {
+      saveApiBtn.disabled = apiMode === "profile" && !selectedProfile;
+    }
   };
 
-  radioOption(
+  followRadio = radioOption(
     apiModeGroup,
     "sj-api-mode",
     "follow",
@@ -137,9 +142,31 @@ export function configuration(ui, p) {
     );
     profileSelect.onchange = () => {
       selectedProfile = profileSelect.value;
+      syncProfileVisibility();
     };
+  } else {
+    const guideCard = E("div", undefined, "sj-guide-card");
+    guideCard.append(
+      E("strong", "当前没有可用的独立连接配置"),
+      E(
+        "p",
+        connInfo.reason ||
+          "请先在酒馆「连接管理器（Connection Manager）」中创建并启用至少一个 API 连接方案；或点击下方按钮显式切回跟随当前酒馆 API（不会静默自动切换）。",
+        "sj-help",
+      ),
+    );
+    const guideRow = E("div", undefined, "sj-inline-row");
+    const backBtn = ui.button(guideRow, "切回跟随当前酒馆 API", () => {
+      apiMode = "follow";
+      selectedProfile = "";
+      if (followRadio) followRadio.checked = true;
+      syncProfileVisibility();
+    });
+    backBtn.className = "sj-btn-accent";
+    guideCard.append(guideRow);
+    profileHolder.append(guideCard);
   }
-  if (connInfo.reason) {
+  if (connInfo.reason && connInfo.profiles.length) {
     profileHolder.append(E("small", connInfo.reason, "sj-help"));
   }
   if (connInfo.unsupported.length) {
@@ -590,7 +617,7 @@ export function configuration(ui, p) {
   presetSelect.onchange = () => loadPresetEntries(true);
   loadPresetEntries(false);
 
-  ui.button(apiSection, "保存 API 与预设", async () => {
+  saveApiBtn = ui.button(apiSection, "保存 API 与预设", async () => {
     await j.change(() => {
       if (apiMode === "profile" && !selectedProfile)
         throw Error("已选择使用独立 API，请先选择一个可用的连接配置");
@@ -668,6 +695,8 @@ export function configuration(ui, p) {
       ? `✓ API 与预设及提示词已保存并完成读回核验（版本 v${j.lastSave?.revision ?? j.db.revision}${s.promptMode === "preset" && s.preset ? ` · 固定预设：${s.preset}` : " · 跟随当前预设"}）`
       : "设置已写入，请查看诊断区确认保存核验状态。";
   });
+  saveApiBtn.className = "sj-btn-accent";
+  syncProfileVisibility();
   p.append(apiSection);
 
   // =========================================================================
@@ -1069,17 +1098,6 @@ export function configuration(ui, p) {
     "剧情初始日期锚点（可选，YYYY / YYYY-MM / YYYY-MM-DD）",
     s.timeAnchor ?? "",
   );
-  const timeTag = ui.field(troubleshoot, "状态栏日期标签（可选）", s.timeTag ?? "");
-  const timePattern = ui.field(
-    troubleshoot,
-    "状态栏日期正则（可选）",
-    s.timePattern ?? "",
-  );
-  const keepTag = ui.field(
-    troubleshoot,
-    "正文保留标签（旧版单标签兼容，推荐使用上方白名单）",
-    s.keepTag ?? "",
-  );
   const tsRow = E("div", undefined, "sj-inline-row");
   ui.button(tsRow, "保存排查规则", () =>
     j.change(() => {
@@ -1091,19 +1109,21 @@ export function configuration(ui, p) {
         throw Error("大总结阈值 M 须为正整数");
       if (timeAnchor.value.trim() && !M.dateInfo(timeAnchor.value.trim()).value)
         throw Error("日期锚点格式无效");
-      if (timePattern.value.trim()) new RegExp(timePattern.value.trim());
       s.window = w;
       s.consolidateThreshold = m;
       s.batch = 1;
       s.timeAnchor = timeAnchor.value.trim();
-      s.timeTag = timeTag.value.trim();
-      s.timePattern = timePattern.value.trim();
-      s.keepTag = keepTag.value.trim();
     }, "排查规则设置"),
   );
   ui.button(tsRow, "选择排除楼层", () => ui.selectSources(troubleshoot));
   troubleshoot.append(tsRow);
 
   const diagBox = disclosure(p, "诊断与运行日志");
+  if (!j.preview?.text) diagBox.append(E("p", j.preview?.emptyReason || "暂无上下文选材预览", "sj-help"));
+  const ownership = disclosure(diagBox, "隐藏楼层归属（只读）");
+  for (const row of j.hiddenOwnership?.() ?? []) {
+    const owner = row.owner === "storyJournalHidden" ? "插件负责" : row.owner === "external" ? "非插件隐藏（不操作）" : "未隐藏";
+    ownership.append(E("small", `第 ${row.index} 楼 · ${owner}${row.userinput ? " · userinput" : ""} · ${row.archived ? "回合已有摘要" : "回合未归档"}`, "sj-help"));
+  }
   ui.diagnostics(diagBox);
 }

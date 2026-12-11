@@ -5,6 +5,37 @@ import { bindLongPress } from "./ui-gestures.js";
 import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
 
 const PAGE_SIZE = 60;
+const expandedEntries = new WeakMap();
+
+// Keep reading state per book without changing persisted memory data. Toggling
+// only the existing body avoids a full render, scroll reset or keyboard focus loss.
+export function bindNarrativeToggle(ui, card, text, key, content = {}) {
+  let expanded = expandedEntries.get(ui.j.db);
+  if (!expanded) expandedEntries.set(ui.j.db, (expanded = new Set()));
+  text.classList.add("sj-narrative-clamp");
+  text.tabIndex = 0;
+  text.setAttribute("role", "button");
+  const update = () => {
+    const open = expanded.has(key);
+    card.classList.toggle("is-expanded", open);
+    text.setAttribute("aria-expanded", String(open));
+    text.title = open ? "点击收起正文" : "点击展开正文";
+    if (content.preview !== undefined)
+      text.textContent = open ? content.full : content.preview;
+  };
+  text.onclick = () => {
+    if (expanded.has(key)) expanded.delete(key);
+    else expanded.add(key);
+    update();
+  };
+  text.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      text.onclick();
+    }
+  };
+  update();
+}
 
 export function renderMemoryRows(ui, parent, rows) {
   let index = 0;
@@ -119,6 +150,13 @@ export function renderEditable(ui, parent, rec) {
   if (ui.isReadonly()) return text;
   const openEdit = () => {
     ui.openEditors.add(rec.id);
+    text.classList.remove("sj-narrative-clamp");
+    text.onclick = null;
+    text.onkeydown = null;
+    text.tabIndex = -1;
+    text.setAttribute("role", "group");
+    text.setAttribute("aria-expanded", "true");
+    text.title = "";
     text.replaceChildren();
     const input = ui.field(text, "叙事正文", rec.text, "textarea");
     const row = E("div", undefined, "sj-inline-row");
@@ -212,10 +250,11 @@ export function renderRecordCard(ui, parent, r) {
     if (r.structured.location) structParts.push(`地点：${r.structured.location}`);
     if (r.structured.people?.length)
       structParts.push(`人物：${r.structured.people.join("、")}`);
-    if (structParts.length) {
-      card.append(E("small", structParts.join(" · "), "sj-structured-meta"));
-    }
+    if (structParts.length) metaParts.push(...structParts);
   }
+  const meta = card.querySelector(".sj-entry-meta");
+  meta.textContent = metaParts.join(" · ");
+  meta.title = meta.textContent;
 
   let narrativeEl = null;
   if (r.retired) {
@@ -345,13 +384,7 @@ export function renderRecordCard(ui, parent, r) {
   card.append(actions);
 
   if (narrativeEl && !ui.openEditors.has(r.id)) {
-    narrativeEl.tabIndex = 0;
-    narrativeEl.setAttribute("role", "button");
-    narrativeEl.title = "点击阅读对应原文";
-    narrativeEl.onclick = () => ui.run(() => renderSourceReader(ui, card, r));
-    narrativeEl.onkeydown = (e) => {
-      if (e.key === "Enter") ui.run(() => renderSourceReader(ui, card, r));
-    };
+    bindNarrativeToggle(ui, card, narrativeEl, `record:${r.id}`);
   }
   parent.append(card);
 }

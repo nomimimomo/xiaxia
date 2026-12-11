@@ -1,11 +1,24 @@
 import * as M from "./model.js";
 import { formatDateLabel } from "./time.js";
-import { unarchivedRecords } from "./important-dates.js";
 import { organize, consolidate } from "./organize.js";
 import { computeBatchChunks, formatTaskDetails } from "./tasks.js";
 import { renderDraftBox } from "./ui-memories.js";
 import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
-import { renderRangeControls, renderRangePager } from "./ui-range.js";
+
+// Single-turn actions never enter organize()/resumeTask(), including tombstoned turns.
+async function summarizeTurn(ui, sourceId, recordId, redo) {
+  const result = await ui.j.summarizeSingleTurn(sourceId, {
+    redo,
+    adoptDirectly: false,
+  });
+  if (redo && result) {
+    ui.floorDrafts ??= new Map();
+    ui.floorDrafts.set(recordId || sourceId, result);
+    ui.render();
+  }
+  return result;
+}
+
 
 function formatItemFloorLabel(item) {
   if (item.isOpening || item.index === 0) return "开场白 · 第 0 楼";
@@ -91,13 +104,10 @@ function renderStructuredDetails(ui, parent, task, db) {
         const actRow = E("div", undefined, "sj-inline-row");
         const redoBtn = ui.button(actRow, "重新摘", async () => {
           ui.openTaskDetails?.add(task.id);
-          const draft = await j.generateFloorDraft(item.recordId);
-          if (draft) {
-            ui.floorDrafts.set(item.recordId, draft);
-            ui.render();
-          }
+          const record = db.records.find((r) => r.id === item.recordId);
+          await summarizeTurn(ui, record?.sourceId || item.sourceId, item.recordId, true);
         });
-        redoBtn.disabled = j.busy || disabled;
+        redoBtn.disabled = j.busy || j.isMainGenerating() || disabled;
 
         const delBtn = inlineConfirmButton(
           ui,
@@ -146,71 +156,144 @@ export function taskView(ui, p) {
 
   const enabled = j.isPluginEnabled?.() ?? !j.isPluginDisabled?.();
   const disabled = !enabled;
+  const branchId = M.activeBranchId(db);
   const winState = j.windowState();
-  const pendingCount = winState.defaultRange.pendingCount;
-  const thresholdM = Math.max(1, Number(s.consolidateThreshold ?? 20));
-  const unarchivedCount = unarchivedRecords(db).length;
+  const pendingChunks = computeBatchChunks(db, j.src, 1).filter((chunk) => chunk.pendingCount > 0);
+  const pendingCount = pendingChunks.length;
   const generating = j.isMainGenerating();
-  const activeBranch = (db.branches ?? []).find(
-    (b) => b.id === M.activeBranchId(db),
-  );
+  const locked = j.busy || generating || disabled || ui.isReadonly();
+  const maxFloor = Math.max(0, j.src.length - 1);
 
-  // 1. 日常整理主操作区（回合制统计 + 触发分流说明 + 取消/释锁）
-  const summarySection = E("section");
-  summarySection.append(
-    E("h2", "日常整理"),
+  const activeRecords = (db.records ?? [])
+    .filter((r) => r.valid && !r.retired && !r.imported && (r.branchId ?? M.DEFAULT_BRANCH_ID) === branchId)
+    .slice()
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+
+  // =========================================================================
+  // 板块 1：楼层 → 整理成摘要（仅处理原始聊天楼层，不平铺千楼列表）
+  // =========================================================================
+  const floorSection = E("section", undefined, "sj-task-block");
+  const defaultStart = pendingChunks[0]?.startIndex ?? winState.defaultRange.start;
+  const defaultEnd = pendingChunks.at(-1)?.endIndex ?? winState.defaultRange.end;
+  const nextRangeKey = `${j.db.revision}:${defaultStart}:${defaultEnd}:${j.src.length}`;
+  if (ui.rangeStateKey !== nextRangeKey) {
+    ui.rangeStateKey = nextRangeKey;
+    ui.rangeStartInput = String(defaultStart);
+    ui.rangeEndInput = String(defaultEnd);
+  }
+
+  floorSection.append(
+    E("h2", "一、楼层整理摘要"),
     E(
       "p",
       disabled
-        ? "当前已停用往事手账：自动摘要、手动总结与上下文注入均已暂停，原始聊天完全只读。"
-        : pendingCount
-          ? `当前有 ${pendingCount} 个回合待整理（共 ${winState.turns.length} 个完整回合；窗口保留最近 ${winState.windowSize} 回合，滑出窗口待自动摘要 ${winState.slidOutPendingTurns.length} 回合）${j.busy ? " · 正在处理…" : ""}`
-          : `全部 ${winState.turns.length} 个完整回合均已整理（窗口保留最近 ${winState.windowSize} 回合）${j.busy ? " · 正在处理…" : ""}`,
-    ),
-    E(
-      "small",
-      `已归档回合记录 ${unarchivedCount}/${thresholdM} 条（达到 M=${thresholdM} 建议整理成阶段总结）${activeBranch ? ` · 当前记忆分支：${activeBranch.name}` : ""}`,
-      "sj-help",
-    ),
-    E(
-      "small",
-      "按 RP 回合计量（第 0 楼开场白单算，其余「前一条 userinput + 紧随其后的 char」为 1 回合，跳过手动插入的总结楼层，不因楼层隐藏漏摘）。支持逐回合顺序摘要，也支持在下方手动选区间或勾选回合合并生成 1 份范围总结。",
+        ? "当前已停用往事手账，启用后可整理楼层摘要。"
+        : pendingCount > 0
+          ? `共 ${j.src.length} 楼 · 待整理 ${pendingCount} 回合（建议范围：第 ${defaultStart}–${defaultEnd} 楼） · 已生成 ${activeRecords.length} 条摘要`
+          : `共 ${j.src.length} 楼 · 全部回合均已整理（已生成 ${activeRecords.length} 条摘要），可在下方按楼层范围重摘。`,
       "sj-help",
     ),
   );
 
-  const actions = E("div", undefined, "sj-primary-actions");
-  const locked = j.busy || generating || disabled;
-  ui.button(actions, "整理摘要", () => organize(j, 0, j.src.length - 1)).disabled =
-    locked || !j.src.length;
-  ui.button(actions, "整理成总结", () => consolidate(j)).disabled =
-    locked || !db.records.some((r) => r.valid);
+  const rangeInline = E("div", undefined, "sj-floor-range-inline");
+  const fromWrap = E("label", "起始楼层", "sj-inline-num-label");
+  const fromInp = E("input");
+  fromInp.type = "number";
+  fromInp.min = "0";
+  fromInp.max = String(maxFloor);
+  fromInp.className = "sj-range-num";
+  fromInp.setAttribute("aria-label", "起始楼层（自 0 起）");
+  fromInp.value = ui.rangeStartInput;
+  fromInp.oninput = () => {
+    ui.rangeStartInput = fromInp.value;
+  };
+  fromWrap.append(fromInp);
+  const toWrap = E("label", "结束楼层", "sj-inline-num-label");
+  const toInp = E("input");
+  toInp.type = "number";
+  toInp.min = "0";
+  toInp.max = String(maxFloor);
+  toInp.className = "sj-range-num";
+  toInp.setAttribute("aria-label", "结束楼层");
+  toInp.value = ui.rangeEndInput;
+  toInp.oninput = () => {
+    ui.rangeEndInput = toInp.value;
+  };
+  toWrap.append(toInp);
+  rangeInline.append(fromWrap, E("span", "–"), toWrap, E("small", `（共 0–${maxFloor} 楼）`, "sj-help"));
+  floorSection.append(rangeInline);
+
+  const parseRange = () => {
+    const rawFrom = String(fromInp.value ?? "").trim();
+    const rawTo = String(toInp.value ?? "").trim();
+    if (rawFrom === "" || rawTo === "")
+      throw Error("请填写完整的起始楼层与结束楼层");
+    const a = Number.parseInt(rawFrom, 10);
+    const b = Number.parseInt(rawTo, 10);
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < a || b >= j.src.length)
+      throw Error(`楼层范围无效，请输入 0 至 ${maxFloor} 之间的整数且起始不大于结束`);
+    return [a, b];
+  };
+
+  const runFloorRange = async (redo) => {
+    const [a, b] = parseRange();
+    const turns = M.buildRpTurns(db, j.src).filter((t) => t.endIndex >= a && t.startIndex <= b);
+    const targets = redo
+      ? turns.filter((t) => {
+          const rec = M.findTurnRecord(db, t, branchId);
+          return !!rec && !rec.retired;
+        })
+      : turns.filter((t) => !M.isTurnArchived(db, t, branchId) && !M.isTurnTombstoned(db, t, branchId));
+    if (targets.length === 1 && typeof j.summarizeSingleTurn === "function") {
+      const res = await j.summarizeSingleTurn(targets[0].compositeKey, {
+        redo,
+        adoptDirectly: !redo,
+      });
+      if (redo && res?.draft?.recordId) {
+        ui.floorDrafts.set(res.draft.recordId, res.draft);
+        ui.render();
+      }
+      return res;
+    }
+    return organize(j, a, b, redo);
+  };
+
+  const floorActions = E("div", undefined, "sj-primary-actions");
+  const rangeBtn = ui.button(floorActions, "整理该范围楼层", () => runFloorRange(false));
+  rangeBtn.className = "sj-btn-accent";
+  rangeBtn.disabled = locked || !j.src.length;
+
+  const allPendingBtn = ui.button(floorActions, `整理全部待整理 (${pendingCount})`, () =>
+    organize(j, 0, maxFloor),
+  );
+  allPendingBtn.disabled = locked || !pendingCount;
+
+  const redoRangeBtn = ui.button(floorActions, "重摘该范围已有摘要", () => runFloorRange(true));
+  redoRangeBtn.disabled = locked || !activeRecords.length;
+
   if (disabled) {
-    const reenable = ui.button(actions, "启用往事手账", () =>
+    const reenable = ui.button(floorActions, "启用往事手账", () =>
       j.setPluginEnabled ? j.setPluginEnabled(true) : j.setPluginDisabled(false),
     );
     reenable.className = "sj-btn-accent";
   }
-  summarySection.append(actions);
+  floorSection.append(floorActions);
 
   const ts = j.taskState;
   const latestBranchTask = (db.tasks ?? [])
     .slice()
     .reverse()
-    .find((t) => (t.branchId ?? M.DEFAULT_BRANCH_ID) === M.activeBranchId(db));
+    .find((t) => (t.branchId ?? M.DEFAULT_BRANCH_ID) === branchId);
 
   if (generating && !j.busy && !disabled) {
     const genBox = E("div", undefined, "sj-task-status");
     genBox.dataset.outcome = "running";
     genBox.append(
       E("strong", "酒馆正文正在生成中"),
-      E(
-        "p",
-        "为避免与正文生成冲突，整理按钮已暂停。若正文已结束但按钮仍被锁定，可点击下方解除等待状态。",
-      ),
+      E("p", "为避免与正文生成冲突，整理按钮已暂停。若正文已结束但按钮仍被锁定，可点击下方解除等待状态。"),
     );
     ui.button(genBox, "解除等待状态", () => j.forceUnlockTask());
-    summarySection.append(genBox);
+    floorSection.append(genBox);
   } else if (ts && ts.outcome !== "idle" && ts.message) {
     const statusBox = E("div", undefined, "sj-task-status");
     statusBox.dataset.outcome = ts.outcome;
@@ -243,16 +326,12 @@ export function taskView(ui, p) {
       if (
         !disabled &&
         latestBranchTask &&
-        ["paused", "partial", "stopped", "interrupted"].includes(
-          latestBranchTask.status,
-        ) &&
+        ["paused", "partial", "stopped", "interrupted"].includes(latestBranchTask.status) &&
         latestBranchTask.kind !== "extract"
       ) {
         const resumeBtn = ui.button(
           ctrlRow,
-          latestBranchTask.failed?.length
-            ? "从失败批次继续"
-            : "从断点继续整理",
+          latestBranchTask.failed?.length ? "从失败批次继续" : "从断点继续整理",
           () => j.resumeTask(latestBranchTask.id, false),
         );
         resumeBtn.className = "sj-btn-accent";
@@ -260,13 +339,13 @@ export function taskView(ui, p) {
       ui.button(ctrlRow, "知道了", () => j.clearTaskFeedback());
     }
     statusBox.append(ctrlRow);
-    summarySection.append(statusBox);
+    floorSection.append(statusBox);
   } else if (j.busy) {
     const stopRow = E("div", undefined, "sj-inline-row");
     ui.button(stopRow, "暂停批量任务", () => j.pauseTask());
     const cancelBtn = ui.button(stopRow, "取消摘要", () => j.cancelTask());
     cancelBtn.className = "sj-btn-danger";
-    summarySection.append(stopRow);
+    floorSection.append(stopRow);
   } else if (
     !disabled &&
     latestBranchTask &&
@@ -288,220 +367,214 @@ export function taskView(ui, p) {
       () => j.resumeTask(latestBranchTask.id, false),
     );
     btn.className = "sj-btn-accent";
-    summarySection.append(resumeBox);
+    floorSection.append(resumeBox);
   }
-  p.append(summarySection);
+  p.append(floorSection);
 
-  // 2. 逐回合整理列表（支持千层分页 ≤40 条/页、状态筛选、区间快选与范围合并总结）
-  const chunks = computeBatchChunks(db, j.src, 1, latestBranchTask);
-  if (chunks.length) {
-    ui.selectedBatches ??= new Set();
-    const validChunkIds = new Set(chunks.map((c) => c.chunkId));
-    for (const id of [...ui.selectedBatches]) {
-      if (!validChunkIds.has(id)) ui.selectedBatches.delete(id);
-    }
+  // =========================================================================
+  // 板块 2：已有摘要 → 合并成总结（独立分区，支持勾选与连选，分页防千楼卡顿）
+  // =========================================================================
+  const consolidateSection = E("section", undefined, "sj-task-block sj-consolidate-block");
+  ui.selectedSummaryIds ??= new Set();
+  const validRecIdSet = new Set(activeRecords.map((r) => r.id));
+  for (const id of [...ui.selectedSummaryIds]) {
+    if (!validRecIdSet.has(id)) ui.selectedSummaryIds.delete(id);
+  }
 
-    const batchBox = disclosure(
-      p,
-      `逐回合整理列表（共 ${chunks.length} 回合 · 已勾选 ${ui.selectedBatches.size}）`,
-      chunks.length > 0 && (chunks.some((c) => c.status === "failed") || chunks.length <= 20),
-      "",
-      "tasks:turn-list",
-    );
-    batchBox.append(
-      E(
-        "small",
-        "每个完整 RP 回合独立列出（楼层号自第 0 楼起算，隐藏楼层不漏摘）；支持按状态筛选与楼层/回合区间一键勾选，长对话自动分页防止卡顿。",
-        "sj-help",
-      ),
-    );
+  consolidateSection.append(
+    E("h2", "二、已有摘要合并总结"),
+    E(
+      "p",
+      activeRecords.length
+        ? `当前有 ${activeRecords.length} 条有效楼层摘要。可按月份自动总结，或勾选/连选多条摘要合并为 1 份阶段总结。`
+        : "还没有已生成的楼层摘要；请先在上方将楼层整理成摘要，再在此合并总结。",
+      "sj-help",
+    ),
+  );
 
-    const { pageInfo } = renderRangeControls(ui, batchBox, chunks);
-
-    const toolbar = E("div", undefined, "sj-inline-row");
-    ui.button(toolbar, "全选待整理回合", () => {
-      ui.selectedBatches.clear();
-      for (const c of chunks) {
-        if (c.status === "pending" || c.status === "failed")
-          ui.selectedBatches.add(c.chunkId);
-      }
-      ui.render();
-    });
-    ui.button(toolbar, "清空勾选", () => {
-      ui.selectedBatches.clear();
-      ui.render();
-    });
-    const runSelectedBtn = ui.button(toolbar, "顺序总结已选回合", () => {
-      const selected = chunks
-        .filter((c) => ui.selectedBatches.has(c.chunkId))
-        .map((c) => ({ start: c.startIndex, end: c.endIndex }));
-      if (!selected.length) throw Error("请先勾选至少一个回合");
-      return organize(j, selected[0].start, selected.at(-1).end, false, {
-        ranges: selected,
-        single: true,
-        batchSize: 1,
-      });
-    });
-    runSelectedBtn.className = "sj-btn-accent";
-    runSelectedBtn.disabled = locked;
-
-    const mergeRangeBtn = ui.button(toolbar, "合并总结已选范围", async () => {
-      const selected = chunks.filter((c) => ui.selectedBatches.has(c.chunkId));
-      if (!selected.length) throw Error("请先勾选至少一个已整理回合");
-      const turnIds = selected.map((c) => c.turnId || c.primarySourceId).filter(Boolean);
-      const startFloor = Math.min(...selected.map((c) => c.startIndex));
-      const endFloor = Math.max(...selected.map((c) => c.endIndex));
+  const selectedRecords = activeRecords.filter((r) => ui.selectedSummaryIds.has(r.id));
+  const sumActions = E("div", undefined, "sj-primary-actions");
+  const mergeSelectedBtn = ui.button(
+    sumActions,
+    `将已选摘要合并成总结 (${selectedRecords.length})`,
+    async () => {
+      if (!selectedRecords.length) throw Error("请先勾选或连选至少一条已有摘要");
+      const turnIds = selectedRecords.map((r) => r.sourceId).filter(Boolean);
+      const startFloor = Math.min(...selectedRecords.map((r) => r.floorRange?.[0] ?? r.index ?? 0));
+      const endFloor = Math.max(...selectedRecords.map((r) => r.floorRange?.[1] ?? r.index ?? 0));
       await j.consolidateRange({
         turnIds: turnIds.length ? turnIds : undefined,
         startIndex: turnIds.length ? undefined : startFloor,
         endIndex: turnIds.length ? undefined : endFloor,
-        label: `第 ${startFloor}–${endFloor} 楼范围总结`,
+        label: `第 ${startFloor}–${endFloor} 楼总结（${selectedRecords.length} 条摘要）`,
       });
-    });
-    mergeRangeBtn.disabled = locked || !db.records.some((r) => r.valid);
+      ui.selectedSummaryIds.clear();
+      ui.summaryRangeAnchor = null;
+    },
+  );
+  mergeSelectedBtn.className = "sj-btn-accent";
+  mergeSelectedBtn.disabled = locked || !selectedRecords.length;
 
-    const redoSelectedBtn = ui.button(toolbar, "顺序重新摘已选（草稿）", () => {
-      const selected = chunks
-        .filter((c) => ui.selectedBatches.has(c.chunkId))
-        .map((c) => ({ start: c.startIndex, end: c.endIndex }));
-      if (!selected.length) throw Error("请先勾选至少一个回合");
-      return organize(j, selected[0].start, selected.at(-1).end, true, {
-        ranges: selected,
-        single: true,
-        batchSize: 1,
-      });
-    });
-    redoSelectedBtn.disabled = locked;
+  const autoMonthBtn = ui.button(sumActions, "按月份自动整理成总结", () => consolidate(j));
+  autoMonthBtn.disabled = locked || !activeRecords.length;
+  consolidateSection.append(sumActions);
 
-    const batchDelBtn = inlineConfirmButton(
-      ui,
-      toolbar,
-      "删除已选摘要",
-      "再次点击确认批量删摘",
-      async () => {
-        const ids = chunks
-          .filter((c) => ui.selectedBatches.has(c.chunkId) && c.hasActiveRecord && c.recordId)
-          .map((c) => c.recordId);
-        if (!ids.length) throw Error("所选回合中没有已保存的插件摘要");
-        await j.deleteRecords(ids);
-        for (const id of ids) ui.floorDrafts.delete(id);
-        ui.selectedBatches.clear();
-      },
-      {
-        title: "仅移除插件侧已保存摘要并恢复对应回合为待整理，绝不触碰酒馆原始聊天楼层",
+  if (activeRecords.length) {
+    ui.summaryFilterMonth ??= "all";
+    ui.summaryPickerPage ??= 1;
+    ui.summaryRangeMode ??= false;
+    ui.summaryRangeAnchor ??= null;
+
+    const months = [...new Set(activeRecords.map((r) => (r.date?.value ? r.date.value.slice(0, 7) : "undated")))].sort();
+    const filteredRecords = activeRecords.filter((r) => {
+      if (ui.summaryFilterMonth === "all") return true;
+      const m = r.date?.value ? r.date.value.slice(0, 7) : "undated";
+      return m === ui.summaryFilterMonth;
+    });
+    const PAGE_SIZE = 20;
+    const totalPages = Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE));
+    ui.summaryPickerPage = Math.max(1, Math.min(totalPages, ui.summaryPickerPage));
+    const pageStart = (ui.summaryPickerPage - 1) * PAGE_SIZE;
+    const pageRecords = filteredRecords.slice(pageStart, pageStart + PAGE_SIZE);
+
+    const picker = disclosure(
+      consolidateSection,
+      `选择要总结的摘要（已选 ${selectedRecords.length} / 共 ${activeRecords.length} 条）`,
+      activeRecords.length <= 20 || selectedRecords.length > 0 || !!ui.summaryRangeMode,
+      "sj-summary-picker",
+      "tasks:summary-picker",
+    );
+
+    const pickerTools = E("div", undefined, "sj-inline-row sj-picker-tools");
+    if (months.length > 1) {
+      const mSel = E("select");
+      mSel.setAttribute("aria-label", "按月份筛选摘要");
+      const allOpt = E("option", `全部月份 (${activeRecords.length})`);
+      allOpt.value = "all";
+      mSel.append(allOpt);
+      for (const m of months) {
+        const opt = E("option", m === "undated" ? "日期待确认" : m);
+        opt.value = m;
+        mSel.append(opt);
+      }
+      mSel.value = ui.summaryFilterMonth;
+      mSel.onchange = () => {
+        ui.summaryFilterMonth = mSel.value;
+        ui.summaryPickerPage = 1;
+        ui.summaryRangeAnchor = null;
+        ui.render();
+      };
+      pickerTools.append(mSel);
+    }
+
+    const rangeToggle = ui.button(
+      pickerTools,
+      ui.summaryRangeMode ? "连选模式：开启" : "连选模式",
+      () => {
+        ui.summaryRangeMode = !ui.summaryRangeMode;
+        ui.summaryRangeAnchor = null;
+        ui.render();
       },
     );
-    batchDelBtn.disabled = j.busy;
+    if (ui.summaryRangeMode) rangeToggle.className = "sj-btn-accent";
+    rangeToggle.title = "开启后先点起点、再点终点，自动勾选中间全部摘要（桌面端也可直接 Shift+点击连选）";
 
-    batchBox.append(toolbar);
+    ui.button(pickerTools, "全选本页", () => {
+      for (const r of pageRecords) ui.selectedSummaryIds.add(r.id);
+      ui.render();
+    });
+    ui.button(pickerTools, "清空已选", () => {
+      ui.selectedSummaryIds.clear();
+      ui.summaryRangeAnchor = null;
+      ui.render();
+    });
+    picker.append(pickerTools);
 
-    const list = E("div", undefined, "sj-batch-list");
-    if (!pageInfo.items.length) {
-      list.append(E("small", "当前筛选条件下没有匹配的回合。", "sj-help"));
-    }
-    for (const chunk of pageInfo.items) {
-      const row = E("div", undefined, "sj-batch-row");
-      row.dataset.sjRecordId = chunk.recordId || chunk.chunkId;
-      const left = E("label", undefined, "sj-batch-check");
-      const cb = E("input");
-      cb.type = "checkbox";
-      cb.checked = ui.selectedBatches.has(chunk.chunkId);
-      cb.onchange = () => {
-        if (cb.checked) ui.selectedBatches.add(chunk.chunkId);
-        else ui.selectedBatches.delete(chunk.chunkId);
-      };
-      const labelWrap = E("div", undefined, "sj-batch-meta");
-      labelWrap.append(
-        E("strong", chunk.displayRange),
+    if (ui.summaryRangeMode) {
+      picker.append(
         E(
           "small",
-          chunk.error
-            ? `失败：${chunk.error}`
-            : chunk.status === "done"
-              ? "已归档单回合摘要"
-              : "待整理单回合",
+          ui.summaryRangeAnchor
+            ? "已设起点，请点击另一条摘要作为终点完成连选。"
+            : "连选模式已开启：请点击第一条摘要作为起点（桌面端也支持直接 Shift+点击）。",
+          "sj-help",
         ),
       );
-      left.append(cb, labelWrap);
-
-      const right = E("div", undefined, "sj-batch-actions");
-      const statusBadge = E("span", chunk.statusLabel, "sj-batch-status");
-      statusBadge.dataset.status = chunk.status;
-      right.append(statusBadge);
-
-      if (chunk.pendingCount > 0) {
-        const singleBtn = ui.button(
-          right,
-          chunk.status === "failed" ? "重试此回合" : "总结此回合",
-          () =>
-            organize(j, chunk.startIndex, chunk.endIndex, false, {
-              ranges: [{ start: chunk.startIndex, end: chunk.endIndex }],
-              single: true,
-              batchSize: 1,
-            }),
-        );
-        singleBtn.disabled = locked;
-      } else if (chunk.archivedCount > 0) {
-        const redoBtn = ui.button(right, "重新摘", async () => {
-          if (chunk.hasActiveRecord && chunk.recordId) {
-            const draft = await j.generateFloorDraft(chunk.recordId);
-            if (draft) {
-              ui.floorDrafts.set(chunk.recordId, draft);
-              ui.render();
-            }
-          } else {
-            await organize(j, chunk.startIndex, chunk.endIndex, true, {
-              ranges: [{ start: chunk.startIndex, end: chunk.endIndex }],
-              single: true,
-              batchSize: 1,
-            });
-          }
-        });
-        redoBtn.disabled = locked;
-        if (chunk.hasActiveRecord && chunk.recordId) {
-          const delBtn = inlineConfirmButton(
-            ui,
-            right,
-            "删除摘要",
-            "再次点击确认删摘",
-            async () => {
-              await j.deleteRecord(chunk.recordId);
-              ui.floorDrafts.delete(chunk.recordId);
-            },
-            {
-              title: "仅移除插件侧已保存摘要并将对应回合恢复为待整理，绝不触碰酒馆原始聊天楼层",
-            },
-          );
-          delBtn.disabled = j.busy;
-        }
-      }
-
-      row.append(left, right);
-      list.append(row);
-
-      const pendingTurnDraft =
-        chunk.hasActiveRecord && chunk.recordId
-          ? ui.floorDrafts?.get(chunk.recordId)
-          : null;
-      if (pendingTurnDraft) {
-        renderDraftBox(
-          ui,
-          list,
-          pendingTurnDraft,
-          async () => {
-            await j.adoptFloorDraft(pendingTurnDraft);
-            ui.floorDrafts.delete(chunk.recordId);
-          },
-          () => {
-            ui.floorDrafts.delete(chunk.recordId);
-            ui.render();
-          },
-        );
-      }
     }
-    batchBox.append(list);
-    renderRangePager(ui, batchBox, pageInfo);
+
+    const list = E("div", undefined, "sj-summary-select-list");
+    for (let i = 0; i < pageRecords.length; i++) {
+      const rec = pageRecords[i];
+      const globalIdx = pageStart + i;
+      const checked = ui.selectedSummaryIds.has(rec.id);
+      const isAnchor = ui.summaryRangeAnchor === rec.id;
+      const row = E(
+        "button",
+        undefined,
+        `sj-summary-select-row${checked ? " is-selected" : ""}${isAnchor ? " is-anchor" : ""}`,
+      );
+      row.type = "button";
+      row.dataset.sjRecordId = rec.id;
+      row.setAttribute("aria-pressed", String(checked));
+
+      const floorTag =
+        Array.isArray(rec.floorRange) && rec.floorRange[0] !== rec.floorRange[1]
+          ? `#${rec.floorRange[0]}–${rec.floorRange[1]}`
+          : `#${rec.index ?? 0}`;
+      const dateTag = rec.date?.value ? formatDateLabel(rec.date) : "";
+      const snippet = String(rec.text ?? "").replace(/\s+/g, " ").trim().slice(0, 48);
+
+      row.append(
+        E("span", checked ? "✓" : "", "sj-check-box"),
+        E("strong", floorTag, "sj-floor-tag"),
+        dateTag ? E("small", dateTag, "sj-date-tag") : "",
+        E("span", snippet + (String(rec.text ?? "").trim().length > 48 ? "…" : ""), "sj-snippet"),
+      );
+
+      row.onclick = (ev) => {
+        const useRange = ev.shiftKey || ui.summaryRangeMode;
+        if (useRange && ui.summaryRangeAnchor) {
+          const anchorIdx = filteredRecords.findIndex((x) => x.id === ui.summaryRangeAnchor);
+          if (anchorIdx >= 0) {
+            const lo = Math.min(anchorIdx, globalIdx);
+            const hi = Math.max(anchorIdx, globalIdx);
+            for (let k = lo; k <= hi; k++) ui.selectedSummaryIds.add(filteredRecords[k].id);
+            ui.summaryRangeAnchor = ui.summaryRangeMode ? null : rec.id;
+            ui.render();
+            return;
+          }
+        }
+        if (ui.summaryRangeMode) {
+          ui.selectedSummaryIds.add(rec.id);
+          ui.summaryRangeAnchor = rec.id;
+        } else {
+          if (checked) ui.selectedSummaryIds.delete(rec.id);
+          else ui.selectedSummaryIds.add(rec.id);
+          ui.summaryRangeAnchor = rec.id;
+        }
+        ui.render();
+      };
+      list.append(row);
+    }
+    picker.append(list);
+
+    if (totalPages > 1) {
+      const pager = E("div", undefined, "sj-pager");
+      const prevBtn = ui.button(pager, "上一页", () => {
+        ui.summaryPickerPage = Math.max(1, ui.summaryPickerPage - 1);
+        ui.render();
+      });
+      prevBtn.disabled = ui.summaryPickerPage <= 1;
+      pager.append(E("small", `第 ${ui.summaryPickerPage} / ${totalPages} 页 · 共 ${filteredRecords.length} 条`));
+      const nextBtn = ui.button(pager, "下一页", () => {
+        ui.summaryPickerPage = Math.min(totalPages, ui.summaryPickerPage + 1);
+        ui.render();
+      });
+      nextBtn.disabled = ui.summaryPickerPage >= totalPages;
+      picker.append(pager);
+    }
   }
+  p.append(consolidateSection);
 
   // 3. 运行模式与摘要方式
   const modeBox = disclosure(p, "运行模式与摘要方式", false, "", "tasks:mode");
@@ -536,84 +609,11 @@ export function taskView(ui, p) {
   });
   if (!disabled) {
     const extBtn = ui.button(modeRow, "仅从正文提取已有标签", () =>
-      organize(j, 0, j.src.length - 1, false, { extractOnly: true }),
+      organize(j, 0, maxFloor, false, { extractOnly: true }),
     );
     extBtn.disabled = locked || !j.src.length;
   }
   modeBox.append(modeRow);
-
-  // 4. 指定楼层范围与重新摘（楼层号严格 0-based，自动顺延且不卡旧草稿 0）
-  const rangeBox = disclosure(p, "指定楼层范围与重新摘");
-  const defaultStart = winState.defaultRange.start;
-  const defaultEnd = winState.defaultRange.end;
-  const nextRangeKey = `${j.db.revision}:${defaultStart}:${defaultEnd}:${j.src.length}`;
-  if (ui.rangeStateKey !== nextRangeKey) {
-    ui.rangeStateKey = nextRangeKey;
-    ui.rangeStartInput = String(defaultStart);
-    ui.rangeEndInput = String(defaultEnd);
-  }
-  rangeBox.append(
-    E(
-      "small",
-      winState.defaultRange.hasPending
-        ? `已自动定位未整理起点：第 ${defaultStart}–${defaultEnd} 楼（酒馆楼层编号 0–${Math.max(0, j.src.length - 1)}，隐藏楼层也会正常纳入对应回合）。`
-        : `当前分支 0–${Math.max(0, j.src.length - 1)} 楼对应的完整回合均已整理，如需更新可使用「重新摘范围已有摘要」。`,
-      "sj-help",
-    ),
-  );
-  const makeRangeInput = (labelText, value, onChange) => {
-    const wrap = E("label", labelText);
-    const input = E("input");
-    input.type = "number";
-    input.min = "0";
-    input.value = value;
-    input.oninput = () => onChange(input.value);
-    wrap.append(input);
-    rangeBox.append(wrap);
-    return input;
-  };
-  const from = makeRangeInput("起始楼层（自 0 起）", ui.rangeStartInput, (v) => {
-    ui.rangeStartInput = v;
-  });
-  const to = makeRangeInput("结束楼层", ui.rangeEndInput, (v) => {
-    ui.rangeEndInput = v;
-  });
-  const parseRange = () => {
-    const rawFrom = String(from.value ?? "").trim();
-    const rawTo = String(to.value ?? "").trim();
-    if (rawFrom === "" || rawTo === "")
-      throw Error("请填写完整的起始楼层与结束楼层");
-    const a = Number.parseInt(rawFrom, 10);
-    const b = Number.parseInt(rawTo, 10);
-    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < a || b >= j.src.length)
-      throw Error(`楼层范围无效，请输入 0 至 ${Math.max(0, j.src.length - 1)} 之间的整数且起始不大于结束`);
-    return [a, b];
-  };
-  const rangeRow = E("div", undefined, "sj-inline-row");
-  ui.button(rangeRow, "整理指定范围", () => {
-    const [a, b] = parseRange();
-    return organize(j, a, b, false);
-  }).disabled = locked || !j.src.length;
-  ui.button(rangeRow, "合并总结该范围", () => {
-    const [a, b] = parseRange();
-    return j.consolidateRange({
-      startIndex: a,
-      endIndex: b,
-      label: `第 ${a}–${b} 楼范围总结`,
-    });
-  }).disabled = locked || !db.records.some((r) => r.valid);
-  ui.button(rangeRow, "重新摘范围已有摘要", () => {
-    const [a, b] = parseRange();
-    return organize(j, a, b, true);
-  }).disabled = locked || !j.src.length;
-  rangeBox.append(
-    rangeRow,
-    E(
-      "small",
-      "指定范围与重新摘均统一走「总结」链路；重新摘会先保存草稿，由你审阅确认采用后再替换旧摘要。",
-      "sj-help",
-    ),
-  );
 
   // 5. 记忆分支版本管理
   if ((db.branches?.length ?? 0) > 1 || db.branchAlert) {

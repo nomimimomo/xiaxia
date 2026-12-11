@@ -21,7 +21,76 @@ export function isUserInputSource(source) {
 }
 
 const STATUS_BLOCK_RE =
-  /<(?:time|date|datetime|status|status_bar|statusbar|stat|hud|panel|info|meta|btztl|scene|world_state|current_state|状态栏|状态|当前状态|角色状态|日期|时间|当前时间|剧情时间)[^>]*>([\s\S]*?)<\/(?:time|date|datetime|status|status_bar|statusbar|stat|hud|panel|info|meta|btztl|scene|world_state|current_state|状态栏|状态|当前状态|角色状态|日期|时间|当前时间|剧情时间)\s*>/gi;
+  /<(time|date|datetime|status|status_bar|statusbar|stat|hud|panel|info|meta|btztl|tarot|scene|world_state|current_state|状态栏|状态|当前状态|角色状态|日期|时间|当前时间|剧情时间)(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/gi;
+const UNLABELED_TIME_RE =
+  /(?:(?<!\d)\d{4}(?:年\d{1,2}月(?:\d{1,2}[日号])?|[-/.]\d{1,2}(?:[-/.]\d{1,2})?)|\d{1,2}月\d{1,2}[日号])(?:[ \t]*(?:星期[一二三四五六日天]|周[一二三四五六日天]|凌晨|清晨|早晨|上午|中午|午后|下午|傍晚|黄昏|晚上|深夜|夜里|\d{1,2}:\d{2}))*/;
+
+function pipeMetadataTimes(text) {
+  return [...String(text ?? "").matchAll(/\[Meta\s*[|｜]([^\]\r\n]*)\]/gi)]
+    .map((m) => cleanMetaValue(m[1].split(/[|｜]/)[0]))
+    .filter(Boolean);
+}
+
+function labeledTimes(text) {
+  return [...text.matchAll(
+    /(?:\*\*|__)?(?:【|\[)?(?:当前日期|剧情日期|故事日期|日期|当前时间|剧情时间|时间)(?:】|\])?(?:\*\*|__)?\s*[:：|｜=]\s*([^\n<>|｜]+)/g,
+  )].map((x) => x[1]);
+}
+
+// Shared by the calendar and the handbook. Hidden RP floors still participate
+// in summarization, but only plugin-owned hidden floors appear in this view.
+export function isCalendarEligibleSource(source) {
+  return Boolean(
+    source &&
+    !source.excluded &&
+    !source.isTrueSystem &&
+    !((source.system || source.hidden || source.is_system) && !source.owned),
+  );
+}
+
+export function cleanPreviewSnippet(raw, maxLen = 120) {
+  const limit = Number.isFinite(maxLen) ? Math.max(0, Math.floor(maxLen)) : 120;
+  if (!limit) return "";
+  const text = String(raw ?? "");
+  const noise = new Set([
+    "tarot", "btztl", "think", "thinking", "reasoning", "milktea",
+    "script", "style",
+  ]);
+  const stack = [];
+  let clean = "";
+  let end = 0;
+  for (const m of text.matchAll(/<!--[\s\S]*?(?:-->|$)|<\/?([a-z][\w:-]*)\b[^>]*>/gi)) {
+    if (!stack.length) clean += text.slice(end, m.index);
+    const tag = m[1]?.toLowerCase();
+    if (noise.has(tag)) {
+      if (/^<\//.test(m[0])) {
+        const open = stack.lastIndexOf(tag);
+        if (open >= 0) stack.length = open;
+      } else if (!/\/\s*>$/.test(m[0])) {
+        stack.push(tag);
+      }
+    }
+    if (!stack.length) clean += " ";
+    end = m.index + m[0].length;
+  }
+  if (!stack.length) clean += text.slice(end);
+  clean = clean
+    .replace(/\[(?:Meta|Card|Reading|Question)\s*[|｜][^\]]*(?:\]|$)/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (clean.length <= limit) return clean;
+  // Only retain complete sentences. If none fits, show an ellipsis rather
+  // than a severed word or half of a narrative sentence.
+  const boundaries = [...clean.matchAll(/[。！？!?]+[”’」』"')）]*|\.(?=\s|$)/g)]
+    .filter((m) => m.index + m[0].length <= limit - 1);
+  const last = boundaries.at(-1);
+  return (last ? clean.slice(0, last.index + last[0].length).trimEnd() : "") + "…";
+}
 
 const META_PLACEHOLDER_RE =
   /^(?:unknown|none|null|n\/a|na|未知|无|暂无|未提及|未明确|未说明|未提供|待确认|待定|时间待定|时间待确认|日期待定|日期待确认|地点未知|地点未提及|人物未提及|不详|—+|-+|空)$/i;
@@ -31,6 +100,7 @@ const LEADING_DECOR_RE =
 
 function normalizeStatusBlock(block) {
   return String(block ?? "")
+    .replace(/\[(?:Card|Reading|Question)\s*[|｜][^\]]*(?:\]|$)/gi, " ")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|dd|dt)>/gi, "\n")
     .replace(/<\/t[dh]>/gi, " | ")
@@ -73,11 +143,13 @@ export function extractRawMetadata(raw, summary = "", anchor = "") {
   const rawText = String(raw ?? "");
   const sumText = String(summary ?? "");
   const statusBlocks = [...rawText.matchAll(STATUS_BLOCK_RE)]
-    .map((x) => normalizeStatusBlock(x[1]))
+    .sort((a, b) =>
+      Number(b[1].toLowerCase() === "tarot") - Number(a[1].toLowerCase() === "tarot"))
+    .map((x) => normalizeStatusBlock(x[2]))
     .filter(Boolean);
   const pools = [...statusBlocks, sumText, rawText].filter(Boolean);
 
-  let time = "";
+  let time = pipeMetadataTimes(rawText).find((x) => recognizeDate(x, anchor).value) ?? "";
   let location = "";
   let people = [];
 
@@ -105,6 +177,13 @@ export function extractRawMetadata(raw, summary = "", anchor = "") {
           break;
         }
       }
+      // An unlabeled status date still outranks summary/body date labels.
+      if (!time && statusBlocks.includes(pool)) {
+        const date = recognizeDate(pool, anchor);
+        if (date.value && !date.conflict) {
+          time = cleanMetaValue(pool.match(UNLABELED_TIME_RE)?.[0] ?? date.basis);
+        }
+      }
     }
     if (!location) {
       for (const m of pool.matchAll(LOC_LABEL_RE)) {
@@ -127,45 +206,33 @@ export function extractRawMetadata(raw, summary = "", anchor = "") {
     if (time && location && people.length) break;
   }
 
-  // Fallback for unlabeled date/time lines inside explicit status blocks (e.g., <btztl>2026年5月1日 傍晚 | 咖啡馆</btztl>)
-  if (!time && statusBlocks.length) {
-    const UNLABELED_TIME_RE =
-      /(?:(?<!\d)\d{4}(?:年\d{1,2}月(?:\d{1,2}[日号])?|[-/.]\d{1,2}(?:[-/.]\d{1,2})?)|\d{1,2}月\d{1,2}[日号])(?:[ \t]*(?:星期[一二三四五六日天]|周[一二三四五六日天]|凌晨|清晨|早晨|上午|中午|午后|下午|傍晚|黄昏|晚上|深夜|夜里|\d{1,2}:\d{2}))*/;
-    for (const block of statusBlocks) {
-      const m = block.match(UNLABELED_TIME_RE);
-      if (m && m[0]) {
-        const cand = cleanMetaValue(m[0]);
-        if (cand && cand.length <= 64) {
-          time = cand;
-          break;
-        }
-      }
-    }
-  }
-
   return { time, location, people };
 }
 
 export function detectStoryDate(raw, summary = "", anchor = "") {
   const text = String(raw ?? "").replace(/<\/?user[_-]?input\b[^>]*>/gi, " ");
   const blocks = [...text.matchAll(STATUS_BLOCK_RE)]
-    .map((x) => normalizeStatusBlock(x[1]))
-    .filter(Boolean);
-  const labels = [
-    ...text.matchAll(
-      /(?:\*\*|__)?(?:【|\[)?(?:当前日期|剧情日期|故事日期|日期|当前时间|剧情时间|时间)(?:】|\])?(?:\*\*|__)?\s*[:：|｜=]\s*([^\n<>|｜]+)/g,
-    ),
-  ].map((x) => x[1]);
+    .map((x) => ({ tag: x[1].toLowerCase(), text: normalizeStatusBlock(x[2]) }));
+  const blockTimes = (tarot) => blocks.filter((x) => tarot === (x.tag === "tarot"))
+    .flatMap((x) => {
+      const labels = labeledTimes(x.text);
+      return labels.length ? labels : [x.text];
+    });
 
-  const structuredValues = [...blocks, ...labels]
-    .map((x) => recognizeDate(x, anchor))
-    .filter((x) => x.value);
-  const bodyValues = [text, String(summary ?? "")]
-    .map((x) => recognizeDate(x, anchor))
-    .filter((x) => x.value);
-  const values = structuredValues.length
-    ? [...structuredValues, ...bodyValues.filter((x) => !x.inferred)]
-    : bodyValues;
+  // Pick the first usable evidence tier. Body reminiscences must not create a
+  // conflict with an explicit current date in a metadata/status block.
+  const tiers = [
+    pipeMetadataTimes(text),
+    blockTimes(true),
+    blockTimes(false),
+    labeledTimes(text),
+    [text, String(summary ?? "")],
+  ];
+  let values = [];
+  for (const tier of tiers) {
+    values = tier.map((x) => recognizeDate(x, anchor)).filter((x) => x.value);
+    if (values.length) break;
+  }
 
   if (!values.length) return unknownDate();
 
@@ -212,7 +279,7 @@ export function sourceDates(db, src = []) {
         r.valid &&
         !r.imported &&
         r.sourceId === source.id &&
-        r.hash === source.hash,
+        (r.hash === source.hash || r.primaryHash === source.hash),
     );
     const userInput = isUserInputSource(source);
     let date = rec?.date;
@@ -222,7 +289,7 @@ export function sourceDates(db, src = []) {
       date = userInput && scanned.inferred ? unknownDate() : scanned;
     }
     if (
-      !excluded.has(source.id) &&
+      isCalendarEligibleSource({ ...source, excluded: excluded.has(source.id) }) &&
       date.value &&
       !date.conflict &&
       !date.anchorInvalid
@@ -242,11 +309,18 @@ export function sourceDates(db, src = []) {
 // and filters undated userinput/system floors out of "日期待确认" to avoid noise.
 export function storyCalendarIndex(db, src = []) {
   const srcById = new Map((src ?? []).map((s) => [s.id, s]));
-  const records = (db?.records ?? []).filter((r) => r.valid);
-  const rawSources = sourceDates(db, src).filter(
+  const datedSources = sourceDates(db, src);
+  const eligibleIds = new Set(
+    datedSources.filter(isCalendarEligibleSource).map((s) => s.id),
+  );
+  const excluded = new Set(db?.settings?.excludedSourceIds ?? []);
+  const records = (db?.records ?? []).filter((r) =>
+    r.valid && (r.imported || (!excluded.has(r.sourceId) &&
+      (!srcById.has(r.sourceId) || eligibleIds.has(r.sourceId)))),
+  );
+  const rawSources = datedSources.filter(
     (s) =>
-      !s.excluded &&
-      !s.isTrueSystem &&
+      isCalendarEligibleSource(s) &&
       !records.some(
         (r) =>
           !r.imported &&
@@ -269,7 +343,7 @@ export function storyCalendarIndex(db, src = []) {
       item: s,
       isUserInput: s.isUserInput,
     })),
-  ];
+  ].filter((entry) => entry.date.value || !entry.isUserInput);
 
   const byDate = {};
   const byMonth = {};
@@ -321,6 +395,7 @@ export function storyCalendarIndex(db, src = []) {
   const defaultPeriod = latestMonth || latestYear || "";
 
   return {
+    entries,
     latestMonth,
     latestYear,
     defaultMode,

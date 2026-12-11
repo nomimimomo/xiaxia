@@ -1,5 +1,6 @@
 import * as M from "./model.js";
 import { archiveRangeInput } from "./archive.js";
+import { singleTurn } from "./tasks.js";
 
 // v1.2 Trigger Separation:
 // - Automatic sliding-window rolling (`automatic.js`) exclusively uses the "摘要" (floor) pipeline.
@@ -18,6 +19,17 @@ export async function organize(
   j.assertNotBusy?.();
   if (j.busy || j.isMainGenerating?.() || j.generation)
     throw Error("请等待当前任务结束");
+  // Old single-row UI callers also enter here. Route a single bounded turn
+  // straight to the atomic API, before any whole-chat refresh or batch planning.
+  if (options.single === true && options.extractOnly !== true) {
+    const ranges = options.ranges?.length ? options.ranges : [{ start, end }];
+    if (ranges.length === 1) {
+      const range = ranges[0];
+      const turn = singleTurn(j.db, j.src, range.start);
+      if (range.start >= turn.startIndex && range.end <= turn.endIndex && range.end >= range.start)
+        return j.summarizeSingleTurn(turn.compositeKey, { redo, adoptDirectly: !!options.adoptDirectly });
+    }
+  }
   await j.refresh();
   const hasRanges = Array.isArray(options?.ranges) && options.ranges.length > 0;
   if (!hasRanges) {

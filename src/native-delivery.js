@@ -18,7 +18,7 @@ export async function deliver(j, plan) {
     false,
     s.role,
   );
-  if (mode === "note" && s.inject) await mirrorNote(j);
+  if (mode === "note" && s.inject) await mirrorNote(j, plan);
   if (mode === "note" && !s.inject && j.db.noteMirrorHash) await removeNote(j);
   j.worldProjection = null;
   if (mode !== "world" || !s.inject) return;

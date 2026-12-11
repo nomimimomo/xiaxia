@@ -1,6 +1,6 @@
 import { summarizeCompleted } from "./src/automatic.js";
 import { filterWorldEntries } from "./src/native-delivery.js";
-import { guardNote } from "./src/mirrors.js";
+import { guardNote, refreshAuthorsNote } from "./src/mirrors.js";
 import { currentStoryDate } from "./src/model.js";
 import { hasActiveChat } from "./src/host-bridge.js";
 import { handoff } from "./src/handoff.js";
@@ -10,6 +10,11 @@ import { APP_VERSION } from "./src/version.js";
 const getContext = () => SillyTavern.getContext();
 const journal = new Journal(getContext);
 const ui = new JournalUI(journal);
+journal.refreshAuthorsNote = () => refreshAuthorsNote(journal, [
+  new URL("../../floating-prompt/index.js", import.meta.url),
+  new URL("../../floating-prompt.js", import.meta.url),
+  new URL("../floating-prompt/index.js", import.meta.url),
+]);
 
 // Mount native SillyTavern inline-drawer aligned with neighboring extensions
 document.querySelector("#sj-drawer")?.remove();
@@ -120,6 +125,7 @@ const sync = () => {
       epoch !== journal.epoch ||
       journal.isPluginDisabled() ||
       journal.busy ||
+      journal._summarizing ||
       journal.isMainGenerating() ||
       !hasActiveChat(getContext())
     )
@@ -167,7 +173,7 @@ for (const name of [
 let completedIds = new Set(),
   normalGeneration = false;
 listen("MESSAGE_RECEIVED", async (index) => {
-  if (journal.isPluginDisabled()) return;
+  if (journal.isPluginDisabled() || journal._summarizing) return;
   await journal.refresh();
   const source = journal.src.find((x) => x.index === index);
   if (source && normalGeneration) completedIds.add(source.id);
@@ -175,7 +181,7 @@ listen("MESSAGE_RECEIVED", async (index) => {
 });
 listen("GENERATION_STARTED", (type, params, dryRun) => {
   // Ignore when plugin is disabled, dry-runs, quiet prompts, and busy plugin tasks
-  if (journal.isPluginDisabled() || dryRun || type === "quiet" || journal.busy)
+  if (journal.isPluginDisabled() || dryRun || type === "quiet" || journal.busy || journal._summarizing)
     return;
   journal.generation = true;
   journal.generationStartedAt = Date.now();
@@ -185,6 +191,7 @@ listen("GENERATION_STARTED", (type, params, dryRun) => {
   if (ui.root.open && ui.view === "tasks") ui.render();
 });
 listen("GENERATION_ENDED", async () => {
+  if (journal._summarizing) return;
   journal.generation = false;
   journal.generationStartedAt = 0;
   const ids = [...completedIds];
@@ -199,6 +206,7 @@ listen("GENERATION_ENDED", async () => {
   if (ui.root.open) ui.render();
 });
 listen("GENERATION_STOPPED", () => {
+  if (journal._summarizing) return;
   completedIds.clear();
   normalGeneration = false;
   journal.generation = false;
@@ -208,6 +216,7 @@ listen("GENERATION_STOPPED", () => {
   if (ui.root.open) ui.render();
 });
 listen("GENERATION_AFTER_COMMANDS", async (type, params, dryRun) => {
+  if (journal._summarizing) return;
   if (journal.isPluginDisabled()) {
     journal.suppressNative = true;
     return;
@@ -252,6 +261,7 @@ listen("CHAT_COMPLETION_PROMPT_READY", (data) => {
     journal.isPluginDisabled() ||
     data.dryRun ||
     journal.busy ||
+    journal._summarizing ||
     !journal.preview?.text
   )
     return;
@@ -265,9 +275,3 @@ listen("CHAT_COMPLETION_PROMPT_READY", (data) => {
   };
 });
 
-journal.refreshAuthorsNote = async () => {
-  const native = await import(
-    new URL("../../../authors-note.js", import.meta.url)
-  );
-  native.setFloatingPrompt();
-};

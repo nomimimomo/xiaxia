@@ -1,12 +1,12 @@
 // Paginated, filterable turn/floor range selector for long chats (1000+ floors).
-import { E } from "./ui-dom.js";
+import { E, disclosure } from "./ui-dom.js";
 
 export const RANGE_PAGE_SIZE = 40;
 
 export function filterTurnChunks(chunks = [], status = "all") {
   if (!Array.isArray(chunks)) return [];
   if (status === "pending") {
-    return chunks.filter((c) => c.status === "pending" || c.pendingCount > 0);
+    return chunks.filter((c) => !c.excluded && (c.status === "pending" || c.pendingCount > 0));
   }
   if (status === "done") {
     return chunks.filter((c) => c.status === "done");
@@ -14,6 +14,7 @@ export function filterTurnChunks(chunks = [], status = "all") {
   if (status === "failed") {
     return chunks.filter((c) => c.status === "failed");
   }
+  if (status === "excluded") return chunks.filter((c) => c.excluded);
   return chunks;
 }
 
@@ -58,9 +59,10 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
 
   const counts = {
     all: chunks.length,
-    pending: chunks.filter((c) => c.status === "pending" || c.pendingCount > 0).length,
+    pending: filterTurnChunks(chunks, "pending").length,
     done: chunks.filter((c) => c.status === "done").length,
     failed: chunks.filter((c) => c.status === "failed").length,
+    excluded: chunks.filter((c) => c.excluded).length,
   };
 
   // Status filter chips
@@ -70,6 +72,7 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
     ["pending", `待整理 (${counts.pending})`],
     ["done", `已整理 (${counts.done})`],
     ["failed", `失败 (${counts.failed})`],
+    ["excluded", `已忽略 (${counts.excluded})`],
   ]) {
     const chip = ui.button(filterBar, label, () => {
       ui.turnFilter = key;
@@ -82,6 +85,7 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
   parent.append(filterBar);
 
   // Range quick select / deselect / jump bar
+  const rangeBox = disclosure(parent, "按楼层/回合区间选择", false, "", "tasks:range-select");
   const rangeBar = E("div", undefined, "sj-range-bar");
   const modeSel = E("select");
   modeSel.className = "sj-range-mode";
@@ -97,6 +101,7 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
   modeSel.value = ui.turnRangeMode;
   modeSel.onchange = () => {
     ui.turnRangeMode = modeSel.value;
+    fromInp.min = toInp.min = ui.turnRangeMode === "turn" ? "1" : "0";
     fromInp.placeholder = ui.turnRangeMode === "turn" ? "起(1)" : "起(0)";
     toInp.placeholder = ui.turnRangeMode === "turn" ? `止(${chunks.length})` : "止楼层";
   };
@@ -116,7 +121,7 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
 
   const toInp = E("input");
   toInp.type = "number";
-  toInp.min = "0";
+  toInp.min = ui.turnRangeMode === "turn" ? "1" : "0";
   toInp.className = "sj-range-num";
   toInp.placeholder = ui.turnRangeMode === "turn" ? `止(${chunks.length})` : "止楼层";
   toInp.setAttribute("aria-label", "区间终点");
@@ -129,7 +134,7 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
   ui.button(rangeBtns, "勾选区间", () => {
     const matched = matchRangeChunks(chunks, fromInp.value, toInp.value, ui.turnRangeMode);
     if (!matched.length) throw Error("该区间内没有匹配的回合");
-    for (const c of matched) ui.selectedBatches.add(c.chunkId);
+    for (const c of matched) if (!c.excluded) ui.selectedBatches.add(c.chunkId);
     callbacks.onSelectionChange?.();
     ui.render();
   });
@@ -144,6 +149,7 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
     const targetNum = Number.parseInt(rawFrom, 10);
     if (!Number.isSafeInteger(targetNum) || targetNum < 0)
       throw Error("请先填写有效的起点编号");
+    if (ui.turnRangeMode === "turn" && targetNum < 1) throw Error("回合号从 1 开始");
     ui.turnFilter = "all";
     const idx =
       ui.turnRangeMode === "turn"
@@ -155,7 +161,7 @@ export function renderRangeControls(ui, parent, chunks, callbacks = {}) {
   });
 
   rangeBar.append(modeSel, fromInp, sep, toInp, rangeBtns);
-  parent.append(rangeBar);
+  rangeBox.append(rangeBar);
 
   const filtered = filterTurnChunks(chunks, ui.turnFilter);
   const pageInfo = paginateChunks(filtered, ui.turnPage, RANGE_PAGE_SIZE);

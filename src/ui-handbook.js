@@ -1,7 +1,7 @@
 import * as M from "./model.js";
 import { formatDateLabel, validDate } from "./time.js";
-import { sourceDates, isUserInputSource } from "./new-date.js";
-import { searchMemories } from "./reading.js";
+import { cleanPreviewSnippet } from "./new-date.js";
+import { searchMemories, timelineItems } from "./reading.js";
 import {
   growthProfiles,
   saveGrowthCorrection,
@@ -14,6 +14,7 @@ import {
   renderMemoryRows,
   renderRecordCard,
   renderSourceReader,
+  bindNarrativeToggle,
 } from "./ui-memories.js";
 
 export function renderHandbook(ui, parent) {
@@ -31,45 +32,45 @@ export function renderHandbook(ui, parent) {
       (ui.calendarFilter === "undated"
         ? "日期待确认"
         : formatDateLabel(ui.calendarFilter));
-    reading.append(E("h2", heading));
+    const head = E("div", undefined, "sj-section-head");
+    head.append(E("h2", heading));
+    const direction = ui.timelineDirection === "desc" ? "desc" : "asc";
+    const sort = ui.button(head, direction === "asc" ? "正序 ↑" : "倒序 ↓", () => {
+      ui.timelineDirection = direction === "asc" ? "desc" : "asc";
+      ui.render();
+    });
+    sort.className = "sj-sort-toggle";
+    sort.title = "按楼层切换正序 / 倒序";
+    sort.setAttribute("aria-label", `按楼层${direction === "asc" ? "正序，切换倒序" : "倒序，切换正序"}`);
+    reading.append(head);
 
-    const srcById = new Map((ui.j.src ?? []).map((s) => [s.id, s]));
-    const isUndatedView = ui.calendarFilter === "undated";
-    const matchedRecords = (db.records ?? [])
-      .filter((r) => {
-        if (!r.valid || !calendarMatch(ui, r)) return false;
-        if (isUndatedView && !r.imported && isUserInputSource(srcById.get(r.sourceId)))
-          return false;
-        return true;
-      })
-      .sort((a, b) => b.index - a.index);
-    for (const rec of matchedRecords) renderRecordCard(ui, reading, rec);
-
-    const matchedSources = sourceDates(db, ui.j.src)
-      .filter(
-        (s) =>
-          !s.excluded &&
-          !(s.system && !s.owned) &&
-          !(isUndatedView && s.isUserInput) &&
-          calendarMatch(ui, s) &&
-          !matchedRecords.some((r) => !r.imported && r.sourceId === s.id),
-      )
-      .sort((a, b) => b.index - a.index);
-
-    for (const source of matchedSources) {
+    // timelineItems and calendarIndex share eligibility, turn deduplication and
+    // undated-user filtering. Never apply a second, divergent visibility rule.
+    const matchedItems = timelineItems(db, ui.j.src, direction)
+      .filter((row) => calendarMatch(ui, row.value));
+    for (const item of matchedItems) {
+      if (item.kind === "record") {
+        renderRecordCard(ui, reading, item.value);
+        continue;
+      }
+      const source = item.value;
       const card = E("article", undefined, "sj-entry");
+      card.dataset.sourceId = source.id;
+      const preview = cleanPreviewSnippet(source.raw);
+      const full = cleanPreviewSnippet(source.raw, Number.MAX_SAFE_INTEGER);
+      const narrative = E("p", preview || "（暂无纯文本片段）", "sj-narrative");
       card.append(
         E(
           "small",
           `${formatDateLabel(source.date)} · 第 ${source.index} 楼 · 原始正文`,
           "sj-entry-meta",
         ),
-        E(
-          "p",
-          source.raw.replace(/<[^>]+>/g, " ").trim().slice(0, 180) || "（暂无纯文本片段）",
-          "sj-narrative",
-        ),
+        narrative,
       );
+      bindNarrativeToggle(ui, card, narrative, `source:${source.id}:${source.hash}`, {
+        preview: preview || "（暂无纯文本片段）",
+        full: full || "（暂无纯文本片段）",
+      });
       ui.button(card, "阅读原文", () =>
         renderSourceReader(ui, card, {
           sourceId: source.id,
@@ -80,7 +81,7 @@ export function renderHandbook(ui, parent) {
       reading.append(card);
     }
 
-    if (!matchedRecords.length && !matchedSources.length) {
+    if (!matchedItems.length) {
       reading.append(E("p", "这一时间范围暂未记录到对应剧情。", "sj-empty"));
     }
     parent.append(reading);

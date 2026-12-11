@@ -2,6 +2,7 @@ import {
   detectStoryDate,
   extractRawMetadata,
   isUserInputSource,
+  cleanPreviewSnippet,
   sourceDates,
 } from "./new-date.js";
 import { mergeBook, validateBook } from "./transfer.js";
@@ -493,7 +494,7 @@ export const defaults = {
 export function fresh(owner) {
   return {
     schema: 1,
-    formatVersion: "1.4",
+    formatVersion: "1.5",
     bookId: uid(),
     owner,
     revision: 0,
@@ -642,18 +643,20 @@ const SYSTEM_MESSAGE_TYPES = new Set([
 ]);
 
 export function isTrueSystemMessage(m) {
-  if (!m || !m.is_system) return false;
+  if (!m) return false;
   if (hiddenOwner(m)) return false;
+  if (m.is_user) return false;
+  const role = String(m.role ?? "").trim().toLowerCase();
+  if (["system", "tool", "function"].includes(role)) return true;
+  if (!m.is_system) return false;
   const extraType = String(m.extra?.type ?? "").trim().toLowerCase();
-  if (extraType && SYSTEM_MESSAGE_TYPES.has(extraType)) return true;
-  if (
-    !m.is_user &&
-    /^system$/i.test(String(m.name ?? "").trim()) &&
-    !Array.isArray(m.swipes)
-  ) {
+  if (SYSTEM_MESSAGE_TYPES.has(extraType) || /^(?:tool|function)$/.test(extraType))
     return true;
-  }
-  return false;
+  // System notices may have swipes too; their presence is not a role marker.
+  if (/^(?:\[system\]|system)$/i.test(String(m.name ?? "").trim())) return true;
+  // A hidden auxiliary floor can consist entirely of status/tool output. Keep
+  // explicit assistant replies and ordinary manually hidden narrative intact.
+  return role !== "assistant" && !cleanPreviewSnippet(m.mes);
 }
 
 const MANUAL_SUMMARY_HEADING_RE =

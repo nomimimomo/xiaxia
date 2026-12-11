@@ -1,6 +1,32 @@
 import { fingerprint, clone, exportBook } from "./model.js";
 import { validateBook } from "./transfer.js";
 import { setFloatingPromptDom } from "./host-bridge.js";
+
+// Host adapter: module refresh when available, with the native input event as
+// the fallback. No DOM or native module is required in backend-only tests.
+export async function refreshAuthorsNote(j, urls = [], load = (url) => import(url)) {
+  let moduleSynced = false;
+  for (const url of urls) {
+    try {
+      const native = await load(url);
+      if (typeof native.setFloatingPrompt !== "function") continue;
+      await native.setFloatingPrompt();
+      moduleSynced = true;
+      break;
+    } catch {}
+  }
+  const input = globalThis.document?.querySelector?.("#extension_floating_prompt");
+  let inputSynced = false;
+  if (input) {
+    input.value = String(j.context().chatMetadata.note_prompt ?? "");
+    const NativeEvent = input.ownerDocument?.defaultView?.Event ?? globalThis.Event;
+    if (typeof input.dispatchEvent === "function" && typeof NativeEvent === "function") {
+      input.dispatchEvent(new NativeEvent("input", { bubbles: true }));
+      inputSynced = true;
+    }
+  }
+  return { moduleSynced, inputSynced, synced: moduleSynced || inputSynced };
+}
 export async function readWorld(j, name) {
   j.assert();
   if (!name.trim()) throw Error("请选择目标 User 世界书");
@@ -114,7 +140,7 @@ async function noteParts(j) {
     outside: note.slice(0, start) + note.slice(finish + end.length),
   };
 }
-export async function mirrorNote(j) {
+export async function mirrorNote(j, plan = null) {
   j.assert();
   if (j.db.settings.inject && j.db.settings.deliveryMode !== "note")
     throw Error("请先关闭默认和宏注入，再同步作者注释，避免重复发送");
@@ -125,16 +151,22 @@ export async function mirrorNote(j) {
   const before = parts.note,
     oldHash = j.db.noteMirrorHash;
   const oldSources = j.db.noteMirrorSources;
-  const text = String(j.preview?.text ?? "").trim();
+  const projection = plan ?? j.preview;
+  const text = String(projection?.text ?? "").trim();
   const region = text ? begin + "\n" + text + "\n" + end : "";
   if (!text && !parts.region) return;
   const snapshot = {
     records: j.db.records
       .filter((r) => r.valid)
       .map((r) => ({ id: r.id, revision: r.revision, hash: r.hash })),
-    chosen: j.preview?.chosen ?? [],
+    chosen: projection?.chosen ?? [],
   };
-  if (parts.region === region) return;
+  if (parts.region === region) {
+    setFloatingPromptDom(c.chatMetadata.note_prompt);
+    const sync = await j.refreshAuthorsNote?.();
+    if (j.preview) j.preview.authorsNote = sync ?? { synced: false };
+    return;
+  }
   c.chatMetadata.note_prompt = parts.outside + region;
   if (text) {
     j.db.noteMirrorHash = await fingerprint(region);
@@ -146,12 +178,14 @@ export async function mirrorNote(j) {
   try {
     await j.save();
     setFloatingPromptDom(c.chatMetadata.note_prompt);
-    await j.refreshAuthorsNote?.();
+    const sync = await j.refreshAuthorsNote?.();
+    if (j.preview) j.preview.authorsNote = sync ?? { synced: false };
   } catch (e) {
     if (epoch === j.epoch) {
       c.chatMetadata.note_prompt = before;
       j.db.noteMirrorHash = oldHash;
       j.db.noteMirrorSources = oldSources;
+      setFloatingPromptDom(before);
     }
     throw e;
   }
@@ -170,29 +204,11 @@ export async function removeNote(j) {
   setFloatingPromptDom(parts.outside);
 }
 export async function guardNote(j) {
-  if (!j.db?.noteMirrorHash) return;
-  await j.refresh();
-  const snapshot = j.db.noteMirrorSources;
-  const selected = new Set(snapshot?.chosen ?? []);
-  const current = [
-    ...j.db.records,
-    ...j.db.archives,
-    ...j.db.events,
-    ...j.db.anniversaries,
-  ];
-  const stale =
-    !snapshot ||
-    [...selected].some((id) => !current.some((r) => r.id === id && r.valid)) ||
-    snapshot.records.some(
-      (v) =>
-        !j.db.records.some(
-          (r) =>
-            r.id === v.id &&
-            r.valid &&
-            r.hash === v.hash &&
-            r.revision === v.revision,
-        ),
-    );
-  if (stale || (j.db.settings.inject && j.db.settings.deliveryMode !== "note"))
+  if (!j.db) return;
+  const s = j.db.settings;
+  // A missing/old selection snapshot is not permission to delete a valid note
+  // before generation. The normal inject/deliver pass updates its projection.
+  if (j.isPluginDisabled?.() || s.pluginDisabled || s.summaryMode === "disabled" ||
+      !s.inject || s.deliveryMode !== "note")
     await removeNote(j);
 }

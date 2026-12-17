@@ -1,12 +1,12 @@
 {
-  "display_name": "往事手账",
+  "display_name": "今日说法",
   "loading_order": 50,
   "requires": [],
   "optional": [],
   "js": "index.js",
   "css": "style.css",
   "author": "Story Journal",
-  "version": "1.5",
+  "version": "1.6",
   "auto_update": false,
   "generate_interceptor": "storyJournalHandoff"
 }

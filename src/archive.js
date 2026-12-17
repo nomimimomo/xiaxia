@@ -1,9 +1,22 @@
-import { activeBranchId, DEFAULT_BRANCH_ID, buildRpTurns, findTurnRecord, stripThinkAndReasoning } from "./model.js";
+import { sortTimeline } from "./reading.js";
+import { contextEligible, activeBranchId, DEFAULT_BRANCH_ID, buildRpTurns, findTurnRecord, stripThinkAndReasoning } from "./model.js";
+
+function usableArchive(a, records) {
+  return !a.displayOnly && a.sources?.length && a.sources.every(s =>
+    records.some(r => r.id === s.id && r.revision === s.revision));
+}
+
+// A higher layer occupies its earliest source's position.
+function orderedUnits(records, units) {
+  const rank = new Map(records.map((r,i) => [r.id,i]));
+  const first = unit => Math.min(...unit.sources.map(s => rank.get(s.id)));
+  return units.sort((a,b) => first(a)-first(b)).map(({date,text}) => ({date,text}));
+}
 
 export function archiveInput(db, period) {
-  const records = db.records.filter(
-    (r) => r.valid && !r.imported && (r.branchId ?? DEFAULT_BRANCH_ID) === activeBranchId(db) && r.date.value.startsWith(period),
-  );
+  const records = sortTimeline(db.records.filter(
+    (r) => contextEligible(db, r, { allowRetired: true }) && !r.date?.conflict && r.date?.value?.startsWith(period),
+  ));
   if (!records.length) throw Error("该年月没有可整理的有效来源");
   const ids = new Set(records.map((r) => r.id)),
     covered = new Set(),
@@ -15,7 +28,7 @@ export function archiveInput(db, period) {
         !a.imported && (a.branchId ?? DEFAULT_BRANCH_ID) === activeBranchId(db) &&
         (a.period === period ||
           (period.length === 4 && a.period?.startsWith(period + "-"))) &&
-        a.sources.every((s) => ids.has(s.id)),
+        usableArchive(a, records),
     )
     .sort(
       (a, b) =>
@@ -23,7 +36,7 @@ export function archiveInput(db, period) {
     );
   for (const a of bases) {
     if (a.sources.some((s) => covered.has(s.id))) continue;
-    units.push({ date: a.period, text: stripThinkAndReasoning(a.text) });
+    units.push({ sources: a.sources, date: a.period, text: stripThinkAndReasoning(a.text) });
     a.sources.forEach((s) => covered.add(s.id));
   }
   for (const r of records) {
@@ -32,7 +45,7 @@ export function archiveInput(db, period) {
       throw Error(
         "部分细节已经退出，且没有有效归档承接；不能凭空重建。请先核对失效来源。",
       );
-    units.push({ date: r.date.value, text: stripThinkAndReasoning(r.text) });
+    units.push({ sources: [r], date: r.date.value, text: stripThinkAndReasoning(r.text) });
     covered.add(r.id);
   }
   const events = db.events
@@ -40,7 +53,7 @@ export function archiveInput(db, period) {
       (e) =>
         e.valid &&
         (e.protected || e.importance >= 3) &&
-        e.sources.some((id) => ids.has(id)),
+        !e.displayOnly && e.sources.length && e.sources.every((id) => ids.has(id)),
     )
     .map((e) => ({
       date: e.date?.value ?? "",
@@ -49,7 +62,7 @@ export function archiveInput(db, period) {
     }));
   return {
     sources: records.map((r) => ({ id: r.id, revision: r.revision })),
-    units,
+    units: orderedUnits(records, units),
     events,
   };
 }
@@ -64,20 +77,19 @@ export function archiveRangeInput(db, src, { startIndex, endIndex, turnIds, labe
   const all = buildRpTurns(db, src);
   if (hasIds && [...wanted].some((id) => !all.some((t) => t.id === id))) throw Error("所选回合已不存在");
   const turns = all.filter((t) => (!hasIds || wanted.has(t.id)) && (startIndex === undefined || t.endIndex >= startIndex && t.startIndex <= endIndex));
-  const records = [...new Map(turns.map((t) => findTurnRecord(db, t)).filter(Boolean).map((r) => [r.id, r])).values()];
+  const records = sortTimeline([...new Map(turns.map((t) => findTurnRecord(db, t)).filter(r => contextEligible(db, r, { allowRetired: true })).map((r) => [r.id, r])).values()]);
   if (!records.length) throw Error("所选范围没有有效摘要，请先整理该范围");
-  const selectedIds = new Set(records.map((r) => r.id));
   const covered = new Set(), units = [];
-  for (const a of db.archives.filter((a) => a.valid && !a.imported && (a.branchId ?? DEFAULT_BRANCH_ID) === activeBranchId(db) && a.sources?.length && a.sources.every((s) => selectedIds.has(s.id)))) {
+  for (const a of db.archives.filter((a) => a.valid && !a.imported && (a.branchId ?? DEFAULT_BRANCH_ID) === activeBranchId(db) && usableArchive(a, records))) {
     if (a.sources.some((s) => covered.has(s.id))) continue;
-    units.push({ date: a.period ?? "", text: stripThinkAndReasoning(a.text) });
+    units.push({ sources: a.sources, date: a.period ?? "", text: stripThinkAndReasoning(a.text) });
     a.sources.forEach((s) => covered.add(s.id));
   }
   for (const r of records) {
     if (covered.has(r.id)) continue;
     if (r.retired) throw Error("所选范围存在已退出且无有效归档承接的来源");
-    units.push({ date: r.date?.value ?? "", text: stripThinkAndReasoning(r.text) });
+    units.push({ sources: [r], date: r.date?.value ?? "", text: stripThinkAndReasoning(r.text) });
   }
   return { kind: "range", rangeStart: Math.min(...turns.map((t) => t.startIndex)), rangeEnd: Math.max(...turns.map((t) => t.endIndex)),
-    label: String(label).trim() || "范围总结", sources: records.map((r) => ({ id: r.id, revision: r.revision })), units };
+    label: String(label).trim() || "范围总结", sources: records.map((r) => ({ id: r.id, revision: r.revision })), units: orderedUnits(records, units) };
 }

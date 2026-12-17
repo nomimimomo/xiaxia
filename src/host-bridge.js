@@ -108,119 +108,69 @@ export function splitChatFile(data) {
   return { chatMetadata: {}, messages: data.slice() };
 }
 
-export function listConnectionProfiles(c) {
-  const disabled = c?.extensionSettings?.disabledExtensions;
-  if (Array.isArray(disabled) && disabled.includes("connection-manager")) {
-    return {
-      available: false,
-      profiles: [],
-      unsupported: [],
-      reason:
-        "酒馆「连接管理器（Connection Manager）」未启用，请先在酒馆启用并配置连接方案。",
-    };
-  }
-  const svc = c?.ConnectionManagerRequestService;
-  const rawList = c?.extensionSettings?.connectionManager?.profiles;
-  const profiles = [];
-  const unsupported = [];
-  if (Array.isArray(rawList)) {
-    const apiMap = c?.CONNECT_API_MAP;
-    const allowed = (() => {
+
+export function listConnectionProfiles(context, binding = "") {
+  const profiles = [], unsupported = [];
+  const result = (state, reason, bindingValid = false) => ({
+    state, reason, profiles, unsupported, bindingValid,
+    available: state === "ready" || state === "invalidBinding",
+    canSend: state === "ready" && bindingValid,
+  });
+  try {
+    const c = typeof context === "function" ? context() : context;
+    const settings = c?.extensionSettings;
+    if (!settings) return result("loading", "等待酒馆设置加载");
+    if (settings.disabledExtensions?.includes("connection-manager"))
+      return result("disabled", "连接管理器未启用");
+    const svc = c.ConnectionManagerRequestService;
+    if (typeof svc?.sendRequest !== "function")
+      return result("serviceMissing", "连接管理器缺少独立请求服务");
+    const raw = settings.connectionManager?.profiles;
+    // One malformed provider can make the host's aggregate filter throw.
+    let supported;
+    try { supported = svc.getSupportedProfiles?.(); }
+    catch {
+      if (!Array.isArray(raw) || typeof svc.isProfileSupported !== "function") throw Error();
+    }
+    const list = raw ?? supported;
+    if (!Array.isArray(list) || (supported !== undefined && !Array.isArray(supported)))
+      throw Error();
+    if (!list.length) return result("empty", "连接管理器尚无配置");
+    const ids = new Set(), duplicates = new Set();
+    for (const p of list) {
+      if (ids.has(p?.id)) duplicates.add(p?.id);
+      ids.add(p?.id);
+    }
+    let failed = false;
+    for (const p of list) {
+      const id = p?.id;
+      if (typeof id !== "string" || !id.trim() || id !== id.trim()) continue;
+      const item = {id, name:String(p.name || id), api:String(p.api || ""), model:String(p.model || "")};
+      let ok = false;
       try {
-        return svc?.getAllowedTypes?.() ?? { openai: true, textgenerationwebui: true };
-      } catch {
-        return { openai: true, textgenerationwebui: true };
-      }
-    })();
-    for (const p of rawList) {
-      if (!p || typeof p !== "object" || !p.id) continue;
-      const item = {
-        id: String(p.id),
-        name: String(p.name || p.id),
-        api: String(p.api || ""),
-        model: String(p.model || ""),
-      };
-      if (!p.api) {
-        unsupported.push({ ...item, reason: "未绑定 API 类型" });
-        continue;
-      }
-      let supported = false;
-      let reason = "";
-      if (typeof svc?.isProfileSupported === "function") {
-        try {
-          supported = !!svc.isProfileSupported(p);
-          if (!supported) reason = "当前连接类型暂不支持独立摘要请求";
-        } catch {
-          supported = false;
-          reason = "连接配置包含酒馆未识别的 API 类型";
+        if (!duplicates.has(id) && item.api && (!supported || supported.some(x=>x?.id === id))) {
+          if (typeof svc.isProfileSupported === "function") ok = svc.isProfileSupported(p) === true;
+          else if (supported) ok = true;
+          else if (c.CONNECT_API_MAP) {
+            const m = c.CONNECT_API_MAP[item.api];
+            const allowed = svc.getAllowedTypes?.() ?? {openai:true,textgenerationwebui:true};
+            ok = !!m && Object.hasOwn(allowed,m.selected) && allowed[m.selected] !== false &&
+              (m.selected === "openai" ? !!m.source : m.selected === "textgenerationwebui" && !!m.type);
+          } else ok = item.api === "openai";
         }
-      } else if (apiMap && typeof apiMap === "object") {
-        const mapped = apiMap[p.api];
-        if (!mapped || !Object.hasOwn(allowed, mapped.selected)) {
-          supported = false;
-          reason = "当前连接类型暂不支持独立摘要请求";
-        } else {
-          supported =
-            mapped.selected === "openai"
-              ? !!mapped.source
-              : mapped.selected === "textgenerationwebui"
-                ? !!mapped.type
-                : false;
-          if (!supported) reason = "连接配置缺少必要的 API 来源信息";
-        }
-      } else {
-        supported = true;
-      }
-      if (supported) profiles.push({ ...item, supported: true });
-      else unsupported.push({ ...item, supported: false, reason });
+      } catch { failed = true; }
+      if (ok) profiles.push({...item,supported:true});
+      else unsupported.push({...item,reason:"配置重复、不完整或连接类型暂不支持"});
     }
-    return {
-      available: typeof svc?.sendRequest === "function" || profiles.length > 0,
-      profiles,
-      unsupported,
-      reason: profiles.length
-        ? ""
-        : unsupported.length
-          ? "已读取到酒馆连接配置，但均暂不支持独立请求或未绑定 API。"
-          : "酒馆中尚未创建可用的独立连接配置，请先在酒馆「连接管理器」中新建。",
-    };
+    if (!profiles.length) return failed ? result("readError","连接能力校验失败")
+      : result("unsupported","没有受支持的独立连接");
+    const valid = profiles.some(p=>p.id === binding);
+    if (binding && !valid) return result("invalidBinding","所选独立连接已失效或暂不支持");
+    return result("ready", valid ? "" : "请选择独立 API 连接", valid);
+  } catch {
+    profiles.length = unsupported.length = 0;
+    return result("readError", "读取连接管理器失败，请刷新");
   }
-  if (typeof svc?.getSupportedProfiles === "function") {
-    try {
-      const list = svc.getSupportedProfiles() ?? [];
-      for (const p of list) {
-        if (!p || !p.id) continue;
-        profiles.push({
-          id: String(p.id),
-          name: String(p.name || p.id),
-          api: String(p.api || ""),
-          model: String(p.model || ""),
-          supported: true,
-        });
-      }
-      return {
-        available: true,
-        profiles,
-        unsupported: [],
-        reason: profiles.length
-          ? ""
-          : "酒馆中尚未创建可用的独立连接配置，请先在酒馆「连接管理器」中新建。",
-      };
-    } catch (e) {
-      return {
-        available: false,
-        profiles: [],
-        unsupported: [],
-        reason: "读取酒馆独立连接失败：" + (e?.message || "未知原因"),
-      };
-    }
-  }
-  return {
-    available: false,
-    profiles: [],
-    unsupported: [],
-    reason: "当前酒馆环境未提供独立连接管理接口（ConnectionManagerRequestService）。",
-  };
 }
 
 export function setFloatingPromptDom(text) {

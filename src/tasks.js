@@ -1,4 +1,5 @@
 import {
+  KEY,
   DEFAULT_BRANCH_ID,
   activeBranchId,
   buildRpTurns,
@@ -18,6 +19,7 @@ import {
   log,
 } from "./model.js";
 import { detectStoryDate, extractRawMetadata, isUserInputSource } from "./new-date.js";
+import { canonicalJson } from "./host-bridge.js";
 import { formatDateLabel } from "./time.js";
 import { SUMMARY_SYSTEM_PROMPT } from "./presets.js";
 
@@ -467,6 +469,7 @@ async function runSummaryTaskInner(
     batchSize = null,
     trigger = "manual",
     promptKind = null,
+    expectedKey,
     targetSnapshot = null,
     exportSnapshotId = null,
   } = {},
@@ -478,6 +481,11 @@ async function runSummaryTaskInner(
   const epoch = j.epoch,
     owner = j.owner,
     branchId = activeBranchId(j.db);
+  if (expectedKey) {
+    const turn = singleTurn(j.db,j.src,expectedKey);
+    if (turn.startIndex !== start || turn.endIndex !== end) throw Error("自动摘要目标已改变");
+  }
+  let requestError;
   const resolvedTrigger = trigger === "auto" ? "auto" : "manual";
   const resolvedPromptKind = promptKind ?? "floor";
   const modeLabel = resolvedTrigger === "auto" ? "摘要" : "总结";
@@ -622,7 +630,7 @@ async function runSummaryTaskInner(
     j.assert();
     if (epoch !== j.epoch || j.owner !== owner)
       throw Error("存档已切换，取消旧任务");
-    if (j.runToken !== runToken) {
+    if (j.runToken !== runToken || activeBranchId(j.db) !== branchId || j.isPluginDisabled?.()) {
       const err = Error("已取消当前摘要任务");
       err.isCancelled = true;
       throw err;
@@ -633,6 +641,7 @@ async function runSummaryTaskInner(
   try {
     const s = task.settings,
       promptVersion = await fingerprint(task.prompt);
+    assert();
     task.single = single || task.single;
     task.status = "running";
     task.paused = false;
@@ -745,6 +754,7 @@ async function runSummaryTaskInner(
       while (pendingInBatch.length && !j.stopped && j.runToken === runToken) {
         assert();
         await j.refresh();
+        assert();
         let group = [];
         let input = "";
         const maxPerCall = task.single
@@ -804,6 +814,10 @@ async function runSummaryTaskInner(
         if (!group.length) continue;
         assert();
 
+        if (group.some(g => j.pendingBatch?.keys.includes(g.target.compositeKey) ||
+            j.pendingSummary?.compositeKey === g.target.compositeKey)) throw Error("请先核对待保存摘要");
+        const beforeGroup = clone(j.db);
+        const baseline = canonicalJson(j.context().chatMetadata?.[KEY] ?? null);
         const firstFloor = group[0].startIndex;
         const lastFloor = group.at(-1).endIndex;
         const rangeLabel =
@@ -825,6 +839,7 @@ async function runSummaryTaskInner(
         let lastRaw = "";
         try {
           const systemPrompt = input.slice(0, input.lastIndexOf("\n"));
+          assert();
           const raw = j.raceCancel
             ? await j.raceCancel(j.request(input, s, systemPrompt))
             : await j.request(input, s, systemPrompt);
@@ -996,6 +1011,7 @@ async function runSummaryTaskInner(
           }
           assert();
           batchHadError = true;
+          requestError = e;
           batch.error = e.message;
           for (const x of group) fail(x.target, e.message, lastRaw);
           log(j.db, modeLabel, `第 ${bIdx + 1}/${totalBatches} 项失败：${e.message}`);
@@ -1011,7 +1027,23 @@ async function runSummaryTaskInner(
           total: task.targets.length,
           failed: task.failed.length,
         });
-        await j.save();
+        try {
+          await j.save();
+        } catch (error) {
+          assert();
+          if (!batchHadError || task.done.length > (beforeGroup.tasks.find(t=>t.id===task.id)?.done.length ?? 0)) {
+            error.pendingSave = true;
+            j.db = beforeGroup;
+            const previous = beforeGroup.tasks.find(t=>t.id===task.id);
+            if (previous) previous.status = "interrupted";
+            const snapshot = clone(j.context().chatMetadata[KEY]);
+            j.context().chatMetadata[KEY] = clone(beforeGroup);
+            j.pendingBatch = {epoch,owner,branch:branchId,start,end,id:task.id,
+              keys:group.map(g=>g.target.compositeKey),baseline,snapshot,local:canonicalJson(beforeGroup)};
+          }
+          throw error;
+        }
+        assert();
         await j.hide();
         j.onUpdate?.();
       }
@@ -1051,7 +1083,16 @@ async function runSummaryTaskInner(
           ? "partial"
           : "done";
 
+    if (j.runToken !== runToken) return {status:"stopped"};
+    if (j.stopped) {
+      j.setTaskState?.({running:false,phase:"",outcome:"stopped"});
+      return {status:"stopped"};
+    }
+    assert();
+    const attempt = expectedKey && j.db.settings.autoAttempts?.[expectedKey];
+    if (attempt && typeof attempt === "object") attempt.state = requestError ? "review" : task.status;
     await j.save();
+    assert();
     await j.inject();
 
     const failSummary = task.failed.length
@@ -1088,6 +1129,7 @@ async function runSummaryTaskInner(
               ? `已取消/停止${modeLabel}：本次已完成 ${task.done.length}/${task.targets.length} 回合，任务锁已释放。`
               : `${modeLabel}结束：成功 ${task.done.length} 回合，失败 ${task.failed.length} 回合（${failSummary || "请查看处理详情"}），可直接从失败批次断点续跑。`,
     });
+    return {status:task.status,requestError};
   } catch (e) {
     if (epoch === j.epoch && owner === j.owner && j.runToken === runToken) {
       if (isCancelError(e, j, runToken)) {

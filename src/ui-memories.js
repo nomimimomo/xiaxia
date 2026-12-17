@@ -1,6 +1,7 @@
 import * as M from "./model.js";
 import { formatDateLabel } from "./time.js";
-import { memoryRows } from "./reading.js";
+import { attachmentButton, refreshAnnotations } from "./ui-annotations.js";
+import { memoryRows, sortTimeline } from "./reading.js";
 import { bindLongPress } from "./ui-gestures.js";
 import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
 
@@ -37,43 +38,80 @@ export function bindNarrativeToggle(ui, card, text, key, content = {}) {
   update();
 }
 
-export function renderMemoryRows(ui, parent, rows) {
-  let index = 0;
-  const renderChunk = () => {
-    for (const item of rows.slice(index, index + PAGE_SIZE)) {
-      if (item.kind === "record") renderRecordCard(ui, parent, item.value);
-      else renderArchiveCard(ui, parent, item.value);
-    }
-    index += PAGE_SIZE;
-  };
-  renderChunk();
-  if (index >= rows.length) return;
-  const sentinel = E("div", "继续向下翻阅更早的故事…", "sj-loading");
-  parent.append(sentinel);
-  if (globalThis.IntersectionObserver) {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
-        sentinel.remove();
-        renderChunk();
-        if (index < rows.length) parent.append(sentinel);
-        else observer.disconnect();
-      },
-      { root: ui.root.querySelector("main"), rootMargin: "360px" },
-    );
-    ui.observers.push(observer);
-    observer.observe(sentinel);
-  } else {
-    ui.button(sentinel, "继续翻阅", () => {
-      sentinel.remove();
-      renderChunk();
-      if (index < rows.length) parent.append(sentinel);
+// UI.render disconnects view resources before replacing main. Capture the
+// visible card there so scrolling never writes to the journal or host.
+const positions = new WeakMap();
+export function renderReadingWindow(ui, parent, rows, scope, draw) {
+  if (!rows.length) return;
+  let saved = positions.get(ui);
+  if (!saved) positions.set(ui, saved = new Map());
+  const key = JSON.stringify([ui.j.db.bookId, ui.j.db.activeBranchId, scope]);
+  const last = saved.get(key);
+  const id = row => row.kind + ":" + row.value.id;
+  const at = last ? rows.findIndex(row => id(row) === last.id) : -1;
+  let start = at < 0 ? Math.max(0, rows.length - PAGE_SIZE) : Math.max(0, at - last.slot);
+  let limit = at < 0 ? PAGE_SIZE : last.limit;
+  const page = E("div", undefined, "sj-reading-window");
+  parent.append(page);
+  let cards = [];
+  const render = () => {
+    page.replaceChildren?.();
+    if (start) ui.button(page, "上一页", () => {
+      limit = Math.min(start, PAGE_SIZE);
+      start -= limit;
+      render();
+      page.scrollIntoView?.({block:"start"});
     });
-  }
+    cards = rows.slice(start, start + limit).map(row => {
+      draw(page, row);
+      return page.children[page.children.length - 1];
+    });
+    if (start + limit < rows.length) ui.button(page, "下一页", () => {
+      start += limit;
+      limit = PAGE_SIZE;
+      render();
+      page.scrollIntoView?.({block:"start"});
+    });
+  };
+  render();
+  if (scope !== "memories" && !scope.startsWith("day:")) return;
+  const main = ui.root?.querySelector?.("main");
+  if (!main || !ui.observers) return;
+  ui.observers.push({disconnect() {
+    if (!main.clientHeight || !main.getBoundingClientRect) return;
+    const top = main.getBoundingClientRect().top;
+    let slot = cards.findIndex(card => card.getBoundingClientRect().bottom > top);
+    if (slot < 0) slot = cards.length - 1;
+    saved.set(key, {id:id(rows[start + slot]), slot, limit,
+      offset:cards[slot].getBoundingClientRect().top - top});
+  }});
+  queueMicrotask(() => {
+    if (!page.isConnected || !main.clientHeight || !main.getBoundingClientRect) return;
+    if (at >= 0) {
+      main.scrollTop += cards[at - start].getBoundingClientRect().top -
+        main.getBoundingClientRect().top - last.offset;
+    } else if (!ui.query || scope === "memories") {
+      const end = cards.at(-1).getBoundingClientRect().bottom;
+      main.scrollTop = Math.max(0, main.scrollTop + end - main.getBoundingClientRect().bottom);
+    }
+  });
+}
+
+export function renderMemoryRows(ui, parent, rows, scope = "memories") {
+  renderReadingWindow(ui, parent, rows, scope, (page, item) => {
+    if (item.kind === "record") renderRecordCard(ui, page, item.value);
+    else renderArchiveCard(ui, page, item.value);
+  });
 }
 
 export function renderMemories(ui, parent) {
-  const rows = memoryRows(ui.j.db);
+  const db = ui.j.db;
+  // Legacy archives can still reference a now display-only record.
+  const ordered = memoryRows(db, "asc");
+  const present = new Set(ordered.map(row => row.value.id));
+  const extra = db.records.filter(r => r.valid && r.displayOnly && !present.has(r.id))
+    .map(value => ({kind:"record", value, index:value.index, date:value.date?.value}));
+  const rows = extra.length ? sortTimeline([...ordered, ...extra]) : ordered;
   const activeRows = rows.filter((x) => !x.value?.imported);
   const importedRows = rows.filter((x) => !!x.value?.imported);
 
@@ -83,7 +121,7 @@ export function renderMemories(ui, parent) {
     E(
       "small",
       activeRows.length
-        ? `当前存档 ${activeRows.length} 段记忆，按从近到远排列`
+        ? `当前存档 ${activeRows.length} 段记忆，按剧情正序排列`
         : importedRows.length
           ? `当前存档暂无新摘要 · 下方含 ${importedRows.length} 段往期历史记忆`
           : "",
@@ -138,7 +176,7 @@ export function renderMemories(ui, parent) {
         "sj-history-group",
         `history:${gid}`,
       );
-      renderMemoryRows(ui, box, group.items);
+      renderMemoryRows(ui, box, group.items, "history:" + gid);
     }
     parent.append(histSection);
   }
@@ -168,6 +206,7 @@ export function renderEditable(ui, parent, rec) {
         rec.protected = true;
         rec.revision = (rec.revision ?? 0) + 1;
       }, "人工编辑");
+      await refreshAnnotations(ui.j);
       ui.openEditors.delete(rec.id);
     });
     ui.button(row, "取消", () => {
@@ -208,11 +247,16 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
     ),
   );
   renderEditable(ui, card, a);
-  ui.button(card, "查看关联原文", async () => {
-    for (const source of a.sources ?? []) {
-      const r = ui.j.db.records.find((x) => x.id === source.id);
-      if (r) await renderSourceReader(ui, card, r);
-    }
+  ui.button(card, "查看关联原文", () => {
+    const byId = new Map(ui.j.db.records.map(r => [r.id, r]));
+    const rows = (a.sources ?? []).map(ref => {
+      const value = byId.get(ref.id);
+      return {value, ref, missing:!value || (ref.revision != null && value.revision !== ref.revision)};
+    });
+    // Keep unresolved references in their original slots, with navigation intact.
+    const known = sortTimeline(rows.filter(row => row.value));
+    let next = 0;
+    return renderSourceReader(ui, card, rows.map(row => row.value ? known[next++] : row));
   });
   parent.append(card);
 }
@@ -234,6 +278,7 @@ export function renderRecordCard(ui, parent, r) {
         ? `第 ${r.floorRange[0]}–${r.floorRange[1]} 楼（1 回合）`
         : `第 ${r.index} 楼`;
   const metaParts = [dateText, floorBadge];
+  if (r.displayOnly) metaParts.push("仅展示");
   if (!r.valid) metaParts.push("来源失效");
   if (r.date?.conflict || r.date?.anchorInvalid) metaParts.push("日期依据待核对");
   card.append(E("small", metaParts.join(" · "), "sj-entry-meta"));
@@ -245,7 +290,9 @@ export function renderRecordCard(ui, parent, r) {
       r.structured.time !== dateText &&
       !dateText.includes(r.structured.time)
     ) {
-      structParts.push(`时间：${r.structured.time}`);
+      const time = String(r.structured.time).trim();
+      const clock = time.startsWith(dateText) ? time.slice(dateText.length).replace(/^[ T]+/, "") : time;
+      if (clock) structParts.push("时间：" + clock);
     }
     if (r.structured.location) structParts.push(`地点：${r.structured.location}`);
     if (r.structured.people?.length)
@@ -288,7 +335,7 @@ export function renderRecordCard(ui, parent, r) {
           if (val && date.value !== val) throw Error("日期不合法");
           r.date = { ...date, manual: true, conflict: false, anchorInvalid: false };
           r.revision++;
-        }, "校正剧情日期"),
+        }, "校正剧情日期").then(() => refreshAnnotations(ui.j)),
       );
       ui.button(row, "取消", () => box.remove());
       box.append(row);
@@ -311,6 +358,7 @@ export function renderRecordCard(ui, parent, r) {
         "再次点击确认删摘",
         async () => {
           await ui.j.deleteRecord(r.id);
+          await refreshAnnotations(ui.j);
           ui.floorDrafts.delete(r.id);
           card.remove();
         },
@@ -320,8 +368,9 @@ export function renderRecordCard(ui, parent, r) {
       );
       delBtn.disabled = ui.j.busy;
     }
-    ui.button(card, "关联事件", () => renderEventEditor(ui, card, r));
-    ui.button(card, "加入重要日期", () => ui.seedImportant(r));
+    if (r.valid && !r.retired && !r.imported) attachmentButton(ui, card, r);
+    if (!r.displayOnly) ui.button(card, "关联事件", () => renderEventEditor(ui, card, r));
+    if (!r.displayOnly) ui.button(card, "加入重要日期", () => ui.seedImportant(r));
   } else {
     ui.button(card, "原文来源", () => renderSourceReader(ui, card, r));
   }
@@ -335,6 +384,7 @@ export function renderRecordCard(ui, parent, r) {
       pendingDraft,
       async () => {
         await ui.j.adoptFloorDraft(pendingDraft);
+        await refreshAnnotations(ui.j);
         ui.floorDrafts.delete(r.id);
       },
       () => {
@@ -347,6 +397,7 @@ export function renderRecordCard(ui, parent, r) {
   for (const e of (ui.j.db.events ?? []).filter((x) => x.sources?.includes(r.id))) {
     const d = E("details", undefined, "sj-event-card");
     d.dataset.recordId = e.id;
+    d.dataset.sjDisclosureKey = "event:" + e.id;
     d.append(
       E(
         "summary",
@@ -374,6 +425,7 @@ export function renderRecordCard(ui, parent, r) {
 
   const actions = E("div", undefined, "sj-entry-actions");
   const more = E("details", undefined, "sj-entry-more");
+  more.dataset.sjDisclosureKey = "more:" + r.id;
   more.append(E("summary", "更多"));
   for (const button of [...card.children].filter((x) => x.tagName === "BUTTON")) {
     if (["编辑记录", "原文来源", "重新摘", "删除摘要"].includes(button.textContent))
@@ -389,50 +441,74 @@ export function renderRecordCard(ui, parent, r) {
   parent.append(card);
 }
 
-export async function renderSourceReader(ui, parent, r) {
+export async function renderSourceReader(ui, parent, input) {
+  const main = parent.closest?.("main");
+  const restore = main?.scrollTop;
   parent.querySelector("[data-source-reader]")?.remove();
-  const source = await ui.j.readSource(r);
-  if (!source) {
-    parent.append(E("p", "原文不可用：属于往期导入历史或原楼层已删除。", "sj-help"));
-    return;
-  }
-  const d = E("details", undefined, "sj-source-reader");
-  d.open = true;
-  d.dataset.sourceReader = "1";
-  d.append(
-    E(
-      "summary",
-      source.matches
-        ? source.oldSwipe
-          ? "原始 Swipe 版本 · 不改变当前选择"
-          : "原始聊天正文 · 保持当前隐藏状态"
-        : "当前楼层内容已变化，以下并非该条旧记忆的原始版本",
-    ),
-    E("pre", source.raw),
-  );
-  const row = E("div", undefined, "sj-inline-row");
-  if (!ui.isReadonly()) {
-    ui.button(row, "跳转正文", async () => {
-      await ui.j.refresh();
-      const now = ui.j.src.find((x) => x.id === r.sourceId);
-      if (!now) throw Error("原楼层已不存在");
-      await ui.j.navigate?.(now.index);
-      const target = document.querySelector(`#chat .mes[mesid="${now.index}"]`);
-      if (!target) throw Error("原楼层尚未渲染，仍可在手账内直接阅读");
-      if (!target.getClientRects().length)
-        throw Error("原楼层当前处于隐藏状态，可在手账内阅读或主动恢复显示");
-      ui.root.close();
-      target.scrollIntoView({ block: "center", behavior: "smooth" });
+  const entries = Array.isArray(input) ? input : [{value:input}];
+  const {db, epoch} = ui.j;
+  const branch = db.activeBranchId;
+  let serial = 0;
+  const show = async (index) => {
+    const ticket = ++serial;
+    parent.querySelector("[data-source-reader]")?.remove();
+    const entry = entries[index];
+    const r = entry?.value;
+    const d = E("details", undefined, "sj-source-reader");
+    d.open = true;
+    d.dataset.sourceReader = "1";
+    const floors = r?.floorRange?.[0] !== r?.floorRange?.[1] ? r.floorRange.join("–") : r?.index;
+    const progress = entries.length ? (index + 1) + " / " + entries.length : "无关联原文";
+    d.append(E("summary", progress + (floors != null ? " · 第 " + floors + " 楼" : "") +
+      (entry?.ref?.revision != null ? " · 修订 " + entry.ref.revision : "")));
+    const row = E("div", undefined, "sj-inline-row sj-source-nav");
+    if (entries.length > 1) {
+      ui.button(row, "上一段", () => show(index - 1)).disabled = index === 0;
+      ui.button(row, "下一段", () => show(index + 1)).disabled = index === entries.length - 1;
+    }
+    ui.button(row, "返回卡片", () => {
+      serial++;
+      d.remove();
+      if (main) main.scrollTop = restore;
     });
-  }
-  if (source.owned && !ui.isReadonly()) {
-    ui.button(row, "恢复此楼层显示", async () => {
-      await ui.j.restoreSource(source.id);
-    });
-  }
-  if (row.children.length) d.append(row);
-  parent.append(d);
-  d.scrollIntoView?.({ block: "nearest" });
+    const status = E("small", "读取中…", "sj-help");
+    d.append(row, status);
+    parent.append(d);
+    d.scrollIntoView?.({block:"nearest"});
+    let source;
+    try {
+      if (r && !entry.missing) source = await ui.j.readSource(r);
+    } catch {
+      status.textContent = "原文读取失败，可切换其他段落。";
+      return;
+    }
+    if (ticket !== serial || (ui.j.identity && ui.j.identity() !== ui.j.owner) ||
+        parent.querySelector("[data-source-reader]") !== d ||
+        ui.j.db !== db || ui.j.epoch !== epoch || db.activeBranchId !== branch) return;
+    if (!source) {
+      status.textContent = "原文不可用，来源或对应版本已缺失。";
+      return;
+    }
+    status.textContent = source.matches
+      ? source.oldSwipe ? "原始 Swipe 版本" : "原始聊天正文"
+      : "旧版本不可用，以下为当前楼层内容";
+    d.append(E("pre", source.raw));
+    if (!ui.isReadonly()) {
+      ui.button(row, "跳转正文", async () => {
+        await ui.j.refresh();
+        const now = ui.j.src.find((x) => x.id === r.sourceId);
+        if (!now) throw Error("原楼层已不存在");
+        await ui.j.navigate?.(now.index);
+        const target = document.querySelector(`#chat .mes[mesid="${now.index}"]`);
+        if (!target) throw Error("原楼层尚未渲染，仍可在手账内直接阅读");
+        if (!target.getClientRects().length)
+          throw Error("原楼层当前处于隐藏状态，可在手账内阅读或主动恢复显示");
+        ui.root.close();
+        target.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+    }
+  };
+  return show(0);
 }
 
 export function renderDraftBox(ui, parent, textOrDraft, accept, onDiscard) {
@@ -524,7 +600,7 @@ export function renderEventEditor(ui, parent, r, e) {
   const chosen = new Set(e?.sources ?? [r.id]);
   const list = E("details");
   list.append(E("summary", "选择关联剧情来源"));
-  for (const rec of (ui.j.db.records ?? []).filter((x) => x.valid && !x.retired)) {
+  for (const rec of (ui.j.db.records ?? []).filter((x) => x.valid && !x.retired && !x.displayOnly)) {
     const check = ui.field(
       list,
       `${formatDateLabel(rec.date)} · 第 ${rec.index} 楼 · ${rec.text.slice(0, 45)}`,

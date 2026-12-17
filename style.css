@@ -7,7 +7,7 @@
   --sj-muted: color-mix(in srgb, var(--sj-ink) 68%, var(--sj-paper) 32%);
   --sj-accent-soft: color-mix(in srgb, var(--sj-paper) 86%, var(--sj-accent) 14%);
   --sj-font: var(--mainFontFamily, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif);
-  --sj-reading: "Noto Serif CJK SC", "Songti SC", "SimSun", Georgia, serif;
+  --sj-reading: var(--sj-font);
   position: fixed !important;
   inset: auto !important;
   left: var(--sj-panel-left, 2vw) !important;
@@ -519,9 +519,8 @@
 }
 #sj-journal .sj-entry-meta {
   display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
   line-height: 1.5;
 }
 #sj-journal .sj-sort-toggle { margin: 0; padding: 3px 8px; min-height: 28px; font-size: 12px; }
@@ -1121,3 +1120,80 @@
   white-space: nowrap;
   color: var(--sj-muted);
 }
+
+/* Current chat and cleanup */
+#sj-journal .sj-chat-settings > label:has(> input[type="number"]) {
+  display: grid;
+  grid-template-columns: 1fr min(34%, 7rem);
+  align-items: center;
+  gap: 6px;
+  color: var(--sj-ink);
+}
+#sj-journal .sj-chat-settings input[type="number"] {
+  min-height: 40px;
+  margin: 0;
+  padding-inline: 6px;
+}
+#sj-journal :is(.sj-chat-settings, .sj-task-mode) > summary {
+  font-weight: 600;
+  padding-block: 10px;
+}
+#sj-journal .sj-clean-settings .sj-btn-accent,
+#sj-journal .sj-attachment-action { min-height: 40px; }
+#sj-journal button { overflow-wrap: anywhere; }
+
+/* Keep the two related actions together even when the first wraps. */
+#sj-journal .sj-task-actions,
+#sj-journal .sj-task-pair,
+#sj-journal .sj-source-nav {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  align-items: stretch;
+}
+#sj-journal .sj-task-actions { grid-template-columns: 1fr 2.2fr; }
+#sj-journal .sj-task-pair { grid-template-columns: 1.1fr 1fr; }
+#sj-journal .sj-source-nav { grid-template-columns: repeat(2, 1fr); }
+#sj-journal :is(.sj-task-actions, .sj-source-nav) button {
+  width: 100%;
+  min-height: 44px;
+  padding-inline: 4px;
+  margin: 0;
+  text-wrap: balance;
+}
+@container (max-width: 284px) {
+  #sj-journal .sj-task-actions { grid-template-columns: 1fr; }
+  #sj-journal .sj-week-strip { gap: 2px; }
+}
+#sj-journal .sj-reading-window > article.sj-entry {
+  margin: 0;
+  padding: 12px 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+#sj-journal .sj-reading-window > article + article.sj-entry {
+  border-top: 1px solid var(--sj-line);
+}
+#sj-journal .sj-source-reader pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 15px/1.75 var(--sj-font);
+}
+#sj-journal .sj-week-day { white-space: nowrap; height: 44px; }
+#sj-journal .sj-week-day[aria-current="date"] span { font-weight: 700; }
+
+#chat .mes aside.sj-body-annotation[data-sj-annotation] {
+  box-sizing: border-box;
+  max-width: 100%;
+  margin-block: .65em .25em;
+  padding-inline-start: .8em;
+  border-inline-start: 2px solid var(--SmartThemeQuoteColor, currentColor);
+  font-family: var(--mainFontFamily, inherit);
+  font-size: .94em;
+  line-height: 1.65;
+  color: var(--SmartThemeBodyColor, inherit);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#sj-journal :is(input, select, textarea) { scroll-margin-block: 8px; }

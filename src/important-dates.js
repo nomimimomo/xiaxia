@@ -1,3 +1,5 @@
+import { activeBranchId, contextEligible } from "./model.js";
+import { sortTimeline } from "./reading.js";
 import { validDate } from "./time.js";
 
 export const importantWords =
@@ -113,22 +115,21 @@ export function holidaysOn(date) {
 }
 
 export function unarchivedRecords(db) {
-  const covered = new Set(
-    (db.archives ?? [])
-      .filter((a) => a.valid)
-      .flatMap((a) =>
-        a.sources
-          .filter((s) =>
-            (db.records ?? []).some(
-              (r) => r.id === s.id && r.valid && r.revision === s.revision,
-            ),
-          )
-          .map((s) => s.id),
-      ),
-  );
-  return (db.records ?? [])
-    .filter((r) => r.valid && !r.retired && !covered.has(r.id))
-    .sort((a, b) => a.index - b.index);
+  const records = db.records.filter(r => contextEligible(db, r));
+  const byId = new Map(records.map(r => [r.id,r]));
+  const covered = new Set();
+  for (const a of db.archives ?? []) {
+    if (!a.valid || a.imported || a.displayOnly || (a.branchId ?? "main") !== activeBranchId(db) ||
+        !a.sources?.every(s => byId.has(s.id) && byId.get(s.id).revision === s.revision)) continue;
+    for (const s of a.sources) covered.add(byId.get(s.id).sourceId);
+  }
+  const unique = new Map();
+  for (const r of records) {
+    if (covered.has(r.sourceId)) continue;
+    if (!unique.has(r.sourceId) || unique.get(r.sourceId).revision < r.revision)
+      unique.set(r.sourceId, r);
+  }
+  return sortTimeline([...unique.values()]);
 }
 
 function formatCountdownLabel(name, daysLeft) {

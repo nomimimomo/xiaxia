@@ -491,10 +491,12 @@ export const defaults = {
   },
   anniversaryInject: false,
 };
+const FORMAT_VERSION = "1.5";
+
 export function fresh(owner) {
   return {
     schema: 1,
-    formatVersion: "1.5",
+    formatVersion: FORMAT_VERSION,
     bookId: uid(),
     owner,
     revision: 0,
@@ -527,9 +529,11 @@ export function fresh(owner) {
   };
 }
 
-export function migrateDb(db) {
+export function migrateDb(db, { readOnly = false } = {}) {
   if (!db || typeof db !== "object") return db;
-  db.formatVersion = "1.4";
+  if (db.formatVersion != null && !/^1\.[0-5]$/.test(String(db.formatVersion)))
+    throw Object.assign(Error("不支持的手账格式，已停止迁移"), { code: "UNSUPPORTED_FORMAT" });
+  if (readOnly) db = clone(db);
   db.activeBranchId = db.activeBranchId || DEFAULT_BRANCH_ID;
   if (!Array.isArray(db.branches) || !db.branches.length) {
     db.branches = [
@@ -560,7 +564,11 @@ export function migrateDb(db) {
   sanitizeMemories(db);
   for (const r of db.records ?? []) {
     if (!r) continue;
+    if (!r.branchId && db.branches.length > 1) r.branchUnverified = true;
     r.branchId ??= db.activeBranchId;
+    r.orderKey ??= r.sourceId ?? r.id;
+    r.displayOnly ??= Boolean(r.rule || r.method === "extract");
+    r.sourceState ??= "unverified";
     r.contentVersion ??= r.hash;
     r.sourceIds ??= r.sourceId ? [r.sourceId] : [];
     r.floorRange ??= [r.index ?? 0, r.index ?? 0];
@@ -584,6 +592,7 @@ export function migrateDb(db) {
   for (const task of db.tasks ?? []) {
     if (task && !task.branchId) task.branchId = db.activeBranchId;
   }
+  db.formatVersion = FORMAT_VERSION;
   return db;
 }
 export const fingerprint = digest;
@@ -693,20 +702,23 @@ export function isManualSummaryFloor(source) {
   return false;
 }
 
-export async function sources(chat) {
+export async function sources(chat, { readOnly = false } = {}) {
   const seen = new Set();
-  return Promise.all(
+  const duplicates = new Set();
+  const rows = await Promise.all(
     chat.map(async (m, index) => {
+      const original = m;
+      if (readOnly) m = clone(m);
       m.extra ??= {};
       let id =
-        sourceIdentityCache.get(m) ??
+        sourceIdentityCache.get(original) ??
         m.extra.storyJournalId ??
         (m.swipe_info ?? []).find((x) => x?.extra?.storyJournalId)?.extra
           .storyJournalId ??
         uid();
-      if (seen.has(id)) id = uid();
+      if (seen.has(id)) { duplicates.add(id); id = uid(); duplicates.add(id); }
       seen.add(id);
-      sourceIdentityCache.set(m, id);
+      sourceIdentityCache.set(original, id);
       m.extra.storyJournalId = id;
       for (const info of m.swipe_info ?? []) {
         if (!info || typeof info !== "object") continue;
@@ -737,6 +749,8 @@ export async function sources(chat) {
       return { ...snapshot, hash };
     }),
   );
+  for (const row of rows) if (duplicates.has(row.id)) row.ambiguous = true;
+  return rows;
 }
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function extract(raw, rule) {
@@ -943,8 +957,7 @@ function recordContentVersionMatch(r, by) {
       ? resolved[0].hash
       : resolved.map((x) => x.hash).join("+");
   const matches =
-    currentVersion === expectedVersion ||
-    (resolved.length === 1 && resolved[0].hash === r.hash);
+    currentVersion === expectedVersion;
   return {
     status: matches ? "match" : "changed",
     primary: by.get(r.sourceId) ?? resolved.at(-1),
@@ -997,15 +1010,7 @@ export function buildRpTurns(db, src = []) {
     }
 
     if (s.user || isUserInputSource(s)) {
-      const alreadyOwnArchived = (db?.records ?? []).some(
-        (r) =>
-          !r.imported &&
-          (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
-          r.valid &&
-          r.sourceId === s.id &&
-          r.hash === s.hash,
-      );
-      if (!alreadyOwnArchived) pendingUsers.push(s);
+      pendingUsers.push(s);
       continue;
     }
 
@@ -1037,6 +1042,10 @@ export function buildRpTurns(db, src = []) {
     });
   }
 
+  for (const turn of turns) {
+    turn.bookId = db?.bookId;
+    turn.sourceRefs = turn.sources.map(({id, hash}) => ({id, hash}));
+  }
   turns.trailingUsers = pendingUsers;
   return turns;
 }
@@ -1053,34 +1062,25 @@ export function isTurnTombstoned(db, turn, branchId = activeBranchId(db)) {
 
 export function findTurnRecord(db, turn, branchId = activeBranchId(db)) {
   const version = turn.contentVersion ?? turn.hash;
-  const direct = (db?.records ?? []).find(
-    (r) =>
-      !r.imported &&
-      (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
-      r.valid &&
-      r.sourceId === turn.primary.id &&
-      (r.contentVersion === version ||
-        r.hash === version ||
-        (!String(r.contentVersion ?? r.hash).includes("+") && r.hash === turn.primary.hash)),
-  );
-  if (direct) return direct;
-  // Backward compatibility: legacy v1.1 single-floor records covering every floor in this turn
-  if (turn.sources.length > 1) {
-    const primaryRec = (db?.records ?? []).find(
-      (r) =>
-        !r.imported &&
-        (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
-        r.valid &&
-        r.sourceId === turn.primary.id &&
-        r.hash === turn.primary.hash,
-    );
-    if (primaryRec) return primaryRec;
-  }
-  return null;
+  if (turn.bookId && turn.bookId !== db.bookId || turn.branchId !== branchId) return null;
+  return db.records.find(r => !r.imported && r.valid &&
+    (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+    r.sourceId === turn.sourceId && (r.contentVersion ?? r.hash) === version &&
+    r.sourceState === "complete" && r.bookId === db.bookId && sameSources(r, turn)) ?? null;
+}
+
+function sameSources(r, turn) {
+  return (!r.sourceRefs || r.sourceRefs.length === turn.sources.length) &&
+    r.sourceIds?.length === turn.sourceIds.length &&
+    r.sourceIds.every((id, i) => id === turn.sourceIds[i] &&
+      (!r.sourceRefs || (r.sourceRefs[i]?.id === id && r.sourceRefs[i]?.hash === turn.sources[i].hash)));
 }
 
 export function isTurnArchived(db, turn, branchId = activeBranchId(db)) {
-  return !!findTurnRecord(db, turn, branchId);
+  // Preserve legacy reading history without automatically paying to regenerate it.
+  return !!findTurnRecord(db, turn, branchId) || db.records.some(r =>
+    !r.imported && r.valid && r.branchId === branchId &&
+    r.sourceId === turn.sourceId && (r.contentVersion === turn.primaryHash || r.contentVersion === turn.contentVersion));
 }
 
 export function pendingTurns(db, src = [], start = 0, end = src.length - 1) {
@@ -1287,7 +1287,8 @@ export function switchMemoryBranch(db, src = [], branchId) {
 
 export function slidingWindowState(db, src = []) {
   const branchId = activeBranchId(db);
-  const windowSize = Math.max(0, Number(db?.settings?.window ?? 5));
+  const n = Number(db?.settings?.window ?? 5);
+  const windowSize = Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 5;
   const turns = buildRpTurns(db, src);
   const cutoffTurn = Math.max(0, turns.length - windowSize);
   const windowTurns = turns.slice(cutoffTurn);
@@ -1299,7 +1300,7 @@ export function slidingWindowState(db, src = []) {
     (t) => !isTurnArchived(db, t, branchId) && !isTurnTombstoned(db, t, branchId),
   );
   const cutoff =
-    windowTurns.length > 0 ? windowTurns[0].startIndex : src.length;
+    windowTurns.length > 0 ? windowTurns[0].startIndex : turns.trailingUsers[0]?.index ?? src.length;
   const windowFloors = src.slice(cutoff);
   const outsideFloors = src.slice(0, cutoff);
   const slidOutPending = slidOutPendingTurns.map((t) => t.primary);
@@ -1311,6 +1312,7 @@ export function slidingWindowState(db, src = []) {
     pendingTurns: allPendingTurns.length,
   };
   return {
+    trailingUsers: turns.trailingUsers,
     windowSize,
     cutoff,
     cutoffTurn,
@@ -1326,7 +1328,8 @@ export function slidingWindowState(db, src = []) {
   };
 }
 
-export function reconcile(db, src) {
+export function reconcile(db, src, { readOnly = false } = {}) {
+  if (readOnly) db = clone(db);
   sanitizeMemories(db);
   repairTurnProvenance(db, src);
   const branchId = activeBranchId(db);
@@ -1343,6 +1346,8 @@ export function reconcile(db, src) {
     const anyExcluded = r.sourceIds.some((id) => excludedSet.has(id));
     r.valid =
       recBranch === branchId &&
+      (!r.bookId || r.bookId === db.bookId) &&
+      (r.sourceIds.length <= 1 || r.sourceState !== "unverified") &&
       check.status === "match" &&
       !anyExcluded;
     if (check.primary) r.index = check.primary.index;
@@ -1357,41 +1362,7 @@ export function reconcile(db, src) {
       r.date.anchorInvalid = !a || a.hash !== r.date.anchor.hash;
     }
   }
-  const valid = new Map(
-    db.records.filter((r) => r.valid).map((r) => [r.id, r]),
-  );
-  for (const a of [...db.archives, ...(db.archiveDrafts ?? [])]) {
-    const arcBranch = a.branchId ?? DEFAULT_BRANCH_ID;
-    a.branchId = arcBranch;
-    a.valid =
-      (a.imported || arcBranch === branchId) &&
-      a.sources.length > 0 &&
-      a.sources.every(
-        (x) =>
-          valid.get(x.id)?.revision === x.revision &&
-          !valid.get(x.id)?.date?.anchorInvalid,
-      );
-  }
-  for (const a of db.archives)
-    a.needsUpdate =
-      !a.imported && a.kind !== "range" && (a.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
-      db.records.some(
-        (r) =>
-          r.valid &&
-          !r.retired &&
-          r.date.value.startsWith(a.period ?? "\u0000") &&
-          !a.sources.some((s) => s.id === r.id),
-      );
-  for (const e of db.events)
-    e.valid =
-      !e.retired &&
-      e.sources.length > 0 &&
-      e.sources.every((id) => valid.has(id));
-  for (const a of db.anniversaries)
-    a.valid =
-      (!a.eventId || db.events.some((e) => e.id === a.eventId && e.valid)) &&
-      (a.sources ?? []).every((id) => valid.has(id));
-
+  refreshDerived(db);
   const state = detectTimelineState(db, src);
   if (state.kind === "rollback") {
     db.branchAlert = {
@@ -1417,18 +1388,111 @@ export function reconcile(db, src) {
   }
   return db;
 }
-function repairTurnProvenance(db, src) {
-  const turns = new Map(buildRpTurns(db, src).map((t) => [t.sourceId, t]));
-  for (const record of db.records ?? []) {
-    if (record.imported || (record.branchId ?? DEFAULT_BRANCH_ID) !== activeBranchId(db)) continue;
-    const turn = turns.get(record.sourceId);
-    if (!turn) continue;
-    const expected = record.contentVersion ?? record.hash;
-    if (turn.contentVersion === expected) {
-      if (!record.sourceIds?.length || (record.sourceIds.length === 1 && String(expected).includes("+"))) record.sourceIds = [...turn.sourceIds];
-      record.primaryHash ??= turn.primaryHash;
-    } else if (turn.primaryHash === expected) record.primaryHash ??= turn.primaryHash;
+function bindRevisions(db) {
+  const by = new Map(db.records.map(r => [r.id, r.revision]));
+  for (const item of [...db.events, ...db.anniversaries]) {
+    if (!item.sources?.length) continue;
+    item.sourceRevisions ??= item.sources.map(id => ({id, revision: by.get(id)}));
   }
+}
+
+function refreshDerived(db) {
+  bindRevisions(db);
+  const branchId = activeBranchId(db);
+  const valid = new Map(
+    db.records.filter((r) => r.valid).map((r) => [r.id, r]),
+  );
+  for (const a of [...db.archives, ...(db.archiveDrafts ?? [])]) {
+    const arcBranch = a.branchId ?? DEFAULT_BRANCH_ID;
+    a.branchId = arcBranch;
+    a.valid =
+      (a.imported || arcBranch === branchId) &&
+      a.sources.length > 0 &&
+      a.sources.every(
+        (x) =>
+          valid.has(x.id) && valid.get(x.id).revision === x.revision &&
+          !valid.get(x.id)?.date?.anchorInvalid,
+      );
+  }
+  for (const a of db.archives)
+    a.needsUpdate =
+      !a.imported && a.kind !== "range" && (a.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+      db.records.some(
+        (r) =>
+          r.valid &&
+          !r.retired &&
+          r.date.value.startsWith(a.period ?? "\u0000") &&
+          !a.sources.some((s) => s.id === r.id),
+      );
+  const matches = item => (!item.branchId || item.branchId === branchId) &&
+    (item.sources ?? []).every(id => valid.has(id) &&
+      item.sourceRevisions.some(x => x.id === id && x.revision === valid.get(id).revision));
+  for (const e of db.events)
+    e.valid = !e.retired && e.sources.length > 0 && matches(e);
+  for (const a of db.anniversaries)
+    a.valid = matches(a) && (!a.eventId || db.events.some(e => e.id === a.eventId && e.valid));
+}
+
+const singleTurnSources = new WeakMap();
+
+function repairTurnProvenance(db, src) {
+  const turns = new Map(buildRpTurns(db, src).map(t => [t.sourceId, t]));
+  const counts = new Map(), hashes = new Map();
+  for (const s of src) {
+    counts.set(s.id, (counts.get(s.id) ?? 0) + 1);
+    hashes.set(s.hash, (hashes.get(s.hash) ?? 0) + 1);
+  }
+  for (const s of src) {
+    singleTurnSources.delete(s);
+    if (!s.ambiguous && counts.get(s.id) === 1 && turns.get(s.id)?.sources.length === 1)
+      singleTurnSources.set(s, db);
+  }
+  for (const r of db.records) {
+    if (r.imported || (r.branchId ?? DEFAULT_BRANCH_ID) !== activeBranchId(db)) continue;
+    const turn = turns.get(r.sourceId);
+    r.sourceState = "unverified";
+    r.displayOnly ??= Boolean(r.rule || r.method === "extract");
+    if (!turn || r.branchUnverified || (r.bookId && r.bookId !== db.bookId) ||
+        turn.sources.some(s => !s.id || !s.hash || counts.get(s.id) !== 1 || s.ambiguous) ||
+        (r.primaryHash && r.primaryHash !== turn.primaryHash) ||
+        (r.contentVersion ?? r.hash) !== turn.contentVersion) continue;
+    if (!sameSources(r, turn)) {
+      if (r.sourceIds?.length && (r.sourceIds.length !== 1 || r.sourceIds[0] !== turn.sourceId)) continue;
+      if (!r.sourceRefs && turn.userSources.some(s => hashes.get(s.hash) !== 1)) continue;
+      if (!sameSources({...r, sourceIds: turn.sourceIds}, turn)) continue;
+      r.sourceIds = [...turn.sourceIds];
+      r.pendingEvidence = true;
+    }
+    if (!r.sourceRefs || !r.bookId || !r.primaryHash) r.pendingEvidence = true;
+    r.primaryHash ??= turn.primaryHash;
+    r.sourceRefs ??= turn.sourceRefs;
+    r.bookId ??= db.bookId;
+    r.sourceState = r.pendingEvidence ? "pending" : "complete";
+  }
+}
+
+// Only the caller with a verified server snapshot can release repaired evidence.
+export function confirmEvidence(db, stored) {
+  if (!stored || !db.bookId || stored.bookId !== db.bookId || stored.owner !== db.owner ||
+      stored.revision !== db.revision || activeBranchId(stored) !== activeBranchId(db)) return 0;
+  let count = 0;
+  for (const r of db.records) {
+    if (!r.valid || r.branchId !== activeBranchId(db) || r.sourceState !== "pending") continue;
+    if (!stored.records?.some(x => x.id === r.id && x.revision === r.revision &&
+        x.branchId === r.branchId && x.contentVersion === r.contentVersion &&
+        JSON.stringify(x.sourceIds) === JSON.stringify(r.sourceIds) &&
+        JSON.stringify(x.sourceRefs) === JSON.stringify(r.sourceRefs))) continue;
+    delete r.pendingEvidence;
+    r.sourceState = "complete";
+    count++;
+  }
+  return count;
+}
+
+export function contextEligible(db, r, { allowRetired = false } = {}) {
+  return Boolean(r?.valid && !r.imported && !r.displayOnly && (!r.retired || allowRetired) &&
+    r.branchId === activeBranchId(db) && r.bookId === db.bookId &&
+    r.sourceState === "complete" && !r.date?.anchorInvalid && (r.text?.trim() || (allowRetired && r.retired)));
 }
 export function active(db, src) {
   reconcile(db, src);
@@ -1459,7 +1523,13 @@ export function upsert(db, sOrTurn, text, extra = {}) {
       (r.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
       !r.imported,
   );
-  if (old?.manual) return false;
+  if (isTurn && (sOrTurn.branchId !== branchId || branchId !== activeBranchId(db) ||
+      sOrTurn.bookId && sOrTurn.bookId !== db.bookId)) return false;
+  if (isTurn && (new Set(sourceIds).size !== sourceIds.length ||
+      turnSources.some(s => !s.id || !s.hash || s.ambiguous) ||
+      primary.id !== sourceIds.at(-1) || contentVersion !== turnSources.map(s => s.hash).join("+")))
+    return false;
+  if (old?.manual || old?.protected) return false;
   if (
     db.tombstones.some(
       (t) =>
@@ -1586,6 +1656,13 @@ export function upsert(db, sOrTurn, text, extra = {}) {
     createdAt: old?.createdAt ?? Date.now(),
     updatedAt: Date.now(),
     ...extra,
+    bookId: db.bookId,
+    sourceId: primary.id,
+    orderKey: primary.id,
+    sourceRefs: turnSources.map(({id, hash}) => ({id, hash})),
+    sourceState: (isTurn || singleTurnSources.get(primary) === db) ? "complete" : "unverified",
+    pendingEvidence: false,
+    displayOnly: extra.displayOnly ?? (extra.rule || extra.method === "extract" ? true : old?.displayOnly ?? false),
     text: cleanText,
     sourceIds,
     floorRange,
@@ -1604,7 +1681,11 @@ export function upsert(db, sOrTurn, text, extra = {}) {
         }
       : structured,
   };
-  if (old) Object.assign(old, r);
+  if (old) {
+    bindRevisions(db);
+    Object.assign(old, r);
+    refreshDerived(db);
+  }
   else db.records.push(r);
   refreshBranchSignature(db, turnSources);
   return r;
@@ -1998,36 +2079,37 @@ export async function chooseLayers(db, src, count, available = null) {
       ? (win.turns.trailingUsers ?? []).map((x) => x.id)
       : []),
   ]);
-  const eligible = rs.filter(
-    (r) =>
-      !recent.has(r.sourceId) &&
-      (r.imported || available === null || available.has(r.sourceId)),
-  );
-  const eligibleIds = new Set(
-    db.records
-      .filter(
-        (r) =>
-          r.valid &&
-          !recent.has(r.sourceId) &&
-          (r.imported || available === null || available.has(r.sourceId)),
-      )
-      .map((r) => r.id),
-  );
+
+  const {sortTimeline} = await import("./reading.js");
+  const indices = new Map(src.map(x => [x.id,x.index]));
+  const eligibleIds = new Set(db.records.filter(r =>
+    contextEligible(db,r,{allowRetired:true}) && r.sourceIds?.length &&
+    r.sourceIds.every(id => indices.has(id) && !recent.has(id) &&
+      (available === null || available.has(id)) && !db.settings.excludedSourceIds?.includes(id))
+  ).map(r => r.id));
+  const eligible = rs.filter(r => eligibleIds.has(r.id) || (r.imported && !r.displayOnly));
+  const records = new Map(db.records.map(r => [r.id,r]));
   const now =
     rs
       .filter((r) => !r.imported && r.date.value)
       .sort((a, b) => b.index - a.index)[0]?.date.value ?? "";
   const monthNumber = (v) =>
     Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7) || 1);
+  // Legacy standalone month projections have no replacement authority.
+  const standalone = a => !db.requireCompleteSources && !a.kind && !a.bookId && a.period && available === null && a.sources.every(x=>{
+    const r = records.get(x.id);
+    return r?.valid && r.bookId === db.bookId && r.branchId === activeBranchId(db) && !db.settings.excludedSourceIds?.includes(r.sourceId) && !r.displayOnly && !r.retired && !recent.has(r.sourceId) &&
+      r.revision === x.revision && r.sourceIds?.length === 1 && indices.has(r.sourceId);
+  });
   const archives = db.archives
     .filter(
       (a) =>
-        a.valid &&
+        a.valid && !a.displayOnly &&
         (a.period?.length === 4
           ? db.settings.injectYears !== false
           : db.settings.injectMonths !== false) &&
         a.sources.length &&
-        a.sources.every((x) => eligibleIds.has(x.id)) &&
+        (a.sources.every(x => eligibleIds.has(x.id) && records.get(x.id).revision === x.revision) || standalone(a)) &&
         (a.kind === "range" || !now ||
           monthNumber(now) - monthNumber(a.period) >=
             (a.period?.length === 4
@@ -2055,62 +2137,64 @@ export async function chooseLayers(db, src, count, available = null) {
       : eligible.sort((a, b) => b.index - a.index)),
     ...events,
   ];
-  const covered = new Set(),
-    chosen = [],
-    omitted = [],
-    sourceIds = new Set();
-  let text = "",
-    tokens = 0;
-  for (const r of candidates) {
-    const ids = r.sources?.map((x) => (typeof x === "string" ? x : x.id)) ?? [
-      r.id,
-    ];
-    const event = events.includes(r);
-    if (!event && ids.some((id) => covered.has(id))) {
-      omitted.push({ id: r.id, reason: "已由上级归档覆盖" });
-      continue;
-    }
-    if (event && text.includes(r.text)) {
-      omitted.push({ id: r.id, reason: "已包含同一事件正文" });
-      continue;
-    }
-    const body = stripThinkAndReasoning(r.text);
-    if (!body) continue;
-    const line = `${r.date?.conflict || r.date?.anchorInvalid ? "时间待核对" : (r.date?.value ?? r.period ?? r.label ?? "")} ${body}\n`;
-    const n = await count(text + line);
-    if (n > db.settings.budget) {
-      omitted.push({ id: r.id, reason: "预算不足，下级记录仍可候选" });
-      continue;
-    }
-    text += line;
-    tokens = n;
-    chosen.push(r.id);
-    if (!event)
-      for (const id of ids) {
-        covered.add(id);
-        const record = db.records.find((x) => x.id === id);
-        if (record && !record.imported) sourceIds.add(record.sourceId);
-      }
-  }
+
+  const covered = new Set(), omitted = [];
+  let segments = [], text = "", tokens = 0;
   if (db.settings.anniversaryInject)
-    for (const a of db.anniversaries.filter(
-      (a) => a.valid && anniversaryNear(a, now, db.settings.anniversaryDays),
-    )) {
-      const line = `重要日期：${a.date} ${a.name}\n`;
-      const n = await count(text + line);
-      if (n <= db.settings.budget) {
-        text += line;
-        tokens = n;
-        chosen.push(a.id);
-      }
+    for (const a of db.anniversaries.filter(a => a.valid && anniversaryNear(a, now, db.settings.anniversaryDays)))
+      candidates.push({id:a.id,date:{value:a.date},text:"重要日期："+a.name, reminder:true});
+
+  function render(rows) {
+    let previous = "";
+    return rows.map(row => {
+      const prefix = row.date && previous !== row.date ? row.date+" " : "";
+      previous = row.date;
+      return prefix + row.line + "\n";
+    }).join("");
+  }
+  for (const r of candidates) {
+    const supplemental = (archives.includes(r) && standalone(r) && r.sources.some(x=>!eligibleIds.has(x.id))) || events.includes(r) || r.reminder || r.imported;
+    const ids = r.sources?.map(x => typeof x === "string" ? x : x.id) ?? [r.id];
+    if (!supplemental && ids.some(id => covered.has(id))) {
+      omitted.push({id:r.id,reason:"已由上级归档覆盖"});
+      continue;
     }
+    const refs = ids.map(id => records.get(id)).filter(Boolean);
+    const sourceIds = supplemental ? [] : [...new Set(refs.flatMap(x => x.sourceIds))];
+    const floors = sourceIds.map(id => indices.get(id)).sort((a,b)=>a-b);
+    const ranges = [];
+    for (const floor of floors) {
+      if (ranges.at(-1)?.[1]+1 === floor) ranges.at(-1)[1] = floor;
+      else ranges.push([floor,floor]);
+    }
+    const label = ranges.map(([a,b])=>a===b?a:a+"–"+b).join("、");
+    const date = r.date?.conflict || r.date?.anchorInvalid ? "" : r.date?.value ?? r.period ?? "";
+    let body = stripThinkAndReasoning(r.text).trim();
+    if (date && body.startsWith(date)) body = body.slice(date.length).trimStart();
+    if (!body || (events.includes(r) && text.includes(body))) continue;
+    const segment = {id:r.id,date,index:floors[0] ?? r.index ?? -1,sourceIds,ranges,
+      revisions:refs.map(x=>[x.id,x.revision]), structured:{time:r.structured?.time},
+      orderKey:r.orderKey, line:(label?"【"+label+"楼】":"")+body};
+    if (r.date?.historicalCandidates?.length) segment.structured.time = "";
+    const next = sortTimeline([...segments,segment]);
+    const output = render(next);
+    const n = await count(output);
+    if (!db.settings.budget || !Number.isFinite(n) || n > db.settings.budget) {
+      omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
+      continue;
+    }
+    segments = next;
+    text = output;
+    tokens = n;
+    if (!supplemental || archives.includes(r)) ids.forEach(id=>covered.add(id));
+  }
+  const sourceIds = new Set(segments.flatMap(x=>x.sourceIds));
   return {
-    text,
+    text,segments,chosen:segments.map(x=>x.id),
     emptyReason: text ? "" : !rs.length ? "没有有效摘要" : !eligible.length
       ? (rs.every((r) => recent.has(r.sourceId)) ? `所有已归档摘要均在最近 ${db.settings.window} 回合窗口内` : "本次请求没有可承接的摘要来源")
       : omitted.some((x) => /预算/.test(x.reason)) ? "记忆预算不足" : "没有可用的记忆文本",
     tokens,
-    chosen,
     omitted,
     sourceIds: [...sourceIds],
     label: "预计层级承接；以生成时请求副本的覆盖核验为准",

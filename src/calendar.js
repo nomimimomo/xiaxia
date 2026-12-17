@@ -1,4 +1,5 @@
 import { datesOn, holidaysOn } from "./important-dates.js";
+import { validDate } from "./time.js";
 import { E } from "./ui-dom.js";
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
@@ -20,24 +21,37 @@ function profileBirthdaysOn(profiles, isoDate) {
     .map((p) => `${p.name}的生日`);
 }
 
+const following = new WeakMap();
+
+export function weekDays(focus) {
+  return validDate(focus) && focus.length === 10 ? Array.from({length:7}, (_, i) => shiftDay(focus, i - 3)) : [];
+}
+
 export function calendar(ui, parent, profiles = []) {
   const index = ui.j.calendarIndex();
-  const recentDay = [...index.entries]
-    .filter((e) => e.date?.value?.length === 10)
-    .sort((a, b) => Number(b.reliable) - Number(a.reliable) || b.index - a.index)[0]?.date.value || "";
+  const latest = index.entries.reduce((best, e) =>
+    e.reliable && validDate(e.date?.value) && e.date.value.length === 10 && (!best || e.index > best.index) ? e : best, null);
+  const recentDay = latest?.date.value || "";
+  const key = JSON.stringify([ui.j.db.bookId, ui.j.db.activeBranchId]);
+  const prior = following.get(ui);
+  if (prior && prior.key !== key) {
+    ui.calendarFilter = ui.calendarMode = "";
+    ui.calendarMonth = ui.calendarYear = undefined;
+  }
   if (!ui.calendarMode) {
     ui.calendarMode = "week";
     ui.calendarCollapsed = true;
   }
   if (ui.calendarMonth === undefined) ui.calendarMonth = index.latestMonth || "";
   if (ui.calendarYear === undefined) ui.calendarYear = index.latestYear || "";
-  if (!ui.calendarFilter) {
+  if (!ui.calendarFilter || (prior?.auto && ui.calendarMode === "week" && prior.filter === ui.calendarFilter)) {
     ui.calendarDay = recentDay;
     ui.calendarFilter = recentDay || index.defaultPeriod || "undated";
-    if (recentDay) {
-      ui.calendarMonth = recentDay.slice(0, 7);
-      ui.calendarYear = recentDay.slice(0, 4);
-    }
+    ui.calendarMonth = recentDay.slice(0, 7) || index.latestMonth || "";
+    ui.calendarYear = recentDay.slice(0, 4) || index.latestYear || "";
+    following.set(ui, {key, auto:true, filter:ui.calendarFilter});
+  } else if (prior?.filter !== ui.calendarFilter || ui.calendarMode !== "week") {
+    following.set(ui, {key, auto:false});
   }
 
   const mode = ui.calendarMode;
@@ -49,12 +63,14 @@ export function calendar(ui, parent, profiles = []) {
   const selectDay = (date) => {
     ui.calendarMode = "week";
     ui.calendarCollapsed = true;
+    following.set(ui, {key, auto:false});
     ui.calendarDay = date;
     ui.calendarMonth = date.slice(0, 7);
     ui.calendarYear = date.slice(0, 4);
     ui.calendarFilter = date;
   };
-  const focus = ui.calendarDay || (ui.calendarMonth ? ui.calendarMonth + "-01" : "");
+  const focus = ui.calendarDay || (ui.calendarMonth && (mode !== "week" || !following.get(ui)?.auto)
+    ? ui.calendarMonth + "-01" : recentDay);
   const move = (delta) => {
     if (mode === "week") {
       const next = focus && shiftDay(focus, delta * 7);
@@ -93,6 +109,7 @@ export function calendar(ui, parent, profiles = []) {
   next.disabled = previous.disabled;
 
   const monthToggle = ui.button(bar, mode === "month" ? "收起月历" : "展开月历", () => {
+    if (mode === "month" && recentDay && recentDay.startsWith(ui.calendarMonth)) return selectDay(recentDay);
     ui.calendarMode = mode === "month" ? "week" : "month";
     ui.calendarCollapsed = ui.calendarMode === "week";
     if (ui.calendarMode === "month") {
@@ -151,9 +168,7 @@ export function calendar(ui, parent, profiles = []) {
     if (focus) {
       const strip = E("div", undefined, "sj-week-strip");
       strip.setAttribute("aria-label", "剧情周历");
-      const monday = shiftDay(focus, -(asDate(focus).getUTCDay() + 6) % 7);
-      for (let i = 0; i < 7; i++) {
-        const day = monday && shiftDay(monday, i);
+      for (const day of weekDays(focus)) {
         if (day) renderDay(strip, day, true);
         else strip.append(E("span"));
       }
@@ -236,6 +251,7 @@ export function calendar(ui, parent, profiles = []) {
       ui.calendarYear = index.latestYear || "";
       ui.calendarDay = recentDay;
       ui.calendarFilter = recentDay || index.defaultPeriod || "undated";
+      following.set(ui, {key, auto:true, filter:ui.calendarFilter});
     });
     ui.button(buttons, `日期待确认${index.undatedCount ? ` (${index.undatedCount})` : ""}`, () => {
       ui.calendarFilter = "undated";

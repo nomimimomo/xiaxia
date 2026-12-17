@@ -10,7 +10,7 @@ import {
   deduplicateFloorPromptIds,
   detectMixedSummaryBlocks,
   extractPrimarySummarySegment,
-  scanPresetTags,
+
   inferRule,
 } from "./presets.js";
 import { mirrorWorld, worldBackup } from "./mirrors.js";
@@ -56,6 +56,36 @@ function clearSettingsDrafts(ui) {
 export function configuration(ui, p) {
   const j = ui.j,
     s = j.db.settings;
+  const { owner, epoch } = j;
+  const current = () => ui.j === j && j.epoch === epoch && j.owner === owner &&
+    j.identity() === owner && j.hasActiveChat() && !ui.isReadonly();
+  let saving = false;
+  let saveApiBtn;
+  // ui.run 在 revision 变化后会清空整页草稿。这里只更新本组反馈，保留输入节点与选区。
+  function localSave(parent, title, action) {
+    const button = E("button", title, "sj-btn-accent");
+    const status = E("small", "", "sj-help");
+    status.setAttribute("role", "status");
+    button.type = "button";
+    button.disabled = !current();
+    button.onclick = async () => {
+      if (saving || button.disabled || !current()) return;
+      saving = button.disabled = true;
+      status.textContent = "保存中…";
+      try {
+        await action();
+        if (current()) status.textContent = j.saved ? "已保存并核验" : "未核验，请查看诊断";
+      } catch (error) {
+        if (current()) status.textContent = error.message || "保存失败";
+      } finally {
+        saving = false;
+        button.disabled = !current();
+        if (current() && (button === saveApiBtn || saveApiBtn.disabled)) syncProfileVisibility();
+      }
+    };
+    parent.append(button, status);
+    return button;
+  }
 
   // =========================================================================
   // 0. 插件总开关（启用 / 不启用插件）
@@ -65,7 +95,7 @@ export function configuration(ui, p) {
   const disableSwitch = switchRow(
     ui,
     powerSection,
-    "启用往事手账（勾选/开启即启用）",
+    "启用今日说法（勾选/开启即启用）",
     j.isPluginEnabled?.(),
     "关闭后暂停摘要、总结与上下文注入；重新开启后恢复原摘要方式。",
   );
@@ -74,6 +104,42 @@ export function configuration(ui, p) {
   };
   p.append(powerSection);
 
+  const chat = disclosure(p, "当前聊天设置", false, "sj-chat-settings", "settings:chat");
+  const protection = E("small", "", "sj-help");
+  chat.append(protection);
+  const showWindow = () => {
+    const floors = j.windowState().windowFloors;
+    protection.textContent = "当前保留最近 " + j.db.settings.window + " 回合正文 · " +
+      (floors.length ? "保护第 " + floors[0].index + "–" + floors.at(-1).index + " 楼" : "暂无保护楼层");
+  };
+  showWindow();
+  const windowField = ui.field(chat, "最近保留完整正文回合 N", s.window ?? 5, "number");
+  windowField.min = "0";
+  const threshold = ui.field(chat, "大总结阈值 M", s.consolidateThreshold ?? 20, "number");
+  threshold.min = "1";
+  const anchor = ui.field(chat, "剧情初始日期（YYYY / YYYY-MM / YYYY-MM-DD，可选）", s.timeAnchor ?? "");
+  const autoHide = switchRow(ui, chat, "自动隐藏正文", s.autoHide ?? true);
+  const actions = E("div", undefined, "sj-inline-row");
+  const exclude = ui.button(actions, "选择排除楼层", () => {
+    if (current()) ui.selectSources(chat);
+  });
+  exclude.disabled = !current();
+  localSave(actions, "保存设置", async () => {
+    const window = Number(windowField.value), consolidateThreshold = Number(threshold.value);
+    const timeAnchor = anchor.value.trim();
+    if (!String(windowField.value).trim() || !Number.isSafeInteger(window) || window < 0)
+      throw Error("保留回合数须为非负整数");
+    if (!Number.isSafeInteger(consolidateThreshold) || consolidateThreshold < 1)
+      throw Error("大总结阈值须为正整数");
+    if (timeAnchor && (!/^\d{4}(-\d{2}){0,2}$/.test(timeAnchor) || !M.dateInfo(timeAnchor).value))
+      throw Error("剧情初始日期无效");
+    await j.change(({ settings }) => {
+      Object.assign(settings, { window, consolidateThreshold, timeAnchor, autoHide: autoHide.checked });
+    }, "保存当前聊天设置");
+    if (current()) showWindow();
+  });
+  chat.append(actions);
+
   // =========================================================================
   // 1. API 与预设（修复预设选择持久化 + 多段提示词混版检测与真实落盘）
   // =========================================================================
@@ -81,23 +147,50 @@ export function configuration(ui, p) {
   apiSection.append(E("h2", "API 与预设"));
 
   let apiMode = s.apiMode ?? (s.profile ? "profile" : "follow");
-  const connInfo = j.listConnections();
+
   let selectedProfile = s.profile ?? "";
 
   const apiModeGroup = E("div", undefined, "sj-radio-group");
   apiModeGroup.append(E("small", "摘要与总结使用的连接"));
   const profileHolder = E("div", undefined, "sj-sub-panel");
 
-  let saveApiBtn = null;
-  let followRadio = null;
+  const connectionStatus = E("small", "", "sj-help");
+  connectionStatus.setAttribute("role", "status");
+  const profileSelect = E("select");
+  const profileLabel = E("label", "选择独立连接配置");
+  profileLabel.append(profileSelect);
+  profileHolder.append(profileLabel, connectionStatus);
   const syncProfileVisibility = () => {
-    profileHolder.hidden = apiMode !== "profile";
-    if (saveApiBtn) {
-      saveApiBtn.disabled = apiMode === "profile" && !selectedProfile;
+    profileHolder.hidden = apiMode === "follow";
+    const info = j.listConnections(selectedProfile);
+    const messages = {
+      loading: "等待酒馆设置加载",
+      disabled: "请启用酒馆连接管理器",
+      empty: "请先在酒馆连接管理器创建方案，再刷新列表",
+      unsupported: "暂无支持独立请求的方案",
+      serviceMissing: "连接管理器缺少独立请求服务",
+      readError: "读取连接列表失败，请重试",
+      invalidBinding: "原连接已失效，请重新选择",
+      ready: info.canSend ? "独立方案可用" : "请选择独立连接",
+    };
+    const valid = apiMode === "follow" ||
+      (apiMode === "profile" && !!selectedProfile && info.state === "ready" && info.canSend);
+    connectionStatus.dataset.state = info.state;
+    connectionStatus.textContent = apiMode !== "profile" && apiMode !== "follow"
+      ? "连接模式无效，请重新选择" : messages[info.state];
+    profileSelect.replaceChildren();
+    for (const item of [{ id: "", name: "请选择独立连接" }, ...info.profiles]) {
+      const option = E("option", item.model ? item.name + "（" + item.model + "）" : item.name);
+      option.value = item.id;
+      profileSelect.append(option);
     }
+    profileSelect.value = info.bindingValid ? selectedProfile : "";
+    profileSelect.disabled = !info.profiles.length || !current();
+    if (saveApiBtn) saveApiBtn.disabled = !valid || !current() || saving;
+    return valid;
   };
 
-  followRadio = radioOption(
+  radioOption(
     apiModeGroup,
     "sj-api-mode",
     "follow",
@@ -121,73 +214,16 @@ export function configuration(ui, p) {
   );
   apiSection.append(apiModeGroup);
 
-  if (connInfo.profiles.length) {
-    if (
-      selectedProfile &&
-      !connInfo.profiles.some((x) => x.id === selectedProfile)
-    ) {
-      selectedProfile = "";
-    }
-    const profileSelect = ui.select(
-      profileHolder,
-      "选择独立连接配置",
-      selectedProfile,
-      [
-        ["", "请选择独立连接"],
-        ...connInfo.profiles.map((x) => [
-          x.id,
-          x.model ? `${x.name}（${x.model}）` : x.name,
-        ]),
-      ],
-    );
-    profileSelect.onchange = () => {
-      selectedProfile = profileSelect.value;
-      syncProfileVisibility();
-    };
-  } else {
-    const guideCard = E("div", undefined, "sj-guide-card");
-    guideCard.append(
-      E("strong", "当前没有可用的独立连接配置"),
-      E(
-        "p",
-        connInfo.reason ||
-          "请先在酒馆「连接管理器（Connection Manager）」中创建并启用至少一个 API 连接方案；或点击下方按钮显式切回跟随当前酒馆 API（不会静默自动切换）。",
-        "sj-help",
-      ),
-    );
-    const guideRow = E("div", undefined, "sj-inline-row");
-    const backBtn = ui.button(guideRow, "切回跟随当前酒馆 API", () => {
-      apiMode = "follow";
-      selectedProfile = "";
-      if (followRadio) followRadio.checked = true;
-      syncProfileVisibility();
-    });
-    backBtn.className = "sj-btn-accent";
-    guideCard.append(guideRow);
-    profileHolder.append(guideCard);
-  }
-  if (connInfo.reason && connInfo.profiles.length) {
-    profileHolder.append(E("small", connInfo.reason, "sj-help"));
-  }
-  if (connInfo.unsupported.length) {
-    profileHolder.append(
-      E(
-        "small",
-        `另有 ${connInfo.unsupported.length} 个方案暂不支持独立请求：${connInfo.unsupported
-          .map((x) => `${x.name}（${x.reason}）`)
-          .join("；")}`,
-        "sj-help",
-      ),
-    );
-  }
-  profileHolder.append(
-    E(
-      "small",
-      "独立摘要不会切换正文主聊天连接；若所选连接不可用，将直接提示而不会静默改用其他连接。",
-      "sj-help",
-    ),
-  );
-  syncProfileVisibility();
+  profileSelect.onchange = () => {
+    selectedProfile = profileSelect.value;
+    syncProfileVisibility();
+  };
+  const refresh = E("button", "刷新连接列表");
+  refresh.type = "button";
+  refresh.onclick = () => {
+    if (current()) syncProfileVisibility();
+  };
+  profileHolder.append(refresh);
   apiSection.append(profileHolder);
 
   // 直接读取酒馆已有预设，并确保已保存的固定预设永远不会在重开时回退为“跟随当前预设”
@@ -231,7 +267,7 @@ export function configuration(ui, p) {
   const presetCollapse = disclosure(
     apiSection,
     "展开预设条目与插件提示词",
-    !!ui.promptSaveStatus,
+    !!ui.promptSaveStatus, "", "settings:preset",
   );
   const presetContent = E("div");
   presetCollapse.append(presetContent);
@@ -617,10 +653,9 @@ export function configuration(ui, p) {
   presetSelect.onchange = () => loadPresetEntries(true);
   loadPresetEntries(false);
 
-  saveApiBtn = ui.button(apiSection, "保存 API 与预设", async () => {
-    await j.change(() => {
-      if (apiMode === "profile" && !selectedProfile)
-        throw Error("已选择使用独立 API，请先选择一个可用的连接配置");
+  saveApiBtn = localSave(apiSection, "保存 API 与预设", async () => {
+    if (!syncProfileVisibility()) throw Error("请确认连接配置");
+    await j.change(({ settings: s }) => {
       const chosenPresetName = String(presetSelect.value ?? "").trim();
       const nextMode = chosenPresetName ? "preset" : "follow";
       const activePresetName =
@@ -690,28 +725,14 @@ export function configuration(ui, p) {
         };
       }
     }, "保存 API 与预设");
-    clearSettingsDrafts(ui);
-    ui.promptSaveStatus = j.saved
-      ? `✓ API 与预设及提示词已保存并完成读回核验（版本 v${j.lastSave?.revision ?? j.db.revision}${s.promptMode === "preset" && s.preset ? ` · 固定预设：${s.preset}` : " · 跟随当前预设"}）`
-      : "设置已写入，请查看诊断区确认保存核验状态。";
   });
-  saveApiBtn.className = "sj-btn-accent";
   syncProfileVisibility();
   p.append(apiSection);
 
   // =========================================================================
-  // 2. 正文清洗与标签白名单发送控制（大幅节省无关标签 Token，如 <btztl>/<drama>/<mutter>）
-  // =========================================================================
-  const cleanSection = E("section");
-  cleanSection.append(
-    E("h2", "正文清洗与标签白名单发送控制"),
-    E(
-      "small",
-      "控制发送给摘要/总结模型的正文范围：可选白名单模式（仅发送选定标签内正文，避免把状态栏 <btztl> 等无关标签发给模型），并自动剔除 <drama>、<mutter>、<Request:...>、<back_to_index2> 等干扰内容；时间/地点/人物仍会从本地原文与状态栏准确读取，不遗漏也不编造。",
-      "sj-help",
-    ),
-  );
-
+  // 2. 正文清洗
+  const cleanSection = E("section", undefined, "sj-clean-settings");
+  cleanSection.append(E("h2", "正文清洗"));
   const filterModeSelect = ui.select(
     cleanSection,
     "发送过滤方式",
@@ -723,7 +744,7 @@ export function configuration(ui, p) {
   );
   const whitelistInput = ui.field(
     cleanSection,
-    "白名单标签（逗号分隔，仅发送这些标签内内容，如 content,story）",
+    "白名单标签（逗号分隔）",
     s.whitelistTags ?? "",
   );
   const whitelistFallbackSelect = ui.select(
@@ -737,78 +758,10 @@ export function configuration(ui, p) {
   );
   const excludeTagsInput = ui.field(
     cleanSection,
-    "剔除干扰标签（逗号分隔，自动额外清除 <Request:...> 与 <back_to_index2>）",
+    "剔除干扰标签（逗号分隔）",
     s.excludeTags ?? M.defaults.excludeTags,
   );
 
-  const toggleTagInTarget = (tag) => {
-    const inp =
-      filterModeSelect.value === "whitelist" ? whitelistInput : excludeTagsInput;
-    const cur = inp.value
-      .split(/[,，]+/)
-      .map((x) => x.trim())
-      .filter(Boolean);
-    const next = cur.includes(tag)
-      ? cur.filter((x) => x !== tag)
-      : [...cur, tag];
-    inp.value = next.join(",");
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-  };
-
-  const scannedTags = M.scanChatTags(j.src);
-  if (scannedTags.length) {
-    const chipWrap = E("div", undefined, "sj-tag-chips");
-    chipWrap.append(
-      E(
-        "small",
-        "在当前存档中检测到的标签（点击快速加入/移出白名单或剔除列表）：",
-        "sj-help",
-      ),
-    );
-    const chipRow = E("div", undefined, "sj-inline-row");
-    for (const item of scannedTags.slice(0, 16)) {
-      const chipBtn = ui.button(chipRow, `<${item.tag}> (${item.count})`, () =>
-        toggleTagInTarget(item.tag),
-      );
-      chipBtn.className = item.isNoise ? "sj-tag-chip sj-tag-noise" : "sj-tag-chip";
-    }
-    chipWrap.append(chipRow);
-    cleanSection.append(chipWrap);
-  }
-
-  const presetScanBox = E("div", undefined, "sj-tag-chips");
-  const renderPresetTagChips = () => {
-    presetScanBox.replaceChildren();
-    const detected = scanPresetTags(entries);
-    if (!detected.length) {
-      presetScanBox.append(
-        E("small", "当前预设中未扫描到明显的正文/摘要标签候选。", "sj-help"),
-      );
-      return;
-    }
-    presetScanBox.append(
-      E(
-        "small",
-        "从当前预设扫描到的标签候选（点击快速加入/移出当前列表）：",
-        "sj-help",
-      ),
-    );
-    const row = E("div", undefined, "sj-inline-row");
-    for (const item of detected.slice(0, 16)) {
-      const kindBadge =
-        item.kind === "summary"
-          ? " · 摘要"
-          : item.kind === "content"
-            ? " · 正文"
-            : "";
-      const btn = ui.button(row, `<${item.tag}>${kindBadge}`, () =>
-        toggleTagInTarget(item.tag),
-      );
-      btn.className = "sj-tag-chip";
-    }
-    presetScanBox.append(row);
-  };
-  cleanSection.append(presetScanBox);
 
   const syncCleanVisibility = () => {
     const isWL = filterModeSelect.value === "whitelist";
@@ -818,89 +771,16 @@ export function configuration(ui, p) {
   filterModeSelect.onchange = syncCleanVisibility;
   syncCleanVisibility();
 
-  const cleanPreviewOut = E("pre", "", "sj-clean-preview");
-  cleanPreviewOut.hidden = true;
-  const cleanActions = E("div", undefined, "sj-inline-row");
-  const saveCleanBtn = ui.button(cleanActions, "保存正文清洗配置", async () => {
-    await j.change(() => {
-      s.tagFilterMode = filterModeSelect.value;
-      s.whitelistTags = whitelistInput.value.trim();
-      s.whitelistFallback = whitelistFallbackSelect.value;
-      s.excludeTags = excludeTagsInput.value.trim();
-    }, "正文清洗与标签白名单配置");
-    clearSettingsDrafts(ui);
-    ui.cleanSaveStatus = j.saved
-      ? `✓ 正文清洗配置已保存并核验（模式：${s.tagFilterMode === "whitelist" ? `白名单 [${s.whitelistTags || "未填"}]` : "黑名单剔除"}）`
-      : "清洗配置已写入，请查看诊断区。";
+  localSave(cleanSection, "保存正文清洗配置", () => {
+    if (filterModeSelect.value === "whitelist" && !whitelistInput.value.trim())
+      throw Error("请填写白名单标签");
+    return j.change(({ settings }) => {
+      settings.tagFilterMode = filterModeSelect.value;
+      settings.whitelistTags = whitelistInput.value.trim();
+      settings.whitelistFallback = whitelistFallbackSelect.value;
+      settings.excludeTags = excludeTagsInput.value.trim();
+    }, "保存正文清洗配置");
   });
-  saveCleanBtn.className = "sj-btn-accent";
-  ui.button(cleanActions, "从当前预设扫描标签", () => renderPresetTagChips());
-  ui.button(cleanActions, "预览最新楼层清洗效果", () => {
-    const sample = [...j.src].reverse().find((x) => !x.isTrueSystem);
-    if (!sample) throw Error("当前没有可预览的楼层");
-    const previewText = M.clean(sample.raw, {
-      ...s,
-      tagFilterMode: filterModeSelect.value,
-      whitelistTags: whitelistInput.value.trim(),
-      whitelistFallback: whitelistFallbackSelect.value,
-      excludeTags: excludeTagsInput.value.trim(),
-    });
-    cleanPreviewOut.hidden = false;
-    cleanPreviewOut.textContent = `【第 ${sample.index} 楼发送正文预览（${previewText.length} 字）】\n${previewText || "（清洗后为空）"}`;
-  });
-
-  // Scheme export/import (inspired by preset tag scheme backup/restore)
-  const schemeFile = E("input");
-  schemeFile.type = "file";
-  schemeFile.accept = ".json";
-  schemeFile.hidden = true;
-  schemeFile.onchange = () => {
-    ui.run(async () => {
-      const f = schemeFile.files?.[0];
-      if (!f) return;
-      if (f.size > 2_000_000) throw Error("方案文件超过 2MB");
-      const data = JSON.parse(await f.text());
-      const cfg = data?.cleaning ?? data;
-      if (!cfg || typeof cfg !== "object") throw Error("不是有效的清洗与标签方案文件");
-      await j.change(() => {
-        if (cfg.tagFilterMode === "whitelist" || cfg.tagFilterMode === "blacklist")
-          s.tagFilterMode = cfg.tagFilterMode;
-        if (typeof cfg.whitelistTags === "string")
-          s.whitelistTags = cfg.whitelistTags.trim();
-        if (cfg.whitelistFallback === "cleaned" || cfg.whitelistFallback === "strict")
-          s.whitelistFallback = cfg.whitelistFallback;
-        if (typeof cfg.excludeTags === "string")
-          s.excludeTags = cfg.excludeTags.trim();
-        if (typeof cfg.timeTag === "string") s.timeTag = cfg.timeTag.trim();
-        if (typeof cfg.timePattern === "string") {
-          if (cfg.timePattern.trim()) new RegExp(cfg.timePattern.trim());
-          s.timePattern = cfg.timePattern.trim();
-        }
-      }, "导入清洗与标签方案");
-      clearSettingsDrafts(ui);
-      ui.cleanSaveStatus = "✓ 已导入清洗与标签方案并完成保存核验。";
-    });
-  };
-  const schemeRow = E("div", undefined, "sj-inline-row");
-  ui.button(schemeRow, "导出清洗方案", () => {
-    ui.download("story-journal-cleaning-scheme.json", {
-      format: "story-journal-cleaning-scheme",
-      version: 1,
-      cleaning: {
-        tagFilterMode: filterModeSelect.value,
-        whitelistTags: whitelistInput.value.trim(),
-        whitelistFallback: whitelistFallbackSelect.value,
-        excludeTags: excludeTagsInput.value.trim(),
-        timeTag: s.timeTag ?? "",
-        timePattern: s.timePattern ?? "",
-      },
-    });
-  });
-  ui.button(schemeRow, "导入清洗方案", () => schemeFile.click());
-  cleanSection.append(cleanActions, schemeRow, schemeFile, cleanPreviewOut);
-  if (ui.cleanSaveStatus) {
-    cleanSection.append(E("small", ui.cleanSaveStatus, "sj-save-ok"));
-  }
   p.append(cleanSection);
 
   // =========================================================================
@@ -930,7 +810,7 @@ export function configuration(ui, p) {
     "待整理回合累积到一定数量后提示，避免重复弹窗。",
   );
   ui.button(remindSection, "保存提醒设置", () =>
-    j.change(() => {
+    j.change(({ settings: s }) => {
       s.reminderDates = remDates.checked;
       s.reminderContext = remContext.checked;
       s.reminderManual = remManual.checked;
@@ -1012,7 +892,7 @@ export function configuration(ui, p) {
     worldRestoreArea.replaceChildren();
     if (!backups.length) {
       worldRestoreArea.append(
-        E("small", "该世界书中未找到往事手账专属备份条目。", "sj-help"),
+        E("small", "该世界书中未找到今日说法专属备份条目。", "sj-help"),
       );
       return;
     }
@@ -1049,7 +929,7 @@ export function configuration(ui, p) {
   syncModeUI();
 
   ui.button(deliverySection, "保存并应用保存方式", () =>
-    j.change(() => {
+    j.change(({ settings: s }) => {
       if (modeSelect.value === "world" && !worldInput.value.trim())
         throw Error("请填写目标 User 世界书名称");
       const d = Number(depthInput.value);
@@ -1066,64 +946,31 @@ export function configuration(ui, p) {
   p.append(deliverySection);
 
   // =========================================================================
-  // 5. 低频功能整体收起（文件备份导入导出 / 窗口与日期排查 / 诊断与日志）
+  // 5. 文件备份导入导出与诊断日志
   // =========================================================================
   const transferBox = disclosure(p, "备份、导入与恢复（JSON 文件）");
   ui.transfer(transferBox);
 
-  const troubleshoot = disclosure(p, "窗口与日期排查（低频）");
-  troubleshoot.append(
-    E(
-      "small",
-      "正常情况下日期与记忆长度由插件自动处理；已取消多回合打包切分，单回合摘要累计达到阈值 M 后可进入阶段大总结。",
-      "sj-help",
-    ),
-  );
-  const windowField = ui.field(
-    troubleshoot,
-    "模型保留最近完整正文回合数（滑动窗口 N）",
-    s.window ?? 5,
-    "number",
-  );
-  windowField.min = "0";
-  const thresholdField = ui.field(
-    troubleshoot,
-    "大总结提醒阈值（已归档单回合摘要数 M）",
-    s.consolidateThreshold ?? 20,
-    "number",
-  );
-  thresholdField.min = "1";
-  const timeAnchor = ui.field(
-    troubleshoot,
-    "剧情初始日期锚点（可选，YYYY / YYYY-MM / YYYY-MM-DD）",
-    s.timeAnchor ?? "",
-  );
-  const tsRow = E("div", undefined, "sj-inline-row");
-  ui.button(tsRow, "保存排查规则", () =>
-    j.change(() => {
-      const w = Number(windowField.value);
-      const m = Number(thresholdField.value);
-      if (!Number.isSafeInteger(w) || w < 0)
-        throw Error("保留完整正文回合数须为非负整数");
-      if (!Number.isSafeInteger(m) || m < 1)
-        throw Error("大总结阈值 M 须为正整数");
-      if (timeAnchor.value.trim() && !M.dateInfo(timeAnchor.value.trim()).value)
-        throw Error("日期锚点格式无效");
-      s.window = w;
-      s.consolidateThreshold = m;
-      s.batch = 1;
-      s.timeAnchor = timeAnchor.value.trim();
-    }, "排查规则设置"),
-  );
-  ui.button(tsRow, "选择排除楼层", () => ui.selectSources(troubleshoot));
-  troubleshoot.append(tsRow);
-
-  const diagBox = disclosure(p, "诊断与运行日志");
+  const diagBox = disclosure(p, "诊断与运行日志", false, "", "settings:diagnostics");
   if (!j.preview?.text) diagBox.append(E("p", j.preview?.emptyReason || "暂无上下文选材预览", "sj-help"));
-  const ownership = disclosure(diagBox, "隐藏楼层归属（只读）");
-  for (const row of j.hiddenOwnership?.() ?? []) {
-    const owner = row.owner === "storyJournalHidden" ? "插件负责" : row.owner === "external" ? "非插件隐藏（不操作）" : "未隐藏";
-    ownership.append(E("small", `第 ${row.index} 楼 · ${owner}${row.userinput ? " · userinput" : ""} · ${row.archived ? "回合已有摘要" : "回合未归档"}`, "sj-help"));
-  }
-  ui.diagnostics(diagBox);
+  const stats = E("p", "", "sj-help");
+  diagBox.append(stats);
+  const updateStats = () => {
+    const rows = j.hiddenOwnership();
+    const owned = rows.filter(row => row.owner === "storyJournalHidden");
+    const external = rows.filter(row => row.owner === "external").length;
+    const gaps = new Set(j.preview?.gapSourceIds ?? []);
+    const missing = owned.filter(row => gaps.has(row.sourceId) || !row.archived);
+    stats.textContent = "共 " + rows.length + " 楼 · 插件隐藏 " + owned.length +
+      " · 外部隐藏 " + external + " · 异常缺口 " + missing.length +
+      (missing.length ? "（楼号 " + missing.slice(0, 10).map(row => row.index).join("、") +
+        (missing.length > 10 ? "…" : "") + "）" : "") +
+      (j.preview?.gapSourceIds ? "" : " · 尚未核验上下文覆盖");
+  };
+  updateStats();
+  diagBox.ontoggle = () => { if (diagBox.open) updateStats(); };
+  const more = disclosure(diagBox, "详细诊断与日志", false, "", "settings:logs");
+  more.ontoggle = () => {
+    if (more.open && more.children.length === 1) ui.diagnostics(more);
+  };
 }

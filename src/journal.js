@@ -1,5 +1,7 @@
+import { clearAutomatic } from "./automatic.js";
 import { deliver } from "./native-delivery.js";
-import { contextPlan } from "./auto-context.js";
+import { beginNative, invalidateNative, guardNote } from "./mirrors.js";
+import { contextPlan, planKey } from "./auto-context.js";
 import {
   listAvailablePresets,
   loadPresetByName,
@@ -54,6 +56,51 @@ function idleTaskState() {
   };
 }
 
+// The legacy source reader promotes an inactive swipe's flag to message.extra.
+// Bind the source to the message and active Swipe before asynchronous hashing.
+const visibilityVersions = new WeakMap();
+async function visibilitySources(c) {
+  const chat = Array.isArray(c.chat) ? c.chat : [];
+  const versions = [];
+  const rows = await M.sources(chat.map(m=>{
+    versions.push({message:m, swipe:m.swipe_id ?? 0});
+    // Mask inactive ownership without editing the original swipe.
+    if (!M.hiddenOwner(m) || ownedNow(m)) return m;
+    const swipe_info = m.swipe_info.map(info=>{
+      if (!info?.extra?.storyJournalHidden) return info;
+      const extra = {...info.extra};
+      delete extra.storyJournalHidden;
+      return {...info,extra};
+    });
+    if (!c.readOnly) m.extra ??= {};
+    return {...m,swipe_info};
+  }),{readOnly:!!c.readOnly});
+  for (const row of rows) visibilityVersions.set(row, versions[row.index]);
+  return rows;
+}
+
+function matchesVisibility(row, message) {
+  const version = visibilityVersions.get(row);
+  return !!message && version?.message === message &&
+    version.swipe === (message.swipe_id ?? 0) &&
+    row.id === message.extra?.storyJournalId &&
+    row.raw === String(message.mes ?? "");
+}
+
+function currentExtras(m) {
+  return [...new Set([m?.extra,m?.swipe_info?.[m.swipe_id ?? 0]?.extra].filter(Boolean))];
+}
+function ownedNow(m) {
+  return currentExtras(m).some(x=>x.storyJournalHidden === true);
+}
+function markCurrent(m, hidden) {
+  m.extra ??= {};
+  for (const extra of currentExtras(m)) {
+    if (hidden) extra.storyJournalHidden = true;
+    else delete extra.storyJournalHidden;
+  }
+}
+
 export class Journal {
   constructor(getContext) {
     this.context = getContext;
@@ -105,6 +152,10 @@ export class Journal {
     const next = !!disabled;
     const c = this.context();
     if (this.hasChat) this.assertWritable();
+    const epoch = this.epoch;
+    invalidateNative(this);
+    this.preview = this.registration = null;
+    if (next) c?.setExtensionPrompt?.(M.KEY, "", 1, 0);
     const previousGlobal = M.clone(c?.extensionSettings?.[M.KEY] ?? {});
     if (c) {
       c.extensionSettings ??= {};
@@ -150,11 +201,17 @@ export class Journal {
         }
       }, next ? "不启用插件" : "重新启用插件");
     } catch (error) {
+      if (epoch !== this.epoch || this.identity() !== this.owner) throw error;
+      if (next && this.db.settings.pluginDisabled) {
+        this.onUpdate?.();
+        throw error;
+      }
       c.extensionSettings[M.KEY] = previousGlobal;
       c.saveSettingsDebounced?.();
       this.onUpdate?.();
       throw error;
     }
+    if (epoch !== this.epoch || this.identity() !== this.owner) return;
     if (next) {
       this.generation = false;
       this.generationStartedAt = 0;
@@ -187,6 +244,9 @@ export class Journal {
   }
 
   cancelTask(reason = "已取消当前摘要/整理任务并释放锁定，可随时重新发起。") {
+    clearAutomatic(this);
+    this.pendingBatch = null;
+    this.pendingSummary = null;
     this.runToken += 1;
     this.stopped = true;
     this.paused = false;
@@ -308,8 +368,95 @@ export class Journal {
       throw Error("正在只读翻阅存档，请先打开对应聊天再进行保存或整理");
   }
 
-  listConnections() {
-    return listConnectionProfiles(this.context());
+  // Resolve against live sources, never against a cached floor number.
+  async listAttachedSummaries(filter = {}) {
+    const entries = this.pendingAttachments?.db === this.db
+      ? this.pendingAttachments.before : this.db?.summaryAttachments;
+    return this.resolveAttachments(entries ?? [], filter);
+  }
+
+  async resolveAttachments(entries, filter = {}) {
+    const db = this.db, c = this.context(), epoch = this.epoch;
+    if (!entries.length || this.identity(c) !== this.owner || db.owner !== this.owner) return [];
+    const rows = await M.sources(c.chat, {readOnly:true});
+    if (db !== this.db || epoch !== this.epoch || this.identity() !== this.owner) return [];
+    const by = new Map(rows.map(s=>[s.id,s]));
+    const records = new Map(db.records.map(r=>[r.id,r]));
+    const result = [];
+    for (const a of entries) {
+      const r = records.get(a.recordId), s = by.get(a.sourceId);
+      if (!r?.valid || r.retired || r.imported || !s || s.isTrueSystem ||
+          r.branchId !== M.activeBranchId(db) || a.branchId !== r.branchId ||
+          a.revision !== r.revision || a.contentVersion !== r.contentVersion ||
+          a.owner !== this.owner || a.bookId !== db.bookId ||
+          (filter.sourceId != null && filter.sourceId !== s.id)) continue;
+      const ids = r.sourceIds?.length ? r.sourceIds : [r.sourceId];
+      if (!ids.includes(s.id) || ids.some(id=>!by.has(id) || by.get(id).ambiguous) ||
+          ids.map(id=>by.get(id).hash).join("+") !== a.contentVersion) continue;
+      const swipes = ids.map(id=>c.chat[by.get(id).index]?.swipe_id ?? 0);
+      if (a.swipes && canonicalJson(a.swipes) !== canonicalJson(swipes)) continue;
+      result.push({...a, swipes, index:s.index, text:r.text});
+    }
+    return result;
+  }
+
+  attachSummary({recordId, sourceId, branchId, contentVersion, revision}) {
+    return this.writeAttachment({recordId, sourceId, branchId, contentVersion, revision});
+  }
+
+  detachSummary(id) {
+    return this.writeAttachment(null, id);
+  }
+
+  async writeAttachment(input, removeId) {
+    this.assertWritable();
+    const db = this.db, epoch = this.epoch, c = this.context();
+    const check = () => {
+      this.assertWritable();
+      if (this.db !== db || this.epoch !== epoch) throw Error("附注所属存档已切换");
+    };
+    const work = async () => {
+      check();
+      const before = db.summaryAttachments ?? [];
+      let id = removeId, next;
+      if (input) {
+        const entry = {...input, owner:this.owner, bookId:db.bookId};
+        const [match] = await this.resolveAttachments([entry]);
+        check();
+        if (!match) throw Error("摘要或目标正文版本已失效");
+        entry.swipes = match.swipes;
+        const old = before.find(a=>Object.keys(entry).every(k=>canonicalJson(a[k]) === canonicalJson(entry[k])));
+        if (old) return {id:old.id, verified:true};
+        id = M.uid();
+        next = [...before, {...entry,id}];
+      } else {
+        next = before.filter(a=>a.id !== id);
+        if (next.length === before.length) return {id,verified:true};
+      }
+      this.pendingAttachments = {db, before};
+      db.summaryAttachments = next;
+      try {
+        await this.save();
+        check();
+        return {id,verified:true};
+      } catch (error) {
+        if (db.summaryAttachments === next) {
+          db.summaryAttachments = before;
+          if (c.chatMetadata?.[M.KEY]?.owner === db.owner)
+            c.chatMetadata[M.KEY].summaryAttachments = M.clone(before);
+        }
+        throw error;
+      } finally {
+        this.pendingAttachments = null;
+      }
+    };
+    const pending = (this.attachmentQueue ?? Promise.resolve()).then(work);
+    this.attachmentQueue = pending.catch(()=>{});
+    return pending;
+  }
+
+  listConnections(binding = this.db?.settings?.profile) {
+    return listConnectionProfiles(() => this.context(), binding);
   }
 
   listPresets() {
@@ -541,8 +688,13 @@ export class Journal {
   }
 
   async load() {
+    invalidateNative(this);
+    this.registration = this.verifiedKey = null;
     if (this._summaryScopes.size || this._activeCancel)
       this.cancelTask("存档切换，已取消旧摘要请求。");
+    clearAutomatic(this);
+    this.pendingBatch = null;
+    this.pendingSummary = null;
     const epoch = ++this.epoch;
     this.preview = null;
     this.stopped = true;
@@ -594,7 +746,7 @@ export class Journal {
       this.db.settings.apiMode = previousSettings.profile ? "profile" : "follow";
     }
     if (!this.db.settings.summaryHidePolicy) {
-      this.db.settings.autoHide = true;
+      this.db.settings.autoHide = previousSettings.autoHide ?? true;
       this.db.settings.summaryHidePolicy = 1;
     }
     if (
@@ -613,7 +765,7 @@ export class Journal {
     this.db.owner = this.owner;
     this.db.bookId ??= M.uid();
     M.migrateDb(this.db);
-    const src = await M.sources(Array.isArray(c.chat) ? c.chat : []);
+    const src = await visibilitySources(c);
     if (epoch !== this.epoch) return;
     this.src = src;
     if (!this.db.settings.excludedSourceIds) {
@@ -625,22 +777,37 @@ export class Journal {
     M.reconcile(this.db, this.src);
     M.pruneRecovery(this.db);
     this.saved = false;
+    if (!c.readOnly && this.db.records.some(r=>r.sourceState === "pending")) {
+      const stored = await this.readServer(c).catch(()=>null);
+      if (epoch !== this.epoch || this.identity() !== this.owner) return;
+      if (stored && canonicalJson(stored) === canonicalJson(c.chatMetadata[M.KEY]))
+        M.confirmEvidence(this.db,stored);
+    }
     M.log(this.db, "读取", "读取当前存档，校验来源、分支与派生记录");
+    if (!this.isReadOnly() && this.isPluginDisabled()) {
+      try {
+        await guardNote(this);
+      } catch (error) {
+        if (epoch !== this.epoch || this.identity() !== this.owner || error.nativeStale) return;
+        throw Object.assign(error, {nativeCleanup:true});
+      }
+    }
   }
 
   async refresh() {
     this.assert();
     const epoch = this.epoch,
       c = this.context(),
-      src = await M.sources(Array.isArray(c.chat) ? c.chat : []);
+      src = await visibilitySources(c);
     if (epoch !== this.epoch) throw Error("读取期间聊天已切换");
     this.src = src;
     this.assert();
     if (!c.readOnly) {
       for (const source of this.src) {
+        source.owned = ownedNow(c.chat[source.index]);
         if (source.owned && !source.system) {
           const message = c.chat[source.index];
-          M.setOwnedHidden(message, false);
+          markCurrent(message, false);
           this.db.settings.hideExempt ??= [];
           if (!this.db.settings.hideExempt.includes(source.id))
             this.db.settings.hideExempt.push(source.id);
@@ -697,10 +864,11 @@ export class Journal {
     return meta?.[M.KEY];
   }
 
-  async save() {
+  async save(native = null) {
     const epoch = this.epoch,
       owner = this.owner;
     const work = async () => {
+      native?.check();
       this.assertWritable();
       if (epoch !== this.epoch || owner !== this.owner)
         throw Error("保存任务所属聊天已经切换");
@@ -709,19 +877,23 @@ export class Journal {
       M.sanitizeMemories(db);
       pruneTasks(db);
       db.revision++;
+      if (native) native.revision = db.revision;
       const snapshot = M.clone(db);
       const expectedCanonical = canonicalJson(snapshot);
       const expected = await M.fingerprint(expectedCanonical);
+      native?.check();
       if (epoch !== this.epoch) throw Error("保存前存档切换");
       c.chatMetadata ??= {};
       c.chatMetadata[M.KEY] = snapshot;
       c.updateChatMetadata?.({ [M.KEY]: snapshot });
+      native?.check();
       this.saved = false;
       try {
         if (typeof c.saveChat === "function") await c.saveChat();
         else if (typeof c.saveMetadata === "function") await c.saveMetadata();
         else throw Error("当前酒馆环境缺少保存接口");
 
+        native?.check();
         if (epoch !== this.epoch || this.identity() !== owner)
           throw Error("保存期间存档切换");
 
@@ -739,7 +911,9 @@ export class Journal {
         };
 
         let stored = await this.readServer(c);
+        native?.check();
         let check = await verify(stored);
+        native?.check();
 
         // Retry readback ONCE only for transient save-lock / stale revision timing.
         // Never weakens the full canonical SHA-256 verification.
@@ -755,10 +929,13 @@ export class Journal {
           } else {
             await new Promise((r) => setTimeout(r, 80));
           }
+          native?.check();
           if (epoch !== this.epoch || this.identity() !== owner)
             throw Error("保存读回期间存档切换");
           stored = await this.readServer(c);
+          native?.check();
           check = await verify(stored);
+          native?.check();
         }
 
         if (epoch !== this.epoch || !check.ok) {
@@ -777,12 +954,17 @@ export class Journal {
         }
 
         this.saved = canonicalJson(this.db) === expectedCanonical;
+        if (this.saved) {
+          M.confirmEvidence(this.db, stored);
+          this.verifiedKey = planKey(this);
+        }
         this.lastSave = {
           at: Date.now(),
           revision: snapshot.revision,
           verified: true,
         };
       } catch (e) {
+        if (epoch !== this.epoch || db !== this.db || (native && !native.current())) throw e;
         this.saved = false;
         this.lastSave = {
           at: Date.now(),
@@ -803,17 +985,25 @@ export class Journal {
   async change(fn, reason = "编辑") {
     this.assertWritable();
     if (this.busy) throw Error("任务正在运行，请先停止并等待当前请求结束");
-    const before = M.clone(this.db);
+    const before = M.clone(this.db), epoch = this.epoch;
+    let committed = false;
     try {
       await fn(this.db);
+      if (epoch !== this.epoch || this.identity() !== this.owner) throw Error("设置保存期间聊天已切换");
       M.log(this.db, "操作", reason);
       recordUndo(this.db, before, reason);
       await this.refresh();
-      await this.save();
-      await this.hide();
+      const expanded = this.db.settings.window > before.settings.window;
+      if (this.db.settings.window !== before.settings.window) {
+        this.preview = this.registration = null;
+        this.context().setExtensionPrompt?.(M.KEY,"",1,0);
+      }
+      const protectedIds = expanded ? new Set(this.windowState().windowTurns.flatMap(t=>t.sourceIds)) : new Set();
+      await this.applyVisibility(this.src.filter(x=>protectedIds.has(x.id)),false,true);
+      committed = true;
       await this.inject();
     } catch (e) {
-      if (this.owner === before.owner) {
+      if (!committed && epoch === this.epoch && this.owner === before.owner && this.identity() === this.owner) {
         this.db = before;
         const restored = M.clone(before);
         this.context().chatMetadata[M.KEY] = restored;
@@ -914,7 +1104,12 @@ export class Journal {
     this.assertEnabled();
     this.assertWritable();
     this.assertNotBusy();
-    const epoch = this.epoch;
+    const epoch = this.epoch, token = this.beginRunToken();
+    const guard = () => {
+      if (epoch !== this.epoch || token !== this.runToken) throw Error("提取已取消");
+      this.assertEnabled();
+      this.assertWritable();
+    };
     this.busy = true;
     if (!silent) {
       this.setTaskState({
@@ -930,6 +1125,7 @@ export class Journal {
     }
     try {
       await this.refresh();
+      guard();
       this.hydratePreset();
       const rule = M.clone(this.rule());
       const targets =
@@ -955,6 +1151,7 @@ export class Journal {
             : "选定范围没有待提取的新楼层。",
         });
       }
+      const before = M.clone(this.db);
       for (const s of targets) {
         try {
           const extractedRaw = M.extract(s.primary?.raw ?? s.raw, rule);
@@ -982,11 +1179,21 @@ export class Journal {
           failed,
         });
       }
-      await this.save();
+      guard();
+      try {
+        await this.save();
+      } catch (error) {
+        guard();
+        this.db = before;
+        this.context().chatMetadata[M.KEY] = M.clone(before);
+        throw error;
+      }
+      guard();
       await this.hide();
+      guard();
       await this.inject();
       const reasons = [...reasonSet];
-      if (!silent && epoch === this.epoch) {
+      if (!silent && epoch === this.epoch && token === this.runToken) {
         if (!targets.length) {
           this.setTaskState({
             running: false,
@@ -1031,7 +1238,7 @@ export class Journal {
       }
       return { attempted: targets.length, extracted, failed, reasons };
     } catch (e) {
-      if (!silent && epoch === this.epoch) {
+      if (!silent && epoch === this.epoch && token === this.runToken) {
         this.setTaskState({
           running: false,
           phase: "",
@@ -1041,7 +1248,7 @@ export class Journal {
       }
       throw e;
     } finally {
-      if (epoch === this.epoch) this.busy = false;
+      if (epoch === this.epoch && token === this.runToken) this.busy = false;
       this.onUpdate?.();
     }
   }
@@ -1061,6 +1268,8 @@ export class Journal {
     if (this.isMainGenerating()) throw Error("正文生成中，请稍后执行摘要");
     if (this._activeCancel) throw Error("已有摘要请求正在运行");
     const c = this.context();
+    if (settings.apiMode && !["profile","follow"].includes(settings.apiMode))
+      throw Object.assign(Error("不支持的独立 API 模式"), {code:"INVALID_CONFIG"});
     const scope = {};
     this._summaryScopes.add(scope);
     this._summarizing = true;
@@ -1121,25 +1330,10 @@ export class Journal {
         !!this.db.noteMirrorHash,
         async () => {
           if (useProfile) {
-            const info = listConnectionProfiles(c);
-            if (!info.profiles.length)
-              throw Error(`${info.reason || "未找到可用的独立 API 连接。"} 请前往酒馆「连接管理器」创建并选择连接，或在手账设置中显式切回「跟随当前酒馆 API」；未自动切换主连接。`);
-            if (!settings.profile)
-              throw Error("已选择使用独立 API，请先在手账设置中选择一个可用的连接配置；也可显式切回跟随当前酒馆 API");
+            const info = listConnectionProfiles(c, settings.profile);
+            if (!info.canSend)
+              throw Object.assign(Error("独立 API 连接管理器：" + info.reason + "；请重新选择或显式切回跟随模式，未自动切换主连接"), {code:"INVALID_CONFIG"});
             const svc = c.ConnectionManagerRequestService;
-            if (typeof svc?.sendRequest !== "function")
-              throw Error("当前酒馆未提供独立 API 请求服务，请检查连接管理器");
-            if (
-              info.profiles.length &&
-              !info.profiles.some((p) => p.id === settings.profile)
-            ) {
-              const bad = info.unsupported.find((p) => p.id === settings.profile);
-              throw Error(
-                bad
-                  ? `所选独立连接「${bad.name}」暂不支持独立请求（${bad.reason}），未自动切换其他连接`
-                  : "所选独立连接已不存在或不可用，请在设置中重新选择",
-              );
-            }
             const r = await withGuards(
               svc.sendRequest(
                 settings.profile,
@@ -1202,6 +1396,62 @@ export class Journal {
     }
   }
 
+  async retryBatchSave() {
+    const pending = this.pendingBatch;
+    if (!pending) return;
+    this.assertEnabled();
+    this.assertWritable();
+    this.assertNotBusy();
+    const token = this.beginRunToken();
+    this.busy = true;
+    const guard = () => {
+      this.assertEnabled();
+      this.assertWritable();
+      if (this.pendingBatch !== pending || token !== this.runToken ||
+          this.epoch !== pending.epoch || this.owner !== pending.owner ||
+          M.activeBranchId(this.db) !== pending.branch)
+        throw Error("已取消补存或存档已切换");
+    };
+    try {
+      guard();
+      const remote = await this.readServer();
+      guard();
+      for (const key of pending.keys) {
+        await this._readSingleTurn(key);
+        guard();
+      }
+      const verified = canonicalJson(remote) === canonicalJson(pending.snapshot);
+      if (!verified && canonicalJson(remote) !== pending.baseline)
+        throw Error("服务端记录已变化，请先核对");
+      if (canonicalJson(this.db) !== pending.local)
+        throw Error("本地记录已变化，请先核对");
+      const before = this.db;
+      this.db = M.clone(pending.snapshot);
+      if (verified) {
+        this.context().chatMetadata[M.KEY] = M.clone(remote);
+        this.saved = true;
+        this.lastSave = {verified:true,at:Date.now(),revision:remote.revision};
+      } else {
+        try {
+          await this.save();
+          guard();
+        } catch (error) {
+          if (this.pendingBatch === pending && token === this.runToken) {
+            pending.snapshot = M.clone(this.db);
+            this.db = before;
+            this.context().chatMetadata[M.KEY] = M.clone(before);
+          }
+          throw error;
+        }
+      }
+      this.pendingBatch = null;
+      this.setTaskState({running:false,phase:"",outcome:"success",message:"本批摘要已核验，未重新请求模型。"});
+      return {status:"verified"};
+    } finally {
+      if (token === this.runToken && this.epoch === pending.epoch) this.busy = false;
+    }
+  }
+
   async batch(
     start = 0,
     end = this.src.length - 1,
@@ -1211,11 +1461,13 @@ export class Journal {
   ) {
     this.assertEnabled();
     this.assertWritable();
+    if (this.pendingBatch?.start === start && this.pendingBatch.end === end) return this.retryBatchSave();
     return runSummaryTask(this, {
       start,
       end,
       single,
       regenerate,
+      expectedKey: options.expectedKey,
       ranges: options?.ranges ?? null,
       batchSize: options?.batchSize ?? null,
       trigger: options?.trigger ?? "manual",
@@ -1226,6 +1478,7 @@ export class Journal {
   async resumeTask(id, single = false) {
     this.assertEnabled();
     this.assertWritable();
+    if (this.pendingBatch?.id === id) return this.retryBatchSave();
     return runSummaryTask(this, { resumeId: id, single });
   }
 
@@ -1286,6 +1539,51 @@ export class Journal {
       const branchId = M.activeBranchId(this.db);
       const record = M.findTurnRecord(this.db, turn, branchId);
       const revision = record?.revision;
+      const pendingKey = JSON.stringify([owner,epoch,this.db.bookId,branchId,turn.sourceIds,
+        turn.compositeKey,redo,adoptDirectly,promptKind,record?.id,revision]);
+      if (this.pendingBatch?.keys.includes(turn.compositeKey)) throw Error("请先补存此前批次");
+      const pending = this.pendingSummary;
+      if (pending?.key === pendingKey) {
+        const remote = await this.readServer();
+        assertCurrent();
+        const check = await this._readSingleTurn(turn.primary.id);
+        assertCurrent();
+        if (check.compositeKey !== turn.compositeKey || M.activeBranchId(this.db) !== branchId ||
+            canonicalJson(this.db) !== pending.base)
+          throw Error("来源或存档已变化，请核对待保存摘要");
+        const verified = canonicalJson(remote) === canonicalJson(pending.snapshot);
+        if (!verified && (!remote || canonicalJson(remote) !== pending.baseline))
+          throw Error("服务端版本不明，已暂停补存");
+        const before = this.db;
+        this.db = M.clone(pending.snapshot);
+        try {
+          if (verified) {
+            this.context().chatMetadata[M.KEY] = M.clone(remote);
+            this.saved = true;
+            this.lastSave = {verified:true,at:Date.now(),revision:remote.revision};
+          } else {
+            await this.save();
+            assertCurrent();
+          }
+        } catch (error) {
+          if (epoch === this.epoch && token === this.runToken) {
+            pending.snapshot = M.clone(this.db);
+            this.db = before;
+            this.context().chatMetadata[M.KEY] = M.clone(before);
+          }
+          throw error;
+        }
+        this.pendingSummary = null;
+        await this.inject();
+        assertCurrent();
+        this.setTaskState({running:false,phase:"",done:1,total:1,outcome:"success",message:"摘要已核验"});
+        return pending.result;
+      }
+      if (pending && pending.sourceId === turn.primary.id) {
+        if (pending.compositeKey === turn.compositeKey) throw Error("请先核对待保存的摘要");
+        this.pendingSummary = null;
+      }
+      if (!redo && record) throw Error("此回合已有摘要，请使用重新摘并审阅草稿");
       const settings = M.clone(this.db.settings);
       const instructions = this.prompts(promptKind) +
         "\n仅整理下方唯一目标回合。只返回已发生剧情的叙事摘要，可按「时间：…\n地点：…\n人物：…\n摘要：…」排版。缺少依据留空，不续写剧情。";
@@ -1319,8 +1617,8 @@ export class Journal {
         text: parsed.text || text, structured, date, rawOutput: String(output).slice(0, 12000), owner };
       let result = draft;
       if (!redo || adoptDirectly) {
-        if (!redo && record) throw Error("此回合已有摘要，请使用重新摘并审阅草稿");
         const before = M.clone(this.db);
+        const baseline = canonicalJson(this.context().chatMetadata[M.KEY] ?? null);
         try {
           if (record && redo) {
             // Explicit direct adoption is the only path allowed to replace manual/protected content.
@@ -1337,6 +1635,9 @@ export class Journal {
           assertCurrent();
         } catch (error) {
           if (epoch === this.epoch && owner === this.owner && token === this.runToken) {
+            if (result !== draft && !error.isCancelled)
+              this.pendingSummary = {key:pendingKey,compositeKey:turn.compositeKey,sourceId:turn.primary.id,
+                baseline,base:canonicalJson(before),snapshot:M.clone(this.db),result:M.clone(result)};
             this.db = before;
             this.context().chatMetadata[M.KEY] = M.clone(before);
           }
@@ -1590,94 +1891,127 @@ export class Journal {
     return { ...source, matches: false };
   }
 
-  async restoreAllHidden() {
+  async applyVisibility(sources, hidden, forceSave = false) {
     this.assertWritable();
-    await this.change((db) => {
-      db.settings.autoHide = false;
-      for (const source of this.src) {
-        const message = this.context().chat[source.index];
-        if (M.hiddenOwner(message)) {
-          message.is_system = false;
-          M.setOwnedHidden(message, false);
-          setMessageHiddenDom(source.index, false);
-        }
+    const c = this.context(), epoch = this.epoch, undo = [], changes = [];
+    const db = this.db, owner = this.owner;
+    const active = () => epoch === this.epoch && db === this.db &&
+      owner === this.owner && this.identity() === owner;
+    const sync = () => {
+      const chat = this.context().chat;
+      for (const {source,m} of changes) {
+        const row = this.src[source.index];
+        if (chat[source.index] !== m || !matchesVisibility(source,m) ||
+            !matchesVisibility(row,m) || row.hash !== source.hash) continue;
+        row.system = row.hidden = !!m.is_system;
+        row.owned = row.system && ownedNow(m);
       }
-    }, "恢复插件负责的隐藏");
+    };
+    const metadata = c.chatMetadata?.[M.KEY], revision = this.db.revision;
+    try {
+      for (const source of sources) {
+        const m = c.chat[source.index];
+        if (this.src[source.index] !== source || !matchesVisibility(source,m))
+          throw Error("可见性来源已变化");
+        if (hidden ? m.is_system : !m.is_system || !ownedNow(m)) continue;
+        changes.push({source,m});
+        const extras = currentExtras(m).map(x=>[x,x.storyJournalHidden]);
+        const original = m.is_system, hadExtra = !!m.extra;
+        undo.push(()=>{
+          const sameSwipe = visibilityVersions.get(source).swipe === (m.swipe_id ?? 0);
+          // A replacement external hide must survive a failed save.
+          if (sameSwipe && m.is_system && !ownedNow(m)) return;
+          if (sameSwipe && m.is_system === hidden && ownedNow(m) === hidden)
+            m.is_system = original;
+          for (const [x,value] of extras) {
+            if (value === undefined) delete x.storyJournalHidden;
+            else x.storyJournalHidden = value;
+          }
+          if (!hadExtra) delete m.extra;
+          if (active() && this.context().chat[source.index] === m && sameSwipe)
+            setMessageHiddenDom(source.index,!!m.is_system);
+        });
+        m.is_system = hidden;
+        markCurrent(m,hidden);
+        setMessageHiddenDom(source.index,hidden);
+      }
+      if (undo.length || forceSave) {
+        await this.save();
+        if (!this.saved || !active()) throw Error("可见性保存未核验");
+        const chat = this.context().chat;
+        if (changes.some(({source,m})=>chat[source.index] !== m ||
+            !matchesVisibility(source,m) || !!m.is_system !== hidden || ownedNow(m) !== hidden))
+          throw Error("可见性来源已变化");
+        sync();
+      }
+      return undo.length;
+    } catch (e) {
+      for (const revert of undo.reverse()) revert();
+      if (active()) {
+        sync();
+        this.db.revision = revision;
+        c.chatMetadata[M.KEY] = metadata;
+        this.saved = false;
+      }
+      throw e;
+    }
+  }
+
+  async restoreAllHidden() {
+    return this.restoreOwned(null);
+  }
+
+  async restoreGaps(ids) {
+    return this.restoreOwned(new Set(ids),true);
   }
 
   async restoreSource(id) {
+    return this.restoreOwned(new Set([id]));
+  }
+
+  async restoreOwned(ids, gapsOnly = false) {
     this.assertWritable();
-    return this.change((db) => {
-      const source = this.src.find((x) => x.id === id);
-      if (!source) throw Error("原楼层已不存在");
-      const m = this.context().chat[source.index];
-      if (!m.extra?.storyJournalHidden)
-        throw Error("这条隐藏不属于插件，请在酒馆原生界面处理");
-      m.is_system = false;
-      M.setOwnedHidden(m, false);
-      setMessageHiddenDom(source.index, false);
-      db.settings.hideExempt ??= [];
-      if (!db.settings.hideExempt.includes(id)) db.settings.hideExempt.push(id);
-    }, "恢复指定楼层");
+    if (this.busy) throw Error("任务正在运行");
+    await this.refresh();
+    const db = this.db, before = M.clone(db.settings);
+    if (gapsOnly && this.registration?.key !== planKey(this)) await this.inject();
+    if (db !== this.db) throw Error("恢复期间聊天已切换");
+    const covered = gapsOnly && this.registration?.key === planKey(this) &&
+      this.registration.plan.registered ? this.registration.plan.coveredSourceIds : [];
+    const targets = this.src.filter(x=>x.system && x.owned &&
+      (!ids || ids.has(x.id)) && !covered.includes(x.id));
+    if (ids && !targets.length) return 0;
+    if (!ids) db.settings.autoHide = false;
+    else db.settings.hideExempt = [...new Set([...(before.hideExempt ?? []),...targets.map(x=>x.id)])];
+    try {
+      return await this.applyVisibility(targets,false,true);
+    } catch (e) {
+      db.settings = before;
+      throw e;
+    }
   }
 
   async hide() {
     this.assertWritable();
-    if (this.isPluginDisabled()) return;
+    if (this.isPluginDisabled() || !this.saved || !this.db.settings.autoHide) return;
     await this.refresh();
-    if (!this.saved) return;
-    const c = this.context(),
-      branchId = M.activeBranchId(this.db),
-      win = M.slidingWindowState(this.db, this.src),
-      recentWindowIds = new Set([
-        ...(this.db.settings.window > 0
-          ? win.windowTurns.flatMap((t) => t.sources.map((x) => x.id))
-          : []),
-        ...(this.db.settings.window > 0
-          ? (win.turns.trailingUsers ?? []).map((x) => x.id)
-          : []),
-      ]),
-      changes = [];
-    const archivedSourceIds = new Set();
-    for (const turn of win.turns) {
-      const record = M.findTurnRecord(this.db, turn, branchId);
-      if (!record || (record.retired && !this.db.archives.some((a) => a.valid && a.sources.some((x) => x.id === record.id && x.revision === record.revision)))) continue;
-      for (const source of turn.sources) archivedSourceIds.add(source.id);
+    if (this.verifiedKey !== planKey(this)) return;
+    if (this.registration?.key !== this.verifiedKey) await this.inject();
+    const registration = this.registration;
+    const chat = this.context().chat;
+    if (chat.length !== this.src.length || this.src.some(x=>String(chat[x.index]?.mes ?? "") !== x.raw)) return;
+    if (!registration?.plan.registered || registration.key !== planKey(this) ||
+        this.verifiedKey !== registration.key || !this.saved) return;
+    const ids = new Set(registration.plan.coveredSourceIds);
+    const exempt = new Set(this.db.settings.hideExempt);
+    const targets = this.src.filter(x=>ids.has(x.id) && !x.isTrueSystem &&
+      !x.manualSummary && !exempt.has(x.id));
+    const changed = await this.applyVisibility(targets,true);
+    if (changed && this.registration === registration) {
+      registration.key = this.verifiedKey;
+      registration.plan.scope.revision = this.db.revision;
     }
-    for (const s of this.src) {
-      const m = c.chat[s.index];
-      // Non-plugin hidden messages are never claimed, restored, or changed in DOM.
-      if (!m || (m.is_system && !M.hiddenOwner(m))) continue;
-      const ok =
-        this.db.settings.autoHide &&
-        !s.isTrueSystem && !s.manualSummary &&
-        !(this.db.settings.hideExempt ?? []).includes(s.id) &&
-        !recentWindowIds.has(s.id) &&
-        archivedSourceIds.has(s.id);
-      if (ok && !m.is_system) {
-        changes.push([m, false]);
-        m.is_system = true;
-        M.setOwnedHidden(m, true);
-      } else if (!ok && m.extra?.storyJournalHidden) {
-        changes.push([m, true]);
-        m.is_system = false;
-        M.setOwnedHidden(m, false);
-      }
-      if (M.hiddenOwner(m) || changes.at(-1)?.[0] === m) setMessageHiddenDom(s.index, !!m.is_system);
-    }
-    if (changes.length) {
-      try {
-        await this.save();
-      } catch (e) {
-        for (const [m, was] of changes) {
-          m.is_system = was;
-          M.setOwnedHidden(m, was);
-          const index = c.chat.indexOf(m);
-          if (index >= 0) setMessageHiddenDom(index, was);
-        }
-        throw e;
-      }
-    }
+    return changed;
   }
 
   hiddenOwnership() {
@@ -1692,19 +2026,39 @@ export class Journal {
     });
   }
 
-  async inject() {
+  async inject(tx = beginNative(this)) {
+    this.registration = null;
     this.assert();
     if (this.isReadOnly()) return;
     if (this.isPluginDisabled()) {
       this.preview = null;
       this.context().setExtensionPrompt?.(M.KEY, "", 1, 0);
+      await guardNote(this,tx);
       return;
     }
     await this.refresh();
+    if (!tx.current()) return;
     const epoch = this.epoch;
+    const key = planKey(this);
+    this.preview = null;
     const p = await contextPlan(this);
-    if (epoch !== this.epoch) return;
+    if (epoch !== this.epoch || this.identity() !== this.owner || key !== planKey(this)) return;
+    try {
+      await deliver(this,p,tx);
+      if (!tx.current()) return;
+    } catch (error) {
+      if (!tx.current()) return;
+      if (epoch === this.epoch && this.identity() === this.owner) {
+        this.preview = {...p,registered:false,label:"登记失败，实发未核实"};
+        this.registration = {key,plan:this.preview};
+      }
+      throw error;
+    }
+    if (epoch !== this.epoch || this.identity() !== this.owner || (p.registered && key !== planKey(this))) return;
+    p.label = p.registered ? "已登记扩展槽，实发未核实" : "未登记扩展槽，实发未核实";
+    p.gapSourceIds = this.src.filter(x=>x.system && x.owned &&
+      (!p.registered || !p.coveredSourceIds.includes(x.id))).map(x=>x.id);
     this.preview = p;
-    await deliver(this, p);
+    if (key === planKey(this)) this.registration = {key,plan:p};
   }
 }

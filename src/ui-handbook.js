@@ -13,6 +13,7 @@ import { E, disclosure } from "./ui-dom.js";
 import {
   renderMemoryRows,
   renderRecordCard,
+  renderReadingWindow,
   renderSourceReader,
   bindNarrativeToggle,
 } from "./ui-memories.js";
@@ -34,24 +35,16 @@ export function renderHandbook(ui, parent) {
         : formatDateLabel(ui.calendarFilter));
     const head = E("div", undefined, "sj-section-head");
     head.append(E("h2", heading));
-    const direction = ui.timelineDirection === "desc" ? "desc" : "asc";
-    const sort = ui.button(head, direction === "asc" ? "正序 ↑" : "倒序 ↓", () => {
-      ui.timelineDirection = direction === "asc" ? "desc" : "asc";
-      ui.render();
-    });
-    sort.className = "sj-sort-toggle";
-    sort.title = "按楼层切换正序 / 倒序";
-    sort.setAttribute("aria-label", `按楼层${direction === "asc" ? "正序，切换倒序" : "倒序，切换正序"}`);
     reading.append(head);
 
     // timelineItems and calendarIndex share eligibility, turn deduplication and
     // undated-user filtering. Never apply a second, divergent visibility rule.
-    const matchedItems = timelineItems(db, ui.j.src, direction)
+    const matchedItems = timelineItems(db, ui.j.src, "asc")
       .filter((row) => calendarMatch(ui, row.value));
-    for (const item of matchedItems) {
+    renderReadingWindow(ui, reading, matchedItems, "day:" + ui.calendarFilter, (reading, item) => {
       if (item.kind === "record") {
         renderRecordCard(ui, reading, item.value);
-        continue;
+        return;
       }
       const source = item.value;
       const card = E("article", undefined, "sj-entry");
@@ -79,7 +72,7 @@ export function renderHandbook(ui, parent) {
         }),
       );
       reading.append(card);
-    }
+    });
 
     if (!matchedItems.length) {
       reading.append(E("p", "这一时间范围暂未记录到对应剧情。", "sj-empty"));
@@ -105,13 +98,13 @@ export function renderHandbook(ui, parent) {
   }
   searchBox.append(searchRow);
   if (ui.query) {
-    const result = searchMemories(db, ui.query);
+    const result = searchMemories(db, ui.query, "asc");
     searchBox.append(
       E("small", result.length ? `找到 ${result.length} 条相关记忆` : "没有找到匹配的历史记录"),
     );
     if (result.length) {
       const found = E("div");
-      renderMemoryRows(ui, found, result);
+      renderMemoryRows(ui, found, result, "search:" + ui.query);
       searchBox.append(found);
     }
   }

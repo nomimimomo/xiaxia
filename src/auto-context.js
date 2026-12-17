@@ -1,4 +1,16 @@
-import { chooseLayers, defaults, KEY } from "./model.js";
+import { chooseLayers, defaults, KEY, activeBranchId } from "./model.js";
+
+
+export function planScope(j) {
+  return {owner:j.owner,epoch:j.epoch,bookId:j.db.bookId,branchId:activeBranchId(j.db),
+    window:j.db.settings.window,revision:j.db.revision};
+}
+
+export function planKey(j) {
+  const {settings,records,archives,events,anniversaries} = j.db;
+  return JSON.stringify([planScope(j),settings,records,archives,events,anniversaries,
+    j.src.map(s=>[s.id,s.hash,s.index])]);
+}
 
 export async function contextPlan(j, available = null) {
   const s = j.db.settings;
@@ -8,9 +20,15 @@ export async function contextPlan(j, available = null) {
   const placement = {
     channel, key: KEY, position: s.position, depth: s.depth, role: s.role,
   };
+
+  const scope = planScope(j);
+  const all = j.src.filter(x=>!x.isTrueSystem).map(x=>x.id);
+  const status = {scope,registered:false,sent:null,selected:false,segments:[],
+    coveredSourceIds:[],uncoveredSourceIds:all,reasons:[]};
   if (j.isPluginDisabled?.()) return {
+    ...status,reasons:["插件已停用"],
     text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], capacity: null,
-    emptyReason: "插件已停用", ...placement,
+    emptyReason: s.inject ? "插件已停用" : "注入关闭", ...placement,
   };
   const c = j.context(), max = Number(c.maxContext);
   const configured = Number(s.budget);
@@ -21,6 +39,8 @@ export async function contextPlan(j, available = null) {
   const allowance = Number.isFinite(max) && max > 0 ? Math.min(budget, max) : budget;
   const selected = {
     ...j.db,
+    // A legacy standalone month may be read in a local selection preview only.
+    requireCompleteSources: true,
     settings: {
       ...s,
       budget: allowance,
@@ -34,8 +54,17 @@ export async function contextPlan(j, available = null) {
   const plan = await chooseLayers(
     selected, j.src, (t) => c.getTokenCountAsync(t), available,
   );
+  const covered = new Set(plan.sourceIds);
+  const reasons = new Set(plan.omitted.map(x=>x.reason));
+  if (!s.inject) reasons.add("注入关闭");
+  if (plan.emptyReason) reasons.add(plan.emptyReason);
+  if (j.db.records.some(r=>r.displayOnly)) reasons.add("仅展示摘要不替代原文");
+  if (j.db.records.some(r=>r.sourceState !== "complete")) reasons.add("来源未核实");
   return {
-    ...plan, ...placement,
+    ...status,...plan, ...placement,selected:!!plan.text,
+    coveredSourceIds:plan.sourceIds,
+    uncoveredSourceIds:all.filter(id=>!covered.has(id)),
+    reasons:[...reasons],
     emptyReason: plan.text ? "" : allowance === 0
       ? "记忆预算设为 0，请在设置中增加预算" : plan.emptyReason || "没有可用的记忆文本",
     capacity: {

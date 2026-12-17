@@ -1,9 +1,34 @@
 // Reading order is independent of the model's context selection.
 import { storyCalendarIndex } from "./new-date.js";
 
-function sortTimeline(items, direction = "desc") {
-  const sign = direction === "asc" ? 1 : -1;
-  return items.sort((a, b) => sign * (a.index - b.index || a.date.localeCompare(b.date)));
+function storyKey(row) {
+  const r = row.value ?? row;
+  const date = r.date?.conflict || r.date?.anchorInvalid ? "" :
+    (typeof row.date === "string" ? row.date : r.date?.value ?? r.period ?? "");
+  const time = String(r.structured?.time ?? "").trim();
+  const match = time.match(/^(?:(\d{4}-\d{2}-\d{2})[ T])?([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?=$|\s|[-~至–—])/);
+  const start = date.length === 10 && match && (!match[1] || match[1] === date) &&
+    !r.date?.historicalCandidates?.length
+    ? Number(match[2])*3600 + Number(match[3])*60 + Number(match[4] ?? 0) : null;
+  return {date, start, index: Number(row.index ?? r.index ?? -1),
+    key: String(r.orderKey ?? r.sourceId ?? r.id ?? "")};
+}
+
+// Resolve precision for the whole day before comparing any pair.
+export function compareStory(items) {
+  const keys = new Map(items.map(item => [item, storyKey(item)]));
+  const fallback = new Set([...keys.values()].filter(k => k.start == null).map(k => k.date));
+  return (left, right) => {
+    const a = keys.get(left), b = keys.get(right);
+    return (a.date || "\uffff").localeCompare(b.date || "\uffff") ||
+      (fallback.has(a.date) ? 0 : a.start - b.start) ||
+      a.index - b.index || a.key.localeCompare(b.key);
+  };
+}
+
+export function sortTimeline(items, direction = "asc") {
+  const sorted = items.slice().sort(compareStory(items));
+  return direction === "desc" ? sorted.reverse() : sorted;
 }
 
 // Same entries as calendar dots, including unsummarized floors. The result uses
@@ -17,7 +42,7 @@ export function timelineItems(db, src = [], direction = "asc") {
   })), direction);
 }
 
-export function memoryRows(db, direction = "desc") {
+export function memoryRows(db, direction = db.records.some(r => r.orderKey) ? "asc" : "desc") {
   const archives=db.archives.filter(a=>a.valid);
   const top=archives.filter(a=>!archives.some(parent=>parent!==a&&parent.period.length<a.period.length&&a.period.startsWith(parent.period)&&a.sources.every(s=>parent.sources.some(p=>p.id===s.id&&p.revision===s.revision))));
   const covered=new Set(top.flatMap(a=>a.sources.map(s=>s.id)));

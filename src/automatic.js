@@ -14,67 +14,188 @@ import {
 //   turn(s) that slid out are summarized one-by-one, bound by compositeKey (sourceId::contentVersion::branchId).
 // - Roll/swipe on recent floors never re-summarizes already archived history.
 // - Disabled plugin mode immediately no-ops without touching chat or invoking models.
+const queues = new WeakMap();
+const blockedConnections = new WeakMap();
+
+const CONTENT_BLOCK_REASONS = new Set([
+  "SAFETY",
+  "PROHIBITED_CONTENT",
+  "BLOCKLIST",
+  "CONTENT_FILTER",
+  "RECITATION",
+  "SPII",
+  "IMAGE_SAFETY",
+]);
+
+const CONFIG_ERROR_PATTERN =
+  /未找到可用的独立 API 连接|请先在手账设置中选择一个可用的连接配置|未提供独立 API 请求服务|暂不支持独立请求|所选独立连接已不存在或不可用|缺少静默隔离请求接口/;
+
+function errorStatus(e) {
+  return Number(e?.status ?? e?.statusCode ?? e?.response?.status);
+}
+
+function isContentBlock(e) {
+  if (!e) return false;
+  if (e.blockReason || e.contentBlocked) return true;
+  const finish = String(e.finishReason ?? "").toUpperCase();
+  return CONTENT_BLOCK_REASONS.has(finish);
+}
+
+function isConnectionFailure(e) {
+  if (!e) return false;
+  const status = errorStatus(e);
+  if (status === 401 || status === 403) return true;
+  if (e.invalidConfig || e.configInvalid || e.code === "INVALID_CONFIG") return true;
+  return CONFIG_ERROR_PATTERN.test(String(e.message ?? ""));
+}
+
+function isTurnFailure(e) {
+  if (!e) return false;
+  return errorStatus(e) === 400 || isContentBlock(e);
+}
+
+function connectionKey(j) {
+  return JSON.stringify([j.epoch, j.owner, j.db.settings.apiMode ?? "", j.db.settings.profile ?? ""]);
+}
+
+function markConnectionBlocked(j, conn) {
+  let set = blockedConnections.get(j);
+  if (!set) {
+    set = new Set();
+    blockedConnections.set(j, set);
+  }
+  set.add(conn);
+}
+
+export function retryDelay(e, count, now = Date.now()) {
+  if (!e) return null;
+  const status = errorStatus(e);
+  const safe = status === 429 || (status >= 500 && status < 600 && e.executed === false)
+    || (!status && e.code === "ETIMEDOUT" && e.phase === "connect");
+  if (!safe || count >= 3 || e.executed === true || e.invalidConfig || e.configInvalid || isContentBlock(e) || e.pendingSave) return null;
+  const after = e.retryAfter
+    ?? e.response?.headers?.get?.("Retry-After")
+    ?? e.response?.headers?.["Retry-After"]
+    ?? e.response?.headers?.["retry-after"];
+  const rawAfter = after === "" || after == null ? NaN : Number(after);
+  const wait = Number.isFinite(rawAfter) ? rawAfter * 1000 : Date.parse(after) - now;
+  return Math.max(count === 1 ? 2000 : 8000, wait || 0);
+}
+
+export function clearAutomatic(j) {
+  clearTimeout(queues.get(j)?.timer);
+  queues.delete(j);
+  blockedConnections.delete(j);
+}
+
+function scope(j) {
+  return JSON.stringify([j.epoch,j.owner,j.db.bookId,activeBranchId(j.db),j.db.settings.apiMode,j.db.settings.profile]);
+}
+
 export async function summarizeCompleted(j, ids) {
-  if (
-    j.isPluginDisabled?.() ||
-    j.db?.settings.pluginDisabled ||
-    j.db?.settings.summaryMode !== "auto" ||
-    j.isMainGenerating?.() ||
-    j.generation ||
-    j.busy ||
-    !ids?.length
-  )
-    return;
-  const epoch = j.epoch;
-  await j.refresh();
-  const branchId = activeBranchId(j.db);
-  const assistant = j.src.filter(
-    (s) => ids.includes(s.id) && !s.isTrueSystem && !s.user && !s.manualSummary,
-  );
-  if (!assistant.length) return;
+  if (!ids?.length || !j.db || j.db.settings.summaryMode !== "auto" ||
+      j.isPluginDisabled?.() || j.db.settings.pluginDisabled) return;
+  const currentScope = scope(j);
+  let q = queues.get(j);
+  if (q?.scope !== currentScope) {
+    clearTimeout(q?.timer);
+    const conn = connectionKey(j);
+    q = {
+      scope: currentScope,
+      conn,
+      events: new Set(),
+      seen: new Set(),
+      retries: new Map(),
+      blocked: blockedConnections.get(j)?.has(conn) ?? false,
+    };
+    queues.set(j, q);
+  }
+  ids.forEach(id => q.events.add(id));
+  return drain(j,q);
+}
 
-  const win = slidingWindowState(j.db, j.src);
-  const slidOut = win.slidOutPendingTurns ?? [];
-  if (!slidOut.length) return;
-
-  // Each completed assistant reply represents 1 newly completed RP turn -> advance by matching slot count.
-  // When window === 0, allow summarizing all slid-out turns (e.g., opening + first reply).
-  const budgetSlots =
-    win.windowSize === 0 ? slidOut.length : Math.max(1, assistant.length);
-  const targets = slidOut.slice(0, budgetSlots);
-
-  for (const turn of targets) {
-    if (
-      epoch !== j.epoch ||
-      j.isPluginDisabled?.() ||
-      j.db.settings.summaryMode !== "auto"
-    )
-      break;
-    const compositeKey =
-      turn.compositeKey ??
-      makeCompositeKey(turn.primary.id, turn.contentVersion, branchId);
-    if (isTurnArchived(j.db, turn, branchId)) continue;
-    j.db.settings.autoAttempts ??= {};
-    if (
-      j.db.settings.autoAttempts[compositeKey] === true ||
-      j.db.settings.autoAttempts[turn.primary.id] === turn.contentVersion
-    )
-      continue;
-    j.db.settings.autoAttempts[compositeKey] = true;
-    const keepKeys = new Set(
-      (win.turns ?? [])
-        .slice(-120)
-        .map((t) => makeCompositeKey(t.primary.id, t.contentVersion, branchId)),
-    );
-    const keepIds = new Set((win.turns ?? []).slice(-120).map((t) => t.primary.id));
-    for (const key of Object.keys(j.db.settings.autoAttempts)) {
-      if (!keepKeys.has(key) && !keepIds.has(key))
-        delete j.db.settings.autoAttempts[key];
+async function drain(j,q) {
+  const current = () => queues.get(j) === q && j.db && scope(j) === q.scope &&
+    !j.isPluginDisabled?.() && !j.db.settings.pluginDisabled && j.db.settings.summaryMode === "auto";
+  const busy = () => j.busy || j.generation || j.isMainGenerating?.();
+  const wake = ms => {
+    clearTimeout(q.timer);
+    q.timer = setTimeout(() => drain(j,q).catch(() => {
+      if (current()) clearAutomatic(j);
+    }), Math.max(0, Math.min(ms, 2147483647)));
+    q.timer.unref?.();
+  };
+  if (!current() || q.running || q.blocked) return;
+  if (busy()) return wake(500);
+  q.running = true;
+  try {
+    await j.refresh();
+    if (!current() || busy()) return;
+    const win = slidingWindowState(j.db,j.src);
+    let slots = 0;
+    for (const s of j.src) {
+      if (!q.events.has(s.id) || s.isTrueSystem || s.user || s.manualSummary) continue;
+      const event = JSON.stringify([s.id,s.hash,win.windowSize]);
+      if (!q.seen.has(event)) slots++;
+      q.seen.add(event);
     }
-    await j.save();
-    await j.batch(turn.startIndex, turn.endIndex, true, false, {
-      trigger: "auto",
-      promptKind: "floor",
-    });
+    q.events.clear();
+    if (slots && !win.windowSize) slots = Infinity;
+    const attempts = j.db.settings.autoAttempts ??= {};
+    const turns = win.slidOutPendingTurns ?? [];
+    const branch = activeBranchId(j.db);
+    const keyOf = t => t.compositeKey ?? makeCompositeKey(t.primary.id,t.contentVersion,branch);
+    const live = new Set(turns.map(keyOf));
+    for (const k of q.retries.keys()) if (!live.has(k)) q.retries.delete(k);
+    for (const k of Object.keys(attempts)) if (!live.has(k) && attempts[k]?.state === "done") delete attempts[k];
+    for (const turn of turns) {
+      if (!current() || busy()) break;
+      const key = keyOf(turn);
+      const retry = q.retries.get(key);
+      if (retry) {
+        if (retry.at > Date.now()) continue;
+        q.retries.delete(key);
+      } else {
+        if (!slots || attempts[key] || attempts[turn.primary.id] === turn.contentVersion ||
+            isTurnArchived(j.db,turn,branch)) continue;
+        slots--;
+      }
+      const count = (retry?.count ?? 0)+1;
+      attempts[key] = {count,state:"running"};
+      let requestFailed = false;
+      try {
+        const result = await j.batch(turn.startIndex,turn.endIndex,true,false,{
+          trigger:"auto",promptKind:"floor",expectedKey:key,
+        });
+        if (!current()) return;
+        if (result?.status === "stopped") return clearAutomatic(j);
+        if (result?.requestError) {
+          requestFailed = true;
+          throw result.requestError;
+        }
+        attempts[key].state = result?.status ?? "attempted";
+      } catch (e) {
+        if (!current() || e?.isCancelled) return;
+        const delay = requestFailed ? retryDelay(e,count) : null;
+        const connFailed = isConnectionFailure(e);
+        const turnFailed = !connFailed && isTurnFailure(e);
+        attempts[key].state = delay !== null ? "waiting" : (connFailed || turnFailed) ? "blocked" :
+          e?.pendingSave ? "pendingSave" : "review";
+        if (delay !== null) q.retries.set(key,{count,at:Date.now()+delay});
+        if (connFailed) {
+          q.blocked = true;
+          markConnectionBlocked(j, q.conn);
+          clearTimeout(q.timer);
+          q.retries.clear();
+          break;
+        }
+      }
+    }
+  } finally {
+    q.running = false;
+    if (current() && !q.blocked) {
+      if (q.events.size) wake(100);
+      else if (q.retries.size) wake(Math.min(...Array.from(q.retries.values(),r=>r.at))-Date.now());
+    }
   }
 }

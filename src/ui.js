@@ -61,6 +61,13 @@ export class JournalUI {
     this.root.id = "sj-journal";
     document.body.append(this.root);
     this.viewport = bindPanelViewport(this.root, () => ({}));
+    this.root.addEventListener("compositionstart", () => { this.composing = true; });
+    this.root.addEventListener("compositionend", () => {
+      this.composing = false;
+      if (this.pendingRender) queueMicrotask(() => {
+        if (this.pendingRender && this.root.open) this.render();
+      });
+    });
     j.onUpdate = () => {
       if (this.j === j) {
         this.notifyDates();
@@ -68,6 +75,14 @@ export class JournalUI {
       }
       if (this.root.open) this.render();
     };
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.pendingRender = false;
+    for (const observer of this.observers) observer.disconnect();
+    this.viewport.dispose();
+    this.root.remove();
   }
 
   isReadonly() {
@@ -83,7 +98,7 @@ export class JournalUI {
     if (!this.root.open) {
       globalThis.toastr?.info(
         "发现可能值得记录的重要日期，点此到手账确认。",
-        "往事手账",
+        "今日说法",
         {
           onclick: () =>
             this.run(async () => {
@@ -103,7 +118,7 @@ export class JournalUI {
       const key = this.j.owner + ":" + item.key;
       if (this.notices.has(key)) continue;
       this.notices.add(key);
-      globalThis.toastr?.info(item.text, "往事手账", {
+      globalThis.toastr?.info(item.text, "今日说法", {
         timeOut: 7000,
         onclick: () =>
           this.run(async () => {
@@ -136,6 +151,8 @@ export class JournalUI {
   }
 
   async run(fn) {
+    const source = this.j, epoch = source.epoch, owner = source.owner;
+    const stale = () => this.destroyed || (this.j === source && source.epoch !== epoch && source.owner !== owner);
     const startView = this.view,
       startRevision = this.j.db?.revision;
     let success = false;
@@ -176,13 +193,16 @@ export class JournalUI {
       await fn();
       success = true;
     } catch (e) {
+      if (stale()) return;
       this.error = e.message;
       if (this.j.db) M.log(this.j.db, "错误", e.message);
     }
-    if (success && this.j.db?.revision !== startRevision) {
+    if (stale()) return;
+    if (success && startView !== "settings" && this.j.db?.revision !== startRevision) {
       for (const key of this.drafts.keys())
         if (key.startsWith(startView + ":")) this.drafts.delete(key);
     }
+    this.syncHost?.();
     if (state !== snapshotState()) this.render();
   }
 
@@ -328,6 +348,7 @@ export class JournalUI {
     }
     const scope = parent.closest("[data-record-id]")?.dataset.recordId ?? "",
       key = this.view + ":" + scope + ":" + label;
+    if (type !== "file") i.dataset.sjField = key;
     if (type !== "file" && this.drafts.has(key)) {
       if (type === "checkbox") {
         i.checked = !!this.drafts.get(key);
@@ -356,6 +377,7 @@ export class JournalUI {
     }
     const scope = parent.closest("[data-record-id]")?.dataset.recordId ?? "",
       key = this.view + ":" + scope + ":" + label;
+    s.dataset.sjField = key;
     s.value = this.drafts.has(key) ? this.drafts.get(key) : value;
     s.addEventListener("change", () => this.drafts.set(key, s.value));
     l.append(s);
@@ -654,14 +676,23 @@ export class JournalUI {
   }
 
   render() {
-    for (const obs of this.observers) obs.disconnect();
-    this.observers = [];
+    if (this.destroyed) return;
+    this.syncHost?.();
     const r = this.root;
     const prevMain = r.querySelector?.("main");
     const sameContext =
       this.renderBook === this.j.db?.bookId &&
       this.renderEpoch === this.j.epoch &&
       this._savedView === this.view;
+    if (sameContext && this.composing && !this.j.isPluginDisabled?.()) {
+      this.pendingRender = true;
+      return;
+    }
+    this.pendingRender = this.composing = false;
+    for (const obs of this.observers) obs.disconnect();
+    this.observers = [];
+    const active = document.activeElement;
+    const focusKey = sameContext && prevMain?.contains?.(active) && active?.dataset?.sjField;
     if (sameContext && prevMain) {
       this._savedScrollTop = prevMain.scrollTop || 0;
       const openKeys = new Set();
@@ -701,7 +732,7 @@ export class JournalUI {
       E(
         "small",
         this.view === "shelf"
-          ? "往事手账"
+          ? "今日说法"
           : this.activeBook?.characterName ??
               this.j.context().name2 ??
               "剧情存档",
@@ -788,13 +819,13 @@ export class JournalUI {
       r.append(alertBox);
     }
 
-    if (this.view !== "shelf" && !this.isReadonly() && !(this.j.isPluginEnabled?.() ?? !this.j.isPluginDisabled?.())) {
+    if (this.view !== "shelf" && this.view !== "settings" && !this.isReadonly() && !(this.j.isPluginEnabled?.() ?? !this.j.isPluginDisabled?.())) {
       const disabledBanner = E(
         "aside",
-        "当前已停用往事手账：已暂停自动摘要、手动总结、状态拦截与上下文注入，原始聊天与角色数据完全只读。",
+        "当前已停用今日说法：已暂停自动摘要、手动总结、状态拦截与上下文注入，原始聊天与角色数据完全只读。",
         "sj-disabled-banner",
       );
-      const enableBtn = this.button(disabledBanner, "启用往事手账", () =>
+      const enableBtn = this.button(disabledBanner, "启用今日说法", () =>
         this.j.setPluginEnabled ? this.j.setPluginEnabled(true) : this.j.setPluginDisabled(false),
       );
       enableBtn.className = "sj-btn-accent";
@@ -849,5 +880,13 @@ export class JournalUI {
     }
     this.viewport.update();
     this.selection.paint();
+    if (focusKey) {
+      const field = [...main.querySelectorAll("[data-sj-field]")].find(el => el.dataset.sjField === focusKey);
+      if (field) {
+        field.focus({preventScroll:true});
+        if (active.selectionStart != null) field.setSelectionRange(active.selectionStart, active.selectionEnd);
+        if (window.visualViewport) field.scrollIntoView?.({block:"nearest"});
+      }
+    }
   }
 }

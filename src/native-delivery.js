@@ -1,14 +1,22 @@
-import { readWorld, removeNote, mirrorNote } from "./mirrors.js";
+import { beginNative, readWorld, removeNote, mirrorNote } from "./mirrors.js";
 import { resolveChatId } from "./host-bridge.js";
 import { clone, fingerprint, KEY, exportBook } from "./model.js";
 // The complete graph stays in chat metadata; native locations contain a saved,
 // budgeted projection and (for world books) a non-prompt recovery snapshot.
-export async function deliver(j, plan) {
+export async function deliver(j, plan, tx = beginNative(j)) {
+  tx.check();
+  if (tx.disabled) return;
+  j.assertWritable?.();
+  if (plan.scope && ["epoch","owner","bookId","branchId","revision"].some(key =>
+    plan.scope[key] !== undefined && plan.scope[key] !== (key === "branchId" ? tx.branch : tx[key])))
+    throw Error("原生投递计划已过期");
   const s = j.db.settings,
     c = j.context(),
     mode = s.deliveryMode ?? "independent";
-  if (mode !== "note" && j.db.noteMirrorHash) await removeNote(j);
-  c.setExtensionPrompt(
+  if (mode !== "note" && j.db.noteMirrorHash) await removeNote(j,tx);
+  tx.check();
+  if (plan.scope && plan.scope.epoch !== j.epoch) return;
+  const result = c.setExtensionPrompt(
     KEY,
     s.inject && mode === "independent" && s.injectMode !== "macro"
       ? plan.text
@@ -18,23 +26,35 @@ export async function deliver(j, plan) {
     false,
     s.role,
   );
-  if (mode === "note" && s.inject) await mirrorNote(j, plan);
-  if (mode === "note" && !s.inject && j.db.noteMirrorHash) await removeNote(j);
+  const registered = await result;
+  tx.check();
+  plan.registered = registered !== false && !!plan.text && !!s.inject &&
+    mode === "independent" && s.injectMode !== "macro";
+  if (plan.scope && plan.scope.epoch !== j.epoch) return;
+  if (mode === "note" && s.inject) await mirrorNote(j, plan, tx);
+  tx.check();
+  if (mode === "note" && !s.inject && j.db.noteMirrorHash) await removeNote(j,tx);
+  tx.check();
   j.worldProjection = null;
   if (mode !== "world" || !s.inject) return;
-  const book = await readWorld(j, s.worldName),
-    baseline = await fingerprint(JSON.stringify(book)),
+  const book = await readWorld(j, s.worldName, tx);
+  tx.check();
+  const baseline = await tx.wait(fingerprint(JSON.stringify(book))),
     data = clone(book),
     epoch = j.epoch;
-  let entry = Object.values(data.entries).find(
+  tx.check();
+  const matches = Object.values(data.entries).filter(
     (e) => e.storyJournalBook === j.db.bookId && e.storyJournalMemory === true,
   );
+  let [entry] = matches;
+  if (matches.length > 1 || (entry && data.entries[entry.uid] !== entry)) throw Error("世界书专属条目归属冲突");
   if (
     entry &&
     (!j.db.deliveryWorldHash ||
-      (await fingerprint(entry.content)) !== j.db.deliveryWorldHash)
+      (await tx.wait(fingerprint(entry.content))) !== j.db.deliveryWorldHash)
   )
     throw Error("世界书专属记忆被人工修改或版本未知，未覆盖；请先核对并导出");
+  tx.check();
   if (!entry) {
     const uid =
       Math.max(
@@ -45,7 +65,7 @@ export async function deliver(j, plan) {
       uid,
       key: [],
       keysecondary: [],
-      comment: "往事手账 · " + (resolveChatId(c) ?? ""),
+      comment: "今日说法 · " + (resolveChatId(c) ?? ""),
       content: "",
       constant: true,
       selective: false,
@@ -61,6 +81,7 @@ export async function deliver(j, plan) {
       storyJournalMemory: true,
       storyJournalBook: j.db.bookId,
     };
+    if (!Number.isSafeInteger(uid) || Object.hasOwn(data.entries,uid)) throw Error("世界书编号冲突");
     data.entries[uid] = entry;
   }
   const snapshot = exportBook(j.db);
@@ -70,20 +91,37 @@ export async function deliver(j, plan) {
   entry.content = plan.text;
   entry.storyJournalData = snapshot;
   if (changed) {
-    if (
-      (await fingerprint(JSON.stringify(await readWorld(j, s.worldName)))) !==
-      baseline
-    )
+    const latest = await readWorld(j,s.worldName,tx);
+    tx.check();
+    if (await tx.wait(fingerprint(JSON.stringify(latest))) !== baseline)
       throw Error("世界书读取期间发生修改，取消本次同步");
-    if (epoch !== j.epoch) throw Error("存档已切换");
-    await c.saveWorldInfo(s.worldName, data, true);
-    const stored = (await readWorld(j, s.worldName)).entries[entry.uid];
-    if (JSON.stringify(stored) !== JSON.stringify(entry))
-      throw Error("世界书保存读回不一致");
-    j.db.deliveryWorldHash = await fingerprint(plan.text);
-    await j.save();
+    tx.check();
+    if (j.nativeWorldWrite) throw Error("世界书保存尚未完成，请稍后重试");
+    const pending = {bookId:tx.bookId, owner:tx.owner, epoch, status:"待核验"};
+    j.nativeWorldWrite = pending;
+    try {
+      await c.saveWorldInfo(s.worldName, data, true);
+      tx.check();
+      const stored = await readWorld(j,s.worldName,tx);
+      tx.check();
+      if (JSON.stringify(stored.entries[entry.uid]) !== JSON.stringify(entry))
+        throw Error("世界书保存读回不一致");
+      const hash = await fingerprint(plan.text);
+      tx.check();
+      tx.db.deliveryWorldHash = tx.worldHash = hash;
+      await j.save(tx);
+      tx.check();
+    } catch (error) {
+      j.pendingWorldChecks ??= new Map();
+      j.pendingWorldChecks.set(tx.bookId,pending);
+      throw Object.assign(Error("世界书保存已发出，结果待核验：" + error.message),{nativeStale:!tx.current(),cause:error});
+    } finally {
+      if (j.nativeWorldWrite === pending) j.nativeWorldWrite = null;
+    }
   }
+  tx.check();
   j.worldProjection = { ...entry, disable: false, world: s.worldName };
+  j.projectionScope = {tx, entry:j.worldProjection, revision:tx.db.revision, content:entry.content};
 }
 export function filterWorldEntries(j, collections) {
   const disabled =
@@ -103,6 +141,10 @@ export function filterWorldEntries(j, collections) {
     }
   // Runtime entries use the native scanner and its configured depth/budget.
   // Other chats' saved entries are filtered from request copies only.
-  if (selected && j.worldProjection && Array.isArray(collections.chatLore))
+  const scope = j.projectionScope, entry = j.worldProjection;
+  const valid = entry?.storyJournalMemory === true && entry.storyJournalBook === j.db?.bookId &&
+    (scope ? scope.entry === entry && scope.content === entry.content && scope.tx?.current?.() && scope.revision === j.db.revision &&
+      scope.tx.worldHash === j.db.deliveryWorldHash : !j.context && j.epoch == null && !j.owner);
+  if (selected && valid && Array.isArray(collections.chatLore))
     collections.chatLore.push(clone(j.worldProjection));
 }

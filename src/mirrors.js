@@ -1,6 +1,6 @@
-import { activeBranchId, fingerprint, clone, exportBook } from "./model.js";
+import { activeBranchId, fingerprint, clone, exportBook, KEY } from "./model.js";
 import { validateBook } from "./transfer.js";
-import { setFloatingPromptDom } from "./host-bridge.js";
+import { setFloatingPromptDom, canonicalJson } from "./host-bridge.js";
 
 // One generation per journal. Never rebind a pending operation to the live chat.
 export function invalidateNative(j) {
@@ -9,23 +9,58 @@ export function invalidateNative(j) {
   j.projectionScope = null;
 }
 
+function queryNoteInput() {
+  return globalThis.document?.querySelector?.("#extension_floating_prompt") ?? null;
+}
+
 export function nativeScope(j) {
   const {db, epoch, owner, runToken, nativeGeneration} = j;
-  const c = j.context(), metadata = c.chatMetadata, identity = j.identity?.();
+  const c = j.context(), metadata = c?.chatMetadata, chat = c?.chat, identity = j.identity?.();
   const {bookId, settings} = db, branch = activeBranchId(db);
   const disabled = j.isPluginDisabled?.();
   const mode = settings.deliveryMode, inject = settings.inject, world = settings.worldName;
-  const messages = (c.chat ?? []).map(m => [m,m.swipe_id,m.mes]);
+  const messages = (chat ?? []).map(m => [m, m.swipe_id, m.mes]);
+  const noteInput = queryNoteInput();
+  const hadJournalRef = !!(metadata && typeof metadata === "object" && Object.hasOwn(metadata, KEY));
   const tx = {
-    db, c, metadata, owner, bookId, branch, epoch, disabled,
+    db, c, metadata, owner, bookId, branch, epoch, disabled, nativeGeneration,
     note: metadata?.note_prompt, hash: db.noteMirrorHash, sources: db.noteMirrorSources,
-    worldHash: db.deliveryWorldHash, revision: db.revision,
+    worldHash: db.deliveryWorldHash, worldMirrorHash: db.worldMirrorHash,
+    worldMirrorName: db.worldMirrorName, revision: db.revision,
+    journalRef: metadata?.[KEY], hadJournalRef, commitToken: null, commitRef: null,
+    journalRefValid() {
+      const live = metadata?.[KEY];
+      if (tx.commitRef && tx.commitToken) {
+        if (live === tx.commitRef) {
+          if (tx.revision === tx.commitToken.revision) {
+            tx.journalRef = tx.commitRef;
+            tx.hadJournalRef = true;
+            tx.commitRef = null;
+            tx.commitToken = null;
+          }
+          return true;
+        }
+        return false;
+      }
+      if (live === tx.journalRef) return true;
+      if (j.pendingCommit && j.pendingCommit !== tx.commitToken &&
+          live && live !== tx.journalRef &&
+          live.bookId === tx.bookId && live.owner === tx.owner &&
+          live.revision === j.pendingCommit.revision &&
+          canonicalJson(live) === j.pendingCommit.canonical) {
+        tx.commitToken = j.pendingCommit;
+        tx.commitRef = live;
+        return true;
+      }
+      return false;
+    },
     current() {
       const now = j.context();
-      return db === j.db && epoch === j.epoch && owner === j.owner && db.owner === owner &&
-        tx.revision === db.revision && !!now.readOnly === !!c.readOnly &&
+      return !!now && db === j.db && epoch === j.epoch && owner === j.owner && db.owner === owner &&
+        tx.revision === db.revision && !!now.readOnly === !!c?.readOnly &&
         identity === j.identity?.() && identity === owner && bookId === db.bookId &&
-        branch === activeBranchId(db) && now.chatMetadata === metadata &&
+        branch === activeBranchId(db) && now.chatMetadata === metadata && now.chat === chat &&
+        db.settings === settings && tx.journalRefValid() && queryNoteInput() === noteInput &&
         runToken === j.runToken && nativeGeneration === j.nativeGeneration &&
         disabled === j.isPluginDisabled?.() && mode === db.settings.deliveryMode &&
         inject === db.settings.inject && world === db.settings.worldName &&
@@ -35,8 +70,52 @@ export function nativeScope(j) {
     check() {
       if (!tx.current()) throw Object.assign(Error("原生投递已过期，已发出的保存待核验"), {nativeStale:true});
       if (metadata?.note_prompt !== tx.note || db.noteMirrorHash !== tx.hash ||
-          db.noteMirrorSources !== tx.sources || db.deliveryWorldHash !== tx.worldHash)
+          db.noteMirrorSources !== tx.sources || db.deliveryWorldHash !== tx.worldHash ||
+          db.worldMirrorHash !== tx.worldMirrorHash || db.worldMirrorName !== tx.worldMirrorName)
         throw Error("原生注释或镜像已被人工修改，停止提交");
+    },
+    rollback({ note, worldHash, hasWorldHash = false, worldMirror, journal = false } = {}) {
+      const now = j.context();
+      const sameDb = db === j.db && epoch === j.epoch && owner === j.owner &&
+        db.owner === owner && bookId === db.bookId && tx.revision === db.revision &&
+        nativeGeneration === j.nativeGeneration;
+      const sameMeta = sameDb && !!metadata && typeof metadata === "object" && now?.chatMetadata === metadata;
+      if (note) {
+        if (sameMeta && metadata.note_prompt === tx.note) {
+          if (note.hadNote) metadata.note_prompt = note.note;
+          else delete metadata.note_prompt;
+          tx.note = note.note;
+        }
+        if (sameDb && db.noteMirrorHash === tx.hash && db.noteMirrorSources === tx.sources) {
+          if (note.hash === undefined) delete db.noteMirrorHash;
+          else db.noteMirrorHash = note.hash;
+          if (note.sources === undefined) delete db.noteMirrorSources;
+          else db.noteMirrorSources = note.sources;
+          tx.hash = note.hash;
+          tx.sources = note.sources;
+        }
+      }
+      if (hasWorldHash && sameDb && db.deliveryWorldHash === tx.worldHash) {
+        if (worldHash === undefined) delete db.deliveryWorldHash;
+        else db.deliveryWorldHash = worldHash;
+        tx.worldHash = worldHash;
+      }
+      if (worldMirror && sameDb &&
+          db.worldMirrorHash === tx.worldMirrorHash &&
+          db.worldMirrorName === tx.worldMirrorName) {
+        if (worldMirror.hash === undefined) delete db.worldMirrorHash;
+        else db.worldMirrorHash = worldMirror.hash;
+        if (worldMirror.name === undefined) delete db.worldMirrorName;
+        else db.worldMirrorName = worldMirror.name;
+        tx.worldMirrorHash = worldMirror.hash;
+        tx.worldMirrorName = worldMirror.name;
+      }
+      if (journal && sameMeta && tx.commitRef && metadata[KEY] === tx.commitRef) {
+        if (tx.hadJournalRef) metadata[KEY] = tx.journalRef;
+        else delete metadata[KEY];
+        tx.commitRef = null;
+        tx.commitToken = null;
+      }
     },
     async wait(promise) {
       try { return await promise; } finally { tx.check(); }
@@ -70,7 +149,7 @@ export async function refreshAuthorsNote(j, urls = [], load = (url) => import(ur
   const input = globalThis.document?.querySelector?.("#extension_floating_prompt");
   let inputSynced = false;
   if (input) {
-    input.value = String(j.context().chatMetadata.note_prompt ?? "");
+    input.value = String(tx.metadata?.note_prompt ?? "");
     const NativeEvent = input.ownerDocument?.defaultView?.Event ?? globalThis.Event;
     if (typeof input.dispatchEvent === "function" && typeof NativeEvent === "function") {
       input.dispatchEvent(new NativeEvent("input", { bubbles: true }));
@@ -103,6 +182,7 @@ export async function readWorld(j, name, tx = nativeScope(j)) {
   return book;
 }
 export async function mirrorWorld(j, name) {
+  j.assertWritable?.();
   const tx = nativeScope(j);
   const book = await tx.wait(readWorld(j, name, tx)),
     baseline = await tx.wait(fingerprint(JSON.stringify(book))),
@@ -157,11 +237,11 @@ export async function mirrorWorld(j, name) {
   const pending = {bookId:tx.bookId, owner:tx.owner, epoch, status:"待核验"};
   j.nativeWorldWrite = pending;
   try {
-    await tx.wait(tx.c.saveWorldInfo(name, data, true));
+    await tx.wait(j.context().saveWorldInfo(name, data, true));
   } catch (error) {
     j.pendingWorldChecks ??= new Map();
     j.pendingWorldChecks.set(tx.bookId,pending);
-    throw Error("世界书备份已发出，结果待核验：" + error.message);
+    throw Object.assign(Error("世界书备份已发出，结果待核验：" + error.message), {nativeStale:!tx.current(), cause:error});
   } finally {
     if (j.nativeWorldWrite === pending) j.nativeWorldWrite = null;
   }
@@ -172,10 +252,16 @@ export async function mirrorWorld(j, name) {
     throw Error("世界书落盘核验失败");
   const hash = await tx.wait(fingerprint(content));
   tx.check();
-  tx.db.worldMirrorHash = hash;
-  j.db.worldMirrorName = name;
-  await j.save(tx);
-  tx.check();
+  const oldMirror = { hash: tx.worldMirrorHash, name: tx.worldMirrorName };
+  tx.db.worldMirrorHash = tx.worldMirrorHash = hash;
+  tx.db.worldMirrorName = tx.worldMirrorName = name;
+  try {
+    await j.save(tx);
+    tx.check();
+  } catch (error) {
+    tx.rollback({ worldMirror: oldMirror, journal: true });
+    throw error;
+  }
   return "已保存到禁用的专属条目；不改变其他世界书条目或注入状态";
 }
 export async function worldBackup(j, name) {
@@ -220,6 +306,8 @@ async function noteParts(tx, allowLegacyShell) {
 async function writeNote(j, tx, projection, cleanup) {
   j.assertWritable?.();
   const {db, metadata} = tx;
+  if (!metadata || typeof metadata !== "object")
+    throw Error("缺少宿主聊天元数据，无法写入作者注释");
   const preview = j.preview;
   const parts = await noteParts(tx, !cleanup);
   tx.check();
@@ -231,7 +319,12 @@ async function writeNote(j, tx, projection, cleanup) {
   if (parts.region !== region) {
     const hash = text ? await tx.wait(fingerprint(region)) : undefined;
     tx.check();
-    const old = {note:tx.note, hash:tx.hash, sources:tx.sources};
+    const old = {
+      note: tx.note,
+      hadNote: Object.hasOwn(metadata, "note_prompt"),
+      hash: tx.hash,
+      sources: tx.sources,
+    };
     metadata.note_prompt = tx.note = parts.before + region + parts.after;
     if (text) {
       db.noteMirrorHash = tx.hash = hash;
@@ -249,17 +342,7 @@ async function writeNote(j, tx, projection, cleanup) {
       await j.save(tx);
       tx.check();
     } catch (error) {
-      if (tx.current() && db.noteMirrorHash === tx.hash && db.noteMirrorSources === tx.sources) {
-        if (metadata.note_prompt === tx.note) metadata.note_prompt = old.note;
-        const snapshot = metadata.storyJournal;
-        if (snapshot?.bookId === tx.bookId && snapshot.revision === tx.revision &&
-            snapshot.noteMirrorHash === tx.hash && snapshot.owner === tx.owner) {
-          snapshot.noteMirrorHash = old.hash;
-          snapshot.noteMirrorSources = old.sources;
-        }
-        db.noteMirrorHash = old.hash;
-        db.noteMirrorSources = old.sources;
-      }
+      tx.rollback({ note: old, journal: true });
       throw error;
     }
   }

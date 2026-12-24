@@ -36,6 +36,7 @@ export async function deliver(j, plan, tx = beginNative(j)) {
   if (mode === "note" && !s.inject && j.db.noteMirrorHash) await removeNote(j,tx);
   tx.check();
   j.worldProjection = null;
+  j.projectionScope = null;
   if (mode !== "world" || !s.inject) return;
   const book = await readWorld(j, s.worldName, tx);
   tx.check();
@@ -99,19 +100,24 @@ export async function deliver(j, plan, tx = beginNative(j)) {
     if (j.nativeWorldWrite) throw Error("世界书保存尚未完成，请稍后重试");
     const pending = {bookId:tx.bookId, owner:tx.owner, epoch, status:"待核验"};
     j.nativeWorldWrite = pending;
+    const oldWorldHash = tx.worldHash;
+    let mutatedWorldHash = false;
     try {
-      await c.saveWorldInfo(s.worldName, data, true);
+      await j.context().saveWorldInfo(s.worldName, data, true);
       tx.check();
       const stored = await readWorld(j,s.worldName,tx);
       tx.check();
-      if (JSON.stringify(stored.entries[entry.uid]) !== JSON.stringify(entry))
+      if (JSON.stringify(stored.entries?.[entry.uid]) !== JSON.stringify(entry))
         throw Error("世界书保存读回不一致");
-      const hash = await fingerprint(plan.text);
+      const hash = await tx.wait(fingerprint(plan.text));
       tx.check();
       tx.db.deliveryWorldHash = tx.worldHash = hash;
+      mutatedWorldHash = true;
       await j.save(tx);
       tx.check();
     } catch (error) {
+      if (mutatedWorldHash)
+        tx.rollback?.({ worldHash: oldWorldHash, hasWorldHash: true, journal: true });
       j.pendingWorldChecks ??= new Map();
       j.pendingWorldChecks.set(tx.bookId,pending);
       throw Object.assign(Error("世界书保存已发出，结果待核验：" + error.message),{nativeStale:!tx.current(),cause:error});
@@ -120,10 +126,20 @@ export async function deliver(j, plan, tx = beginNative(j)) {
     }
   }
   tx.check();
-  j.worldProjection = { ...entry, disable: false, world: s.worldName };
-  j.projectionScope = {tx, entry:j.worldProjection, revision:tx.db.revision, content:entry.content};
+  const projection = { ...clone(entry), disable: false, world: s.worldName };
+  j.worldProjection = projection;
+  j.projectionScope = Object.freeze({
+    tx,
+    entry: projection,
+    revision: tx.db.revision,
+    content: projection.content,
+    world: s.worldName,
+    uid: projection.uid,
+    bookId: tx.bookId,
+  });
 }
 export function filterWorldEntries(j, collections) {
+  if (!collections || typeof collections !== "object") return;
   const disabled =
     j.isPluginDisabled?.() ||
     j.db?.settings?.pluginDisabled ||
@@ -137,14 +153,24 @@ export function filterWorldEntries(j, collections) {
   for (const lore of Object.values(collections))
     if (Array.isArray(lore)) {
       for (let i = lore.length - 1; i >= 0; i--)
-        if (lore[i].storyJournalMemory === true) lore.splice(i, 1);
+        if (lore[i]?.storyJournalMemory === true) lore.splice(i, 1);
     }
   // Runtime entries use the native scanner and its configured depth/budget.
   // Other chats' saved entries are filtered from request copies only.
   const scope = j.projectionScope, entry = j.worldProjection;
   const valid = entry?.storyJournalMemory === true && entry.storyJournalBook === j.db?.bookId &&
-    (scope ? scope.entry === entry && scope.content === entry.content && scope.tx?.current?.() && scope.revision === j.db.revision &&
-      scope.tx.worldHash === j.db.deliveryWorldHash : !j.context && j.epoch == null && !j.owner);
+    (scope
+      ? entry.disable === false &&
+        scope.entry === entry &&
+        scope.content === entry.content &&
+        scope.world === entry.world &&
+        scope.world === j.db?.settings?.worldName &&
+        scope.uid === entry.uid &&
+        scope.bookId === j.db?.bookId &&
+        scope.tx?.current?.() &&
+        scope.revision === j.db.revision &&
+        scope.tx.worldHash === j.db.deliveryWorldHash
+      : !j.context && j.epoch == null && !j.owner);
   if (selected && valid && Array.isArray(collections.chatLore))
     collections.chatLore.push(clone(j.worldProjection));
 }

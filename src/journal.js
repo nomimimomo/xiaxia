@@ -21,7 +21,7 @@ import {
   extractRawMetadata,
   storyCalendarIndex,
 } from "./new-date.js";
-import { runSummaryTask, computeBatchChunks, cleanTurnText, pruneTasks, singleTurn } from "./tasks.js";
+import { runSummaryTask, computeBatchChunks, cleanTurnText, pruneTasks, singleTurn, clearPendingTaskSaves } from "./tasks.js";
 import { recordUndo, restoreUndo } from "./recovery.js";
 import {
   canonicalJson,
@@ -38,6 +38,7 @@ import {
   withMaskedFloatingPrompt,
 } from "./host-bridge.js";
 import * as M from "./model.js";
+import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 
 function idleTaskState() {
   return {
@@ -99,6 +100,15 @@ function markCurrent(m, hidden) {
     if (hidden) extra.storyJournalHidden = true;
     else delete extra.storyJournalHidden;
   }
+}
+
+function canRestoreMeta(c, metaRef, prevEntry, error, pendingCommit) {
+  const liveMeta = c?.chatMetadata;
+  if (!metaRef || !liveMeta || liveMeta !== metaRef) return false;
+  const current = liveMeta[M.KEY];
+  if (current === prevEntry) return true;
+  const written = error?.commitSnapshot ?? pendingCommit?.snapshot;
+  return Boolean(written && current !== undefined && canonicalJson(current) === canonicalJson(written));
 }
 
 export class Journal {
@@ -245,6 +255,8 @@ export class Journal {
 
   cancelTask(reason = "已取消当前摘要/整理任务并释放锁定，可随时重新发起。") {
     clearAutomatic(this);
+    clearPendingTaskSaves(this);
+    this.pendingCommit = null;
     this.pendingBatch = null;
     this.pendingSummary = null;
     this.runToken += 1;
@@ -433,6 +445,8 @@ export class Journal {
         next = before.filter(a=>a.id !== id);
         if (next.length === before.length) return {id,verified:true};
       }
+      const metaRef = this.context()?.chatMetadata;
+      const prevMeta = metaRef?.[M.KEY];
       this.pendingAttachments = {db, before};
       db.summaryAttachments = next;
       try {
@@ -442,8 +456,9 @@ export class Journal {
       } catch (error) {
         if (db.summaryAttachments === next) {
           db.summaryAttachments = before;
-          if (c.chatMetadata?.[M.KEY]?.owner === db.owner)
-            c.chatMetadata[M.KEY].summaryAttachments = M.clone(before);
+          if (canRestoreMeta(this.context(), metaRef, prevMeta, error, this.pendingCommit) &&
+              metaRef[M.KEY]?.owner === db.owner)
+            metaRef[M.KEY].summaryAttachments = M.clone(before);
         }
         throw error;
       } finally {
@@ -693,6 +708,7 @@ export class Journal {
     if (this._summaryScopes.size || this._activeCancel)
       this.cancelTask("存档切换，已取消旧摘要请求。");
     clearAutomatic(this);
+    clearPendingTaskSaves(this);
     this.pendingBatch = null;
     this.pendingSummary = null;
     const epoch = ++this.epoch;
@@ -706,6 +722,8 @@ export class Journal {
     const c = this.context();
     if (!c.readOnly) c.setExtensionPrompt?.(M.KEY, "", 1, 0);
     this.owner = this.identity(c);
+    this.loadedBaseline = baselineOf(c.chatMetadata?.[M.KEY]);
+    this.verifiedBaseline = this.pendingCommit = null;
     const chatId = resolveChatId(c);
     this.hasChat = chatId !== null;
     if (!this.hasChat) {
@@ -835,7 +853,7 @@ export class Journal {
     return this.src;
   }
 
-  async readServer(c = this.context()) {
+  async readServer(c = this.context(), {signal, inspect} = {}) {
     const groupId = normalizeGroupId(c.groupId);
     const group = groupId !== null;
     const chatId = resolveChatId(c);
@@ -845,6 +863,7 @@ export class Journal {
     if (!group && (!ch || !ch.avatar))
       throw Error("服务端读回失败：未找到当前角色信息");
     const r = await fetch(group ? "/api/chats/group/get" : "/api/chats/get", {
+      signal,
       method: "POST",
       cache: "no-store",
       headers: c.getRequestHeaders?.() ?? {},
@@ -860,122 +879,20 @@ export class Journal {
     });
     if (!r.ok) throw Error("服务端读回失败 " + r.status);
     const data = await r.json();
+    if (!Array.isArray(data) || (data.length && !data[0]?.chat_metadata))
+      throw Object.assign(Error("服务端读回聊天头无效"),{verifyReason:"invalid_header"});
+    inspect?.(data);
     const meta = extractChatMetadata(data);
     return meta?.[M.KEY];
   }
 
-  async save(native = null) {
-    const epoch = this.epoch,
-      owner = this.owner;
+  async save(native = null, {inspect} = {}) {
+    const guard = saveGuard(this,native);
     const work = async () => {
-      native?.check();
-      this.assertWritable();
-      if (epoch !== this.epoch || owner !== this.owner)
-        throw Error("保存任务所属聊天已经切换");
-      const c = this.context(),
-        db = this.db;
-      M.sanitizeMemories(db);
-      pruneTasks(db);
-      db.revision++;
-      if (native) native.revision = db.revision;
-      const snapshot = M.clone(db);
-      const expectedCanonical = canonicalJson(snapshot);
-      const expected = await M.fingerprint(expectedCanonical);
-      native?.check();
-      if (epoch !== this.epoch) throw Error("保存前存档切换");
-      c.chatMetadata ??= {};
-      c.chatMetadata[M.KEY] = snapshot;
-      c.updateChatMetadata?.({ [M.KEY]: snapshot });
-      native?.check();
-      this.saved = false;
-      try {
-        if (typeof c.saveChat === "function") await c.saveChat();
-        else if (typeof c.saveMetadata === "function") await c.saveMetadata();
-        else throw Error("当前酒馆环境缺少保存接口");
-
-        native?.check();
-        if (epoch !== this.epoch || this.identity() !== owner)
-          throw Error("保存期间存档切换");
-
-        const verify = async (doc) => {
-          if (!doc || typeof doc !== "object")
-            return { ok: false, reason: "missing" };
-          if (doc.owner !== owner)
-            return { ok: false, reason: "owner_mismatch" };
-          if (doc.revision !== snapshot.revision)
-            return { ok: false, reason: "stale_revision" };
-          const hash = await M.fingerprint(canonicalJson(doc));
-          if (hash !== expected)
-            return { ok: false, reason: "content_mismatch" };
-          return { ok: true, reason: "" };
-        };
-
-        let stored = await this.readServer(c);
-        native?.check();
-        let check = await verify(stored);
-        native?.check();
-
-        // Retry readback ONCE only for transient save-lock / stale revision timing.
-        // Never weakens the full canonical SHA-256 verification.
-        if (
-          !check.ok &&
-          (check.reason === "stale_revision" ||
-            (check.reason === "missing" && typeof c.saveMetadata === "function")) &&
-          epoch === this.epoch &&
-          this.identity() === owner
-        ) {
-          if (typeof c.saveMetadata === "function" && c.saveMetadata !== c.saveChat) {
-            await c.saveMetadata();
-          } else {
-            await new Promise((r) => setTimeout(r, 80));
-          }
-          native?.check();
-          if (epoch !== this.epoch || this.identity() !== owner)
-            throw Error("保存读回期间存档切换");
-          stored = await this.readServer(c);
-          native?.check();
-          check = await verify(stored);
-          native?.check();
-        }
-
-        if (epoch !== this.epoch || !check.ok) {
-          const message =
-            check.reason === "missing"
-              ? "保存读回为空：服务端未读回手账数据，禁止自动隐藏"
-              : check.reason === "owner_mismatch"
-                ? "保存读回存档归属不一致，禁止自动隐藏"
-                : check.reason === "stale_revision"
-                  ? `保存读回版本未更新（期望 v${snapshot.revision}，读回 v${stored?.revision ?? 0}），禁止自动隐藏`
-                  : "保存读回内容不一致，禁止自动隐藏";
-          const err = Error(message);
-          err.verifyReason = check.reason;
-          err.storedRevision = stored?.revision ?? null;
-          throw err;
-        }
-
-        this.saved = canonicalJson(this.db) === expectedCanonical;
-        if (this.saved) {
-          M.confirmEvidence(this.db, stored);
-          this.verifiedKey = planKey(this);
-        }
-        this.lastSave = {
-          at: Date.now(),
-          revision: snapshot.revision,
-          verified: true,
-        };
-      } catch (e) {
-        if (epoch !== this.epoch || db !== this.db || (native && !native.current())) throw e;
-        this.saved = false;
-        this.lastSave = {
-          at: Date.now(),
-          revision: snapshot.revision,
-          verified: false,
-          reason: e.verifyReason ?? "save_error",
-          storedRevision: e.storedRevision ?? null,
-          error: e.message,
-        };
-        throw e;
-      }
+      guard();
+      M.sanitizeMemories(this.db);
+      pruneTasks(this.db);
+      return commitJournal(this,native,guard,inspect);
     };
     const queued = this.queue.then(work, work);
     this.queue = queued.catch(() => {});
@@ -986,6 +903,7 @@ export class Journal {
     this.assertWritable();
     if (this.busy) throw Error("任务正在运行，请先停止并等待当前请求结束");
     const before = M.clone(this.db), epoch = this.epoch;
+    const c = this.context(), metaRef = c?.chatMetadata, prevMeta = metaRef?.[M.KEY];
     let committed = false;
     try {
       await fn(this.db);
@@ -1005,10 +923,13 @@ export class Journal {
     } catch (e) {
       if (!committed && epoch === this.epoch && this.owner === before.owner && this.identity() === this.owner) {
         this.db = before;
-        const restored = M.clone(before);
-        this.context().chatMetadata[M.KEY] = restored;
-        this.context().updateChatMetadata?.({ [M.KEY]: restored });
-        this.context().setExtensionPrompt?.(M.KEY, "", 1, 0);
+        const live = this.context();
+        if (canRestoreMeta(live, metaRef, prevMeta, e, this.pendingCommit)) {
+          const restored = M.clone(before);
+          metaRef[M.KEY] = restored;
+          live.updateChatMetadata?.({ [M.KEY]: restored });
+        }
+        live?.setExtensionPrompt?.(M.KEY, "", 1, 0);
       }
       throw e;
     }
@@ -1180,12 +1101,16 @@ export class Journal {
         });
       }
       guard();
+      const metaRef = this.context()?.chatMetadata, prevMeta = metaRef?.[M.KEY];
       try {
         await this.save();
       } catch (error) {
-        guard();
-        this.db = before;
-        this.context().chatMetadata[M.KEY] = M.clone(before);
+        if (epoch === this.epoch && token === this.runToken && this.identity() === this.owner) {
+          this.db = before;
+          if (canRestoreMeta(this.context(), metaRef, prevMeta, error, this.pendingCommit)) {
+            metaRef[M.KEY] = M.clone(before);
+          }
+        }
         throw error;
       }
       guard();
@@ -1426,26 +1351,47 @@ export class Journal {
       if (canonicalJson(this.db) !== pending.local)
         throw Error("本地记录已变化，请先核对");
       const before = this.db;
+      const metaRef = this.context()?.chatMetadata, prevMeta = metaRef?.[M.KEY];
       this.db = M.clone(pending.snapshot);
       if (verified) {
-        this.context().chatMetadata[M.KEY] = M.clone(remote);
+        if (this.context()?.chatMetadata === metaRef && metaRef) {
+          metaRef[M.KEY] = M.clone(remote);
+        }
         this.saved = true;
         this.lastSave = {verified:true,at:Date.now(),revision:remote.revision};
+        this.verifiedBaseline = baselineOf(remote);
+        this.verifiedKey = planKey(this);
+        this.pendingCommit = null;
       } else {
         try {
           await this.save();
           guard();
         } catch (error) {
           if (this.pendingBatch === pending && token === this.runToken) {
-            pending.snapshot = M.clone(this.db);
+            pending.snapshot = M.clone(error.commitSnapshot ?? pending.snapshot);
             this.db = before;
-            this.context().chatMetadata[M.KEY] = M.clone(before);
+            if (canRestoreMeta(this.context(), metaRef, prevMeta, error, this.pendingCommit)) {
+              metaRef[M.KEY] = M.clone(before);
+            }
           }
           throw error;
         }
       }
       this.pendingBatch = null;
-      this.setTaskState({running:false,phase:"",outcome:"success",message:"本批摘要已核验，未重新请求模型。"});
+      if (pending.id != null) clearPendingTaskSaves(this, pending.id);
+      if (
+        !this.isPluginDisabled() &&
+        !this.isReadOnly() &&
+        this.epoch === pending.epoch &&
+        this.owner === pending.owner &&
+        this.identity() === pending.owner &&
+        token === this.runToken
+      ) {
+        await this.inject();
+      }
+      if (this.epoch === pending.epoch && this.owner === pending.owner && token === this.runToken) {
+        this.setTaskState({running:false,phase:"",outcome:"success",message:"本批摘要已核验，未重新请求模型。"});
+      }
       return {status:"verified"};
     } finally {
       if (token === this.runToken && this.epoch === pending.epoch) this.busy = false;
@@ -1555,21 +1501,28 @@ export class Journal {
         if (!verified && (!remote || canonicalJson(remote) !== pending.baseline))
           throw Error("服务端版本不明，已暂停补存");
         const before = this.db;
+        const metaRef = this.context()?.chatMetadata, prevMeta = metaRef?.[M.KEY];
         this.db = M.clone(pending.snapshot);
         try {
           if (verified) {
-            this.context().chatMetadata[M.KEY] = M.clone(remote);
+            if (this.context()?.chatMetadata === metaRef && metaRef) {
+              metaRef[M.KEY] = M.clone(remote);
+            }
             this.saved = true;
             this.lastSave = {verified:true,at:Date.now(),revision:remote.revision};
+            this.verifiedBaseline = baselineOf(remote);
+            this.pendingCommit = null;
           } else {
             await this.save();
             assertCurrent();
           }
         } catch (error) {
           if (epoch === this.epoch && token === this.runToken) {
-            pending.snapshot = M.clone(this.db);
+            pending.snapshot = M.clone(error.commitSnapshot ?? pending.snapshot);
             this.db = before;
-            this.context().chatMetadata[M.KEY] = M.clone(before);
+            if (canRestoreMeta(this.context(), metaRef, prevMeta, error, this.pendingCommit)) {
+              metaRef[M.KEY] = M.clone(before);
+            }
           }
           throw error;
         }
@@ -1618,7 +1571,8 @@ export class Journal {
       let result = draft;
       if (!redo || adoptDirectly) {
         const before = M.clone(this.db);
-        const baseline = canonicalJson(this.context().chatMetadata[M.KEY] ?? null);
+        const metaRef = this.context()?.chatMetadata, prevMeta = metaRef?.[M.KEY];
+        const baseline = canonicalJson(prevMeta ?? null);
         try {
           if (record && redo) {
             // Explicit direct adoption is the only path allowed to replace manual/protected content.
@@ -1637,9 +1591,11 @@ export class Journal {
           if (epoch === this.epoch && owner === this.owner && token === this.runToken) {
             if (result !== draft && !error.isCancelled)
               this.pendingSummary = {key:pendingKey,compositeKey:turn.compositeKey,sourceId:turn.primary.id,
-                baseline,base:canonicalJson(before),snapshot:M.clone(this.db),result:M.clone(result)};
+                baseline,base:canonicalJson(before),snapshot:M.clone(error.commitSnapshot ?? this.db),result:M.clone(result)};
             this.db = before;
-            this.context().chatMetadata[M.KEY] = M.clone(before);
+            if (canRestoreMeta(this.context(), metaRef, prevMeta, error, this.pendingCommit)) {
+              metaRef[M.KEY] = M.clone(before);
+            }
           }
           throw error;
         }
@@ -1676,6 +1632,7 @@ export class Journal {
     const value = excluded === undefined ? !next.has(primaryId) : !!excluded;
     if (value) next.add(primaryId); else next.delete(primaryId);
     const epoch = this.epoch, owner = this.owner, token = this.beginRunToken();
+    const metaRef = this.context()?.chatMetadata, prevMeta = metaRef?.[M.KEY];
     this.busy = true;
     try {
       this.db.settings.excludedSourceIds = [...next];
@@ -1686,7 +1643,9 @@ export class Journal {
     } catch (error) {
       if (epoch === this.epoch && owner === this.owner) {
         this.db.settings.excludedSourceIds = before;
-        this.context().chatMetadata[M.KEY] = M.clone(this.db);
+        if (canRestoreMeta(this.context(), metaRef, prevMeta, error, this.pendingCommit)) {
+          metaRef[M.KEY] = M.clone(this.db);
+        }
       }
       throw error;
     } finally {
@@ -1907,8 +1866,20 @@ export class Journal {
         row.owned = row.system && ownedNow(m);
       }
     };
-    const metadata = c.chatMetadata?.[M.KEY], revision = this.db.revision;
+    const metaRef = c?.chatMetadata, metadata = metaRef?.[M.KEY], revision = this.db.revision;
     try {
+      const chatBefore = Array.isArray(c.chat) ? c.chat : [];
+      const floorSnapshots = await Promise.all(
+        chatBefore.map(async (m, index) => Object.freeze({
+          index,
+          id: m?.extra?.storyJournalId ?? null,
+          swipe: m?.swipe_id ?? 0,
+          hash: await M.fingerprint(String(m?.mes ?? "")),
+        })),
+      );
+      if (!active() || this.context().chat !== chatBefore || chatBefore.length !== floorSnapshots.length) {
+        throw Object.assign(Error("可见性保存期间聊天已切换"), { verifyReason: "scope_changed" });
+      }
       for (const source of sources) {
         const m = c.chat[source.index];
         if (this.src[source.index] !== source || !matchesVisibility(source,m))
@@ -1936,7 +1907,67 @@ export class Journal {
         setMessageHiddenDom(source.index,hidden);
       }
       if (undo.length || forceSave) {
-        await this.save();
+        const targetMap = new Map(changes.map((entry) => [entry.source.index, entry]));
+        const extractRemoteMessages = (data) => {
+          if (!Array.isArray(data))
+            throw Object.assign(Error("服务端读回楼层结构无效，可见性未核验"), { verifyReason: "floor_mismatch" });
+          const first = data[0];
+          const hasHeader = !!first && typeof first === "object" && (
+            Object.hasOwn(first, "chat_metadata") ||
+            (Object.hasOwn(first, "user_name") && Object.hasOwn(first, "character_name") && !Object.hasOwn(first, "mes"))
+          );
+          return hasHeader ? data.slice(1) : data;
+        };
+        const verifyFloors = async (data, phase) => {
+          if (!active()) throw Object.assign(Error("可见性核验期间聊天已切换"), { verifyReason: "scope_changed" });
+          const messages = extractRemoteMessages(data);
+          const chat = this.context().chat;
+          if (!Array.isArray(chat) || chat.length !== floorSnapshots.length || messages.length !== floorSnapshots.length)
+            throw Object.assign(Error("服务端读回楼层数量与当前聊天不一致，可见性未核验"), { verifyReason: "floor_mismatch" });
+          for (const snap of floorSnapshots) {
+            const remote = messages[snap.index];
+            if (!remote || typeof remote !== "object")
+              throw Object.assign(Error("服务端读回缺少楼层数据，可见性未核验"), { verifyReason: "floor_mismatch" });
+            const remoteSwipe = remote.swipe_id ?? 0;
+            if (remoteSwipe !== snap.swipe)
+              throw Object.assign(Error("服务端读回楼层 Swipe 与本地不一致，可见性未核验"), { verifyReason: "floor_mismatch" });
+            const remoteHash = await M.fingerprint(String(remote.mes ?? ""));
+            if (remoteHash !== snap.hash)
+              throw Object.assign(Error("服务端读回楼层正文与本地不一致，可见性未核验"), { verifyReason: "floor_mismatch" });
+            const target = targetMap.get(snap.index);
+            if (target) {
+              const { source, m } = target;
+              if (chat[source.index] !== m || !matchesVisibility(source, m))
+                throw Object.assign(Error("可见性来源已变化"), { verifyReason: "scope_changed" });
+              const expectedSwipe = visibilityVersions.get(source)?.swipe ?? (m.swipe_id ?? 0);
+              if (remoteSwipe !== expectedSwipe)
+                throw Object.assign(Error("服务端读回目标楼层归属或版本不匹配，可见性未核验"), { verifyReason: "floor_mismatch" });
+              if (phase === "preflight") {
+                if (remote.extra?.storyJournalId !== undefined && remote.extra.storyJournalId !== source.id)
+                  throw Object.assign(Error("服务端读回目标楼层归属不匹配，已中止保存"), { verifyReason: "floor_mismatch" });
+              } else {
+                if (remote.extra?.storyJournalId !== source.id)
+                  throw Object.assign(Error("服务端读回目标楼层归属或版本不匹配，可见性未核验"), { verifyReason: "floor_mismatch" });
+                const remoteExtras = currentExtras(remote);
+                const remoteOwned = hidden
+                  ? remote.extra?.storyJournalHidden === true && remoteExtras.every((x) => x.storyJournalHidden === true)
+                  : !ownedNow(remote);
+                if (!!remote.is_system !== hidden || !remoteOwned) {
+                  throw Object.assign(Error("服务端读回楼层隐藏状态未落盘，可见性已回滚"), { verifyReason: "floor_mismatch" });
+                }
+              }
+            } else if (remote.extra?.storyJournalId !== undefined && snap.id !== null && remote.extra.storyJournalId !== snap.id) {
+              throw Object.assign(Error("服务端读回非目标楼层归属不一致，可见性未核验"), { verifyReason: "floor_mismatch" });
+            }
+          }
+        };
+        const inspect = changes.length
+          ? {
+              preflight: (data) => verifyFloors(data, "preflight"),
+              postflight: (data) => verifyFloors(data, "postflight"),
+            }
+          : undefined;
+        await this.save(null, inspect ? { inspect } : {});
         if (!this.saved || !active()) throw Error("可见性保存未核验");
         const chat = this.context().chat;
         if (changes.some(({source,m})=>chat[source.index] !== m ||
@@ -1950,7 +1981,10 @@ export class Journal {
       if (active()) {
         sync();
         this.db.revision = revision;
-        c.chatMetadata[M.KEY] = metadata;
+        if (canRestoreMeta(this.context(), metaRef, metadata, e, this.pendingCommit)) {
+          if (metadata === undefined) delete metaRef[M.KEY];
+          else metaRef[M.KEY] = metadata;
+        }
         this.saved = false;
       }
       throw e;

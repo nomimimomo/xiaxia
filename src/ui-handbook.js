@@ -2,6 +2,7 @@ import * as M from "./model.js";
 import { formatDateLabel, validDate } from "./time.js";
 import { cleanPreviewSnippet } from "./new-date.js";
 import { searchMemories, timelineItems } from "./reading.js";
+import { captureAnchor, restoreAnchor } from "./reading-nav.js";
 import {
   growthProfiles,
   saveGrowthCorrection,
@@ -17,6 +18,8 @@ import {
   renderSourceReader,
   bindNarrativeToggle,
 } from "./ui-memories.js";
+
+const handbookSearchAnchors = new WeakMap();
 
 export function renderHandbook(ui, parent) {
   const db = ui.j.db;
@@ -47,8 +50,9 @@ export function renderHandbook(ui, parent) {
         return;
       }
       const source = item.value;
-      const card = E("article", undefined, "sj-entry");
+      const card = E("article", undefined, "sj-entry sj-entry-card");
       card.dataset.sourceId = source.id;
+      card.dataset.entryId = "source:" + source.id;
       const preview = cleanPreviewSnippet(source.raw);
       const full = cleanPreviewSnippet(source.raw, Number.MAX_SAFE_INTEGER);
       const narrative = E("p", preview || "（暂无纯文本片段）", "sj-narrative");
@@ -106,6 +110,33 @@ export function renderHandbook(ui, parent) {
       const found = E("div");
       renderMemoryRows(ui, found, result, "search:" + ui.query);
       searchBox.append(found);
+      const main = ui.root?.querySelector?.("main");
+      if (main && ui.observers) {
+        let map = handbookSearchAnchors.get(ui);
+        if (!map) handbookSearchAnchors.set(ui, (map = new Map()));
+        const aKey = JSON.stringify([db.bookId, db.activeBranchId, "search:" + ui.query]);
+        const prevAnchor = map.get(aKey);
+        ui.observers.push({
+          disconnect() {
+            if (!main.clientHeight || !main.getBoundingClientRect) return;
+            const cards = found.querySelectorAll?.(".sj-entry-card");
+            if (!cards?.length) return;
+            const anchor = captureAnchor(main, cards);
+            if (anchor?.entryId) map.set(aKey, anchor);
+          },
+        });
+        if (prevAnchor) {
+          queueMicrotask(() => {
+            if (!found.isConnected || !main.clientHeight || !main.getBoundingClientRect) return;
+            const cards = Array.from(found.querySelectorAll?.(".sj-entry-card") ?? []);
+            if (!cards.length) return;
+            restoreAnchor(main, prevAnchor, {
+              findCard: (eid) => cards.find((c) => c?.dataset?.entryId === eid) ?? null,
+              neighborCards: cards,
+            });
+          });
+        }
+      }
     }
   }
   parent.append(searchBox);
@@ -139,9 +170,7 @@ export function renderHandbook(ui, parent) {
       datesBox.append(row);
     }
   } else {
-    datesBox.append(
-      E("p", "还没有记录重要日期，可手动新增，或长按重要事件加入。", "sj-help"),
-    );
+    datesBox.append(E("p", "暂无重要日期", "sj-help"));
   }
   renderImportantDateManager(ui, datesBox);
 
@@ -179,13 +208,6 @@ export function renderHandbook(ui, parent) {
     parent,
     profiles.length ? `人物与成长（${profiles.length}）` : "人物与成长",
   );
-  growthSection.append(
-    E(
-      "small",
-      "按当前剧情日期记录时间跨度与角色当前年龄（随剧情年份自动递增，缺依据时保留待确认，不编造）。",
-      "sj-help",
-    ),
-  );
   if (profiles.length) {
     for (const profile of profiles) {
       const card = E("article", undefined, "sj-date-row sj-growth-row");
@@ -207,9 +229,7 @@ export function renderHandbook(ui, parent) {
       growthSection.append(card);
     }
   } else {
-    growthSection.append(
-      E("p", "当前暂无可靠依据的人物年龄或生日记录，不会自动编造。", "sj-help"),
-    );
+    growthSection.append(E("p", "暂无人物年龄或生日记录", "sj-help"));
   }
 }
 

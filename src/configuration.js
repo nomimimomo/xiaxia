@@ -95,9 +95,9 @@ export function configuration(ui, p) {
   const disableSwitch = switchRow(
     ui,
     powerSection,
-    "启用今日说法（勾选/开启即启用）",
+    "启用今日说法",
     j.isPluginEnabled?.(),
-    "关闭后暂停摘要、总结与上下文注入；重新开启后恢复原摘要方式。",
+
   );
   disableSwitch.onchange = () => {
     ui.run(() => j.setPluginEnabled(disableSwitch.checked));
@@ -151,7 +151,7 @@ export function configuration(ui, p) {
   let selectedProfile = s.profile ?? "";
 
   const apiModeGroup = E("div", undefined, "sj-radio-group");
-  apiModeGroup.append(E("small", "摘要与总结使用的连接"));
+
   const profileHolder = E("div", undefined, "sj-sub-panel");
 
   const connectionStatus = E("small", "", "sj-help");
@@ -205,7 +205,7 @@ export function configuration(ui, p) {
     apiModeGroup,
     "sj-api-mode",
     "profile",
-    "使用独立 API（酒馆连接管理器方案）",
+    "使用独立 API",
     apiMode === "profile",
     (v) => {
       apiMode = v;
@@ -310,10 +310,10 @@ export function configuration(ui, p) {
       E(
         "small",
         entries.length
-          ? `已按酒馆原顺序读取 ${entries.length} 条${chosenName ? `（固定预设：${chosenName}）` : ""}；共用条目开关一次即可复用，摘要/总结专用条目按任务自动互斥，修改只存在插件副本。`
+          ? `已读取 ${entries.length} 条（仅改插件副本）`
           : chosenName
-            ? `已选定预设「${chosenName}」（当前未读取到内置条目列表，将持久化该预设名并在下方直接使用保存的插件提示词）。`
-            : "当前预设没有可读取的条目，可在下方直接编辑插件提示词。",
+            ? `已选定「${chosenName}」（无可读条目）`
+            : "无可读预设条目",
         "sj-help",
       ),
     );
@@ -522,14 +522,14 @@ export function configuration(ui, p) {
     promptInputs = {};
     touchedPrompts = new Set();
     for (const [kind, label, fallback] of [
-      ["floor", "楼层摘要提示词（自动滑动窗口摘要使用）", s.prompt],
+      ["floor", "楼层摘要提示词", s.prompt],
       [
         "manual",
-        "手动总结提示词（手动选范围/逐回合总结使用；留空则沿用楼层摘要或预设总结条目）",
+        "手动总结提示词",
         "",
       ],
-      ["month", "月度总结提示词（阶段大总结使用）", s.monthPrompt],
-      ["year", "年度总结提示词（阶段大总结使用）", s.yearPrompt],
+      ["month", "月度总结提示词", s.monthPrompt],
+      ["year", "年度总结提示词", s.yearPrompt],
     ]) {
       const initial =
         (typeof overrides[kind] === "string" && overrides[kind].trim()
@@ -621,7 +621,7 @@ export function configuration(ui, p) {
       ruleStatus.textContent = "提取预览：" + M.extract(source.raw, localRule);
     });
 
-    const correction = disclosure(edits, "手动校正提取规则（仅识别失败时需要）");
+    const correction = disclosure(edits, "手动校正提取规则");
     const oldRule = localRule ?? j.rule();
     const rType = ui.select(correction, "格式类型", oldRule.type, [
       ["tag", "标签"],
@@ -793,21 +793,21 @@ export function configuration(ui, p) {
     remindSection,
     "临近节日或重要日期时提醒",
     s.reminderDates !== false,
-    "依据当前剧情日期提前提醒，不会自动修改剧情或调用模型。",
+
   );
   const remContext = switchRow(
     ui,
     remindSection,
     "上下文偏长时提醒整理成总结",
     s.reminderContext !== false,
-    "当历史记忆接近当前连接可用容量时，提示前往整理阶段总结。",
+
   );
   const remManual = switchRow(
     ui,
     remindSection,
     "未开启自动摘要时提醒手动整理",
     s.reminderManual !== false,
-    "待整理回合累积到一定数量后提示，避免重复弹窗。",
+
   );
   ui.button(remindSection, "保存提醒设置", () =>
     j.change(({ settings: s }) => {
@@ -920,10 +920,10 @@ export function configuration(ui, p) {
     worldBox.hidden = modeSelect.value !== "world";
     modeHelp.textContent =
       modeSelect.value === "independent"
-        ? "完整手账随当前聊天存档保存在酒馆服务器（不依赖浏览器缓存），由插件根据连接上下文自动控制记忆长度，并按下方深度插入。"
+        ? "随聊天存档保存，按下方位置与深度插入。"
         : modeSelect.value === "world"
-          ? "只管理本手账的专属条目，不改动世界书其他条目；深度和角色沿用酒馆世界书设置，完整来源档案仍保留在聊天存档中。"
-          : "只更新作者注释中的专属区域，保留你原有的注释文字；深度、角色和插入频率沿用酒馆作者注释。注意：该区域仅保存记忆文本，不能单独作为完整手账备份。";
+          ? "仅管理专属条目，位置沿用世界书设置。"
+          : "仅更新专属区域；仅存记忆文本，不可作完整备份。";
   };
   modeSelect.onchange = syncModeUI;
   syncModeUI();

@@ -2,6 +2,7 @@ import * as M from "./model.js";
 import { formatDateLabel } from "./time.js";
 import { attachmentButton, refreshAnnotations } from "./ui-annotations.js";
 import { memoryRows, sortTimeline } from "./reading.js";
+import { captureAnchor, restoreAnchor } from "./reading-nav.js";
 import { bindLongPress } from "./ui-gestures.js";
 import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
 
@@ -64,7 +65,9 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
     });
     cards = rows.slice(start, start + limit).map(row => {
       draw(page, row);
-      return page.children[page.children.length - 1];
+      const card = page.children[page.children.length - 1];
+      if (card?.dataset) card.dataset.entryId = id(row);
+      return card;
     });
     if (start + limit < rows.length) ui.button(page, "下一页", () => {
       start += limit;
@@ -78,18 +81,37 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
   const main = ui.root?.querySelector?.("main");
   if (!main || !ui.observers) return;
   ui.observers.push({disconnect() {
-    if (!main.clientHeight || !main.getBoundingClientRect) return;
-    const top = main.getBoundingClientRect().top;
-    let slot = cards.findIndex(card => card.getBoundingClientRect().bottom > top);
-    if (slot < 0) slot = cards.length - 1;
-    saved.set(key, {id:id(rows[start + slot]), slot, limit,
-      offset:cards[slot].getBoundingClientRect().top - top});
+    if (!main.clientHeight || !main.getBoundingClientRect || !cards.length) return;
+    const anchor = captureAnchor(main, cards);
+    if (!anchor) return;
+    let slot = anchor.entryId
+      ? cards.findIndex(card => card?.dataset?.entryId === anchor.entryId)
+      : -1;
+    if (slot < 0) {
+      slot = cards.length - 1;
+      const top = main.getBoundingClientRect().top;
+      saved.set(key, {
+        id: id(rows[start + slot]),
+        slot,
+        limit,
+        anchor: {
+          entryId: id(rows[start + slot]),
+          offsetY: cards[slot].getBoundingClientRect().top - top,
+          chunkIndex: 0,
+          fallbackScrollTop: main.scrollTop || 0,
+        },
+      });
+      return;
+    }
+    saved.set(key, { id: id(rows[start + slot]), slot, limit, anchor });
   }});
   queueMicrotask(() => {
-    if (!page.isConnected || !main.clientHeight || !main.getBoundingClientRect) return;
-    if (at >= 0) {
-      main.scrollTop += cards[at - start].getBoundingClientRect().top -
-        main.getBoundingClientRect().top - last.offset;
+    if (!page.isConnected || !main.clientHeight || !main.getBoundingClientRect || !cards.length) return;
+    if (at >= 0 && last?.anchor) {
+      restoreAnchor(main, last.anchor, {
+        findCard: () => cards[at - start],
+        neighborCards: cards,
+      });
     } else if (!ui.query || scope === "memories") {
       const end = cards.at(-1).getBoundingClientRect().bottom;
       main.scrollTop = Math.max(0, main.scrollTop + end - main.getBoundingClientRect().bottom);
@@ -121,9 +143,9 @@ export function renderMemories(ui, parent) {
     E(
       "small",
       activeRows.length
-        ? `当前存档 ${activeRows.length} 段记忆，按剧情正序排列`
+        ? `${activeRows.length} 段记忆`
         : importedRows.length
-          ? `当前存档暂无新摘要 · 下方含 ${importedRows.length} 段往期历史记忆`
+          ? `含 ${importedRows.length} 段往期历史记忆`
           : "",
     ),
   );
@@ -161,12 +183,7 @@ export function renderMemories(ui, parent) {
     }
     const histSection = E("section", undefined, "sj-history-imported");
     histSection.append(
-      E("h2", `往期历史记忆（${importedRows.length} 段 · 已隔离，不参与当前聊天待摘要）`),
-      E(
-        "small",
-        "导入的历史档案保留原时间线与楼层编号，与当前聊天待整理队列完全隔离。",
-        "sj-help",
-      ),
+      E("h2", `往期历史记忆（${importedRows.length} 段）`),
     );
     for (const [gid, group] of groups.entries()) {
       const box = disclosure(
@@ -229,7 +246,7 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
       ? periodOrArchive
       : ui.j.db.archives.find((x) => x.period === periodOrArchive);
   if (!a) return;
-  const card = E("article", undefined, "sj-archive");
+  const card = E("article", undefined, "sj-archive sj-entry-card");
   card.dataset.recordId = a.id;
   card.dataset.sjRecordId = a.id;
   const label = a.kind === "range"
@@ -262,7 +279,7 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
 }
 
 export function renderRecordCard(ui, parent, r) {
-  const card = E("article", undefined, "sj-entry");
+  const card = E("article", undefined, "sj-entry sj-entry-card");
   card.dataset.recordId = r.id;
   card.dataset.sjRecordId = r.id;
   if (!ui.isReadonly() && !r.imported) ui.selection.attach(card, r.sourceId);

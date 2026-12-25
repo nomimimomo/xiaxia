@@ -1197,3 +1197,54 @@
   overflow-wrap: anywhere;
 }
 #sj-journal :is(input, select, textarea) { scroll-margin-block: 8px; }
+
+/* v1.7 长篇阅读性能与 R2/R3 极简操作条 */
+.sj-pin-visible {
+  content-visibility: visible !important;
+}
+.sj-entry-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 112px;
+}
+#sj-journal .sj-stale-banner {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--sj-accent-soft);
+  border-bottom: 1px solid var(--sj-accent);
+  color: var(--sj-ink);
+  font-size: 12px;
+}
+#sj-journal .sj-stale-banner button {
+  min-height: 28px;
+  padding: 3px 10px;
+  margin: 0;
+  font-size: 12px;
+}
+#sj-journal .sj-ext-hidden-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--sj-accent);
+  border-radius: 9px;
+  background: var(--sj-accent-soft);
+  color: var(--sj-ink);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+#sj-journal .sj-ext-hidden-confirm .sj-inline-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#sj-journal .sj-ext-hidden-confirm button {
+  flex: 1 1 130px;
+  min-height: 36px;
+  margin: 0;
+  font-size: 12.5px;
+}

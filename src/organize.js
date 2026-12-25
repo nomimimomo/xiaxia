@@ -1,6 +1,58 @@
 import * as M from "./model.js";
 import { archiveRangeInput } from "./archive.js";
 import { singleTurn } from "./tasks.js";
+import { auditHiddenRange, verifyScopeFingerprint } from "./external-hidden.js";
+
+export function auditOrganizeRange(j, start, end) {
+  const ctx = j?.context?.() ?? {};
+  const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+  let resolvedStart = start;
+  let resolvedEnd = end;
+  if (
+    resolvedStart === undefined ||
+    resolvedStart === null ||
+    resolvedEnd === undefined ||
+    resolvedEnd === null
+  ) {
+    const def =
+      typeof j?.windowState === "function" ? j.windowState()?.defaultRange : null;
+    const useDefault =
+      def &&
+      def.hasPending !== false &&
+      Number.isInteger(def.start) &&
+      Number.isInteger(def.end);
+    if (resolvedStart === undefined || resolvedStart === null) {
+      resolvedStart = useDefault ? def.start : 0;
+    }
+    if (resolvedEnd === undefined || resolvedEnd === null) {
+      resolvedEnd = useDefault ? def.end : Math.max(0, chat.length - 1);
+    }
+  }
+  return auditHiddenRange(chat, resolvedStart, resolvedEnd, ctx);
+}
+
+function assertOrganizeScopeFingerprint(j, start, end, options) {
+  const fp = options?.externalHiddenFingerprint;
+  if (fp === undefined || fp === null || fp === "") return;
+  const ctx = j?.context?.() ?? {};
+  const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+  const hasRanges = Array.isArray(options?.ranges) && options.ranges.length > 0;
+  const scopeStart = hasRanges
+    ? Math.min(...options.ranges.map((r) => r.start))
+    : start;
+  const scopeEnd = hasRanges
+    ? Math.max(...options.ranges.map((r) => r.end))
+    : end;
+  const expectedAudit =
+    typeof fp === "string"
+      ? { start: scopeStart, end: scopeEnd, fingerprint: fp }
+      : fp;
+  if (!verifyScopeFingerprint(chat, expectedAudit, ctx)) {
+    const err = Error("选定范围的楼层可见性已发生变化，请重新确认后再整理");
+    err.code = "SCOPE_DRIFT";
+    throw err;
+  }
+}
 
 // v1.2 Trigger Separation:
 // - Automatic sliding-window rolling (`automatic.js`) exclusively uses the "摘要" (floor) pipeline.
@@ -19,9 +71,15 @@ export async function organize(
   j.assertNotBusy?.();
   if (j.busy || j.isMainGenerating?.() || j.generation)
     throw Error("请等待当前任务结束");
+  assertOrganizeScopeFingerprint(j, start, end, options);
   // Old single-row UI callers also enter here. Route a single bounded turn
   // straight to the atomic API, before any whole-chat refresh or batch planning.
-  if (options.single === true && options.extractOnly !== true) {
+  if (
+    options.single === true &&
+    options.extractOnly !== true &&
+    options.includeExternalHidden === undefined &&
+    options.externalHiddenFingerprint === undefined
+  ) {
     const ranges = options.ranges?.length ? options.ranges : [{ start, end }];
     if (ranges.length === 1) {
       const range = ranges[0];
@@ -77,6 +135,8 @@ export async function organize(
     batchSize: options?.batchSize ?? 1,
     trigger: "manual",
     promptKind: options?.promptKind ?? "manual",
+    includeExternalHidden: options?.includeExternalHidden,
+    externalHiddenFingerprint: options?.externalHiddenFingerprint,
   });
 }
 

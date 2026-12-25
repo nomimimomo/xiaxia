@@ -170,6 +170,7 @@ export class JournalUI {
         this.j.db?.activeBranchId,
         this.j.db?.branchAlert?.kind,
         this.j.isPluginDisabled?.(),
+        this.j.remoteStale,
         this.floorDrafts.size,
         [...this.floorDrafts.entries()]
           .map(([k, d]) => `${k}:${d?.text?.length ?? 0}`)
@@ -421,13 +422,6 @@ export class JournalUI {
   }
 
   transfer(p) {
-    p.append(
-      E(
-        "p",
-        "导出前将先检查未摘要回合与待更新阶段总结，经你确认后再导出或按快照分批补全（支持断点续传）。导入默认作为「往期历史记忆」隔离存放，不进入当前聊天待摘要队列。",
-        "sj-help",
-      ),
-    );
     const j = this.j;
     const exportRow = E("div", undefined, "sj-inline-row");
     const precheckBtn = this.button(exportRow, "导出前检查与导出", async () => {
@@ -593,11 +587,7 @@ export class JournalUI {
         "diag:hidden-ownership",
       );
       ownBox.append(
-        E(
-          "small",
-          "仅展示隐藏归属与状态（绝不修改原楼层）：带 storyJournalHidden 标记的楼层由手账管理，其余非手账隐藏（如酒馆或其他插件的 [system] 楼层）手账绝不触碰。",
-          "sj-help",
-        ),
+        E("small", "只读排查，不触碰非手账隐藏楼层。", "sj-help"),
       );
       const hiddenRows = items.filter((x) => x.hidden);
       if (!hiddenRows.length) {
@@ -786,6 +776,17 @@ export class JournalUI {
         this.error = "";
       });
       r.append(a);
+    }
+
+    if (this.j.remoteStale === true) {
+      const stale = E("aside", undefined, "sj-stale-banner");
+      stale.setAttribute("role", "status");
+      const btn = this.button(stale, "已更新 · 重载", async () => {
+        await this.j.reloadAfterRemoteStale();
+        this.render();
+      });
+      btn.className = "sj-btn-accent";
+      r.append(stale);
     }
 
     if (this.view !== "shelf" && this.isReadonly()) {

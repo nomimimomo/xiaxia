@@ -39,6 +39,7 @@ import {
 } from "./host-bridge.js";
 import * as M from "./model.js";
 import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
+import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
 
 function idleTaskState() {
   return {
@@ -112,7 +113,7 @@ function canRestoreMeta(c, metaRef, prevEntry, error, pendingCommit) {
 }
 
 export class Journal {
-  constructor(getContext) {
+  constructor(getContext, options = {}) {
     this.context = getContext;
     this.busy = false;
     this.stopped = false;
@@ -128,6 +129,33 @@ export class Journal {
     this._summaryScopes = new Set();
     this.queue = Promise.resolve();
     this.taskState = idleTaskState();
+    this.remoteStale = false;
+    this.remoteStaleInfo = null;
+    this._activeChatLockKey = null;
+    this.tabCoord = options?.crossTab ?? createCrossTabCoordinator();
+    this.tabCoord?.setOnRemoteStale?.((ev) => {
+      const currentKey = this._activeChatLockKey ?? this._currentChatLockKey();
+      if (!currentKey) return;
+      if (ev?.chatKey && ev.chatKey !== currentKey) return;
+      this.remoteStale = true;
+      this.remoteStaleInfo = ev ?? null;
+      this.onUpdate?.();
+    });
+  }
+
+  _currentChatLockKey() {
+    if (!this.hasChat || !this.owner) return null;
+    return normalizeChatLockKey(this.owner, this.db?.bookId ?? "");
+  }
+
+  async reloadAfterRemoteStale() {
+    this.remoteStale = false;
+    this.remoteStaleInfo = null;
+    await this.load();
+  }
+
+  destroyCrossTab() {
+    this.tabCoord?.destroy?.();
   }
 
   isPluginDisabled() {
@@ -703,6 +731,15 @@ export class Journal {
   }
 
   async load() {
+    const prevChatKey = this._activeChatLockKey;
+    if (prevChatKey) {
+      this.tabCoord?.bumpChatGeneration?.(prevChatKey);
+      this.tabCoord?.abortPending?.(prevChatKey, "chat_switched");
+    }
+    this.remoteStale = false;
+    this.remoteStaleInfo = null;
+    this._activeChatLockKey = null;
+    this.tabCoord?.setActiveChatKey?.(null);
     invalidateNative(this);
     this.registration = this.verifiedKey = null;
     if (this._summaryScopes.size || this._activeCancel)
@@ -783,6 +820,11 @@ export class Journal {
     this.db.owner = this.owner;
     this.db.bookId ??= M.uid();
     M.migrateDb(this.db);
+    const nextChatKey = normalizeChatLockKey(this.owner, this.db.bookId);
+    if (nextChatKey && nextChatKey !== prevChatKey) {
+      this.tabCoord?.bumpChatGeneration?.(nextChatKey);
+      this.tabCoord?.abortPending?.(nextChatKey, "chat_switched");
+    }
     const src = await visibilitySources(c);
     if (epoch !== this.epoch) return;
     this.src = src;
@@ -800,6 +842,15 @@ export class Journal {
       if (epoch !== this.epoch || this.identity() !== this.owner) return;
       if (stored && canonicalJson(stored) === canonicalJson(c.chatMetadata[M.KEY]))
         M.confirmEvidence(this.db,stored);
+    }
+    const loadedHash = this.loadedBaseline?.canonical
+      ? await M.fingerprint(this.loadedBaseline.canonical)
+      : undefined;
+    if (epoch !== this.epoch || this.identity() !== this.owner) return;
+    this._activeChatLockKey = nextChatKey;
+    this.tabCoord?.setActiveChatKey?.(nextChatKey);
+    if (loadedHash !== undefined) {
+      this.tabCoord?.setLocalSha256?.(nextChatKey, loadedHash);
     }
     M.log(this.db, "读取", "读取当前存档，校验来源、分支与派生记录");
     if (!this.isReadOnly() && this.isPluginDisabled()) {
@@ -887,12 +938,58 @@ export class Journal {
   }
 
   async save(native = null, {inspect} = {}) {
+    const checkRemoteStale = () => {
+      if (this.remoteStale) {
+        const err = Error("当前聊天已在其他页签更新，请先重载后再保存");
+        err.code = "REMOTE_STALE";
+        err.remoteStaleInfo = this.remoteStaleInfo;
+        throw err;
+      }
+    };
+    checkRemoteStale();
     const guard = saveGuard(this,native);
     const work = async () => {
+      checkRemoteStale();
       guard();
-      M.sanitizeMemories(this.db);
-      pruneTasks(this.db);
-      return commitJournal(this,native,guard,inspect);
+      const chatKey = this._activeChatLockKey ?? this._currentChatLockKey();
+      const commit = async () => {
+        checkRemoteStale();
+        guard();
+        M.sanitizeMemories(this.db);
+        pruneTasks(this.db);
+        const result = await commitJournal(this,native,guard,inspect);
+        if (result?.verified && chatKey) {
+          const hash =
+            result.hash ??
+            (this.verifiedBaseline?.canonical
+              ? await M.fingerprint(this.verifiedBaseline.canonical)
+              : undefined);
+          if (hash !== undefined) {
+            result.hash = hash;
+            this.tabCoord?.setLocalSha256?.(chatKey, hash);
+          }
+          try {
+            this.tabCoord?.publishCommit?.({
+              chatKey,
+              rev: result.revision,
+              sha256: hash,
+              kind: inspect ? "hide" : "journal",
+            });
+          } catch {}
+        }
+        return result;
+      };
+      if (this.tabCoord?.withLock && chatKey) {
+        let skipped = false;
+        const result = await this.tabCoord.withLock(chatKey, commit, {
+          onSkipped: () => {
+            skipped = true;
+          },
+        });
+        if (skipped) guard();
+        return result;
+      }
+      return commit();
     };
     const queued = this.queue.then(work, work);
     this.queue = queued.catch(() => {});
@@ -1418,6 +1515,8 @@ export class Journal {
       batchSize: options?.batchSize ?? null,
       trigger: options?.trigger ?? "manual",
       promptKind: options?.promptKind ?? null,
+      includeExternalHidden: options?.includeExternalHidden,
+      externalHiddenFingerprint: options?.externalHiddenFingerprint,
     });
   }
 

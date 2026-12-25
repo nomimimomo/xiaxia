@@ -1,7 +1,13 @@
 import { activeBranchId, DEFAULT_BRANCH_ID, pendingTurns } from "./model.js";
 import { formatDateLabel } from "./time.js";
-import { organize, consolidate } from "./organize.js";
+import * as Organize from "./organize.js";
+import { formatExternalHiddenNotice } from "./external-hidden.js";
 import { E, disclosure } from "./ui-dom.js";
+
+function clearNode(node) {
+  if (typeof node.replaceChildren === "function") node.replaceChildren();
+  else node.children.length = 0;
+}
 
 function currentGaps(j) {
   const { scope, gapSourceIds } = j.preview ?? {};
@@ -83,21 +89,89 @@ export function taskView(ui, parent) {
 
   const pending = pendingTurns(db, j.src).length;
   const actions = E("div", undefined, "sj-inline-row sj-task-actions");
-  const summarize = action(actions, "整理摘要", () => organize(j));
+  const confirmHost = E("div");
+  const clearAudit = () => {
+    if (ui._extHiddenAudit?.owner === j.owner && ui._extHiddenAudit?.epoch === epoch) {
+      ui._extHiddenAudit = null;
+    }
+    clearNode(confirmHost);
+  };
+  const renderConfirm = (audit) => {
+    clearNode(confirmHost);
+    if (!audit?.externalHiddenIds?.length) {
+      clearAudit();
+      return;
+    }
+    ui._extHiddenAudit = { owner: j.owner, epoch, branch, audit };
+    const extCount = audit.externalHiddenIds.length;
+    const skipCount = Number.isInteger(audit.skipCount)
+      ? audit.skipCount
+      : (audit.visibleIds?.length ?? 0) + (audit.sjHiddenIds?.length ?? 0);
+    const allCount = Number.isInteger(audit.allCount)
+      ? audit.allCount
+      : skipCount + extCount;
+
+    const bar = E("aside", undefined, "sj-ext-hidden-confirm");
+    bar.setAttribute?.("role", "region");
+    bar.append(E("span", formatExternalHiddenNotice(audit)));
+    const row = E("div", undefined, "sj-inline-row");
+    const runWithChoice = async (includeExternalHidden) => {
+      try {
+        clearAudit();
+        await Organize.organize(j, 0, j.src.length - 1, false, {
+          includeExternalHidden,
+          externalHiddenFingerprint: audit.fingerprint,
+        });
+      } catch (err) {
+        if (err?.code === "SCOPE_DRIFT" && typeof Organize.auditOrganizeRange === "function") {
+          const fresh = await Organize.auditOrganizeRange(j, 0, j.src.length - 1);
+          if (current() && fresh?.externalHiddenIds?.length) {
+            renderConfirm(fresh);
+            return;
+          }
+        }
+        throw err;
+      }
+    };
+    const skipBtn = action(row, `跳过外部隐藏（整理 ${skipCount} 条）`, () => runWithChoice(false));
+    skipBtn.className = "sj-btn-accent";
+    action(row, `包含外部隐藏（整理 ${allCount} 条）`, () => runWithChoice(true));
+    bar.append(row);
+    confirmHost.append(bar);
+    skipBtn.focus?.();
+  };
+
+  const summarize = action(actions, "整理摘要", async () => {
+    if (typeof Organize.auditOrganizeRange === "function") {
+      const audit = await Organize.auditOrganizeRange(j, 0, j.src.length - 1);
+      if (current() && audit?.externalHiddenIds?.length) {
+        renderConfirm(audit);
+        return;
+      }
+    }
+    clearAudit();
+    return Organize.organize(j);
+  });
   summarize.disabled ||= !pending;
   summarize.className = "sj-task-summarize";
   // Keep the pair together when the first action wraps on narrow screens.
   const pair = E("div", undefined, "sj-primary-actions sj-task-pair");
-  action(pair, "整理成总结", () => consolidate(j)).className = "sj-task-consolidate";
+  action(pair, "整理成总结", () => Organize.consolidate(j)).className = "sj-task-consolidate";
   action(pair, "恢复隐藏", async () => {
     const count = await j.restoreAllHidden();
     if (current()) globalThis.toastr?.success(
       `已恢复 ${count} 层，当前聊天的自动隐藏已关闭。`, "今日说法");
   }).className = "sj-task-restore";
   actions.append(pair);
-  parent.append(actions, E("small",
-    `待整理 ${pending} 回合。恢复隐藏仅恢复今日说法隐藏的正文，并关闭本聊天的自动隐藏。`,
-    "sj-help"));
+  parent.append(actions, E("small", `待整理 ${pending} 回合`, "sj-help"), confirmHost);
+  if (
+    ui._extHiddenAudit?.owner === j.owner &&
+    ui._extHiddenAudit?.epoch === epoch &&
+    ui._extHiddenAudit?.branch === branch &&
+    ui._extHiddenAudit?.audit?.externalHiddenIds?.length
+  ) {
+    renderConfirm(ui._extHiddenAudit.audit);
+  }
 
   const gaps = currentGaps(j);
   if (gaps.length) {
@@ -127,6 +201,6 @@ export function taskView(ui, parent) {
     book.settings.autoExtract = mode.value === "extract";
   }, "切换摘要方式"));
   action(row, "仅从正文提取已有标签", () =>
-    organize(j, 0, j.src.length - 1, false, { extractOnly: true })).disabled ||= !j.src.length;
+    Organize.organize(j, 0, j.src.length - 1, false, { extractOnly: true })).disabled ||= !j.src.length;
   box.append(row);
 }

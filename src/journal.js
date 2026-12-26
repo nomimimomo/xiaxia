@@ -40,6 +40,7 @@ import {
 import * as M from "./model.js";
 import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
+import {propagateFloorCorrection} from "./correction.js";
 
 function idleTaskState() {
   return {
@@ -1840,6 +1841,23 @@ export class Journal {
       record.manual = true;
       record.protected = true;
       record.updatedAt = Date.now();
+      if (
+        Array.isArray(db.archives) &&
+        db.archives.some(
+          (a) =>
+            a &&
+            a.valid !== false &&
+            ((Array.isArray(a.sources) &&
+              a.sources.some((s) => (typeof s === "string" ? s : s?.id) === record.id)) ||
+              (Array.isArray(a.sourceFloors) && a.sourceFloors.includes(record.index))),
+        )
+      ) {
+        propagateFloorCorrection(
+          db,
+          { recordId: record.id, floor: record.index, sourceId: record.sourceId },
+          record,
+        );
+      }
       draft.accepted = true;
     }, "采用批量重做草稿");
   }

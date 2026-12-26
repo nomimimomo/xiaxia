@@ -1,5 +1,7 @@
 // Reading order is independent of the model's context selection.
 import { storyCalendarIndex } from "./new-date.js";
+export { manualSearchMemories } from "./recall.js";
+export { normalizeEntry } from "./epistemic.js";
 
 function storyKey(row) {
   const r = row.value ?? row;

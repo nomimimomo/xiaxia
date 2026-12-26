@@ -8,6 +8,7 @@ import {
 import { mergeBook, validateBook } from "./transfer.js";
 import { randomId, digest } from "./crypto.js";
 import { recognizeDate } from "./time.js";
+import { sanitizeEpistemicEntry, formatClaimPrefix } from "./epistemic.js";
 export const KEY = "storyJournal";
 export const uid = randomId;
 export const clone = (x) => structuredClone(x);
@@ -1681,6 +1682,36 @@ export function upsert(db, sOrTurn, text, extra = {}) {
         }
       : structured,
   };
+  const hasEpistemic = Boolean(
+    extra.epistemic ||
+      extra.factKind !== undefined ||
+      extra.occurredDate !== undefined ||
+      extra.knownBy !== undefined ||
+      extra.quotes !== undefined,
+  );
+  const epistemic = hasEpistemic
+    ? sanitizeEpistemicEntry(
+        {
+          toldDate: date?.value && !date.conflict ? date.value : null,
+          summary: cleanText,
+          participants: structured.people,
+          ...(extra.epistemic && typeof extra.epistemic === "object"
+            ? extra.epistemic
+            : {}),
+          ...(extra.factKind !== undefined ? { factKind: extra.factKind } : {}),
+          ...(extra.occurredDate !== undefined ? { occurredDate: extra.occurredDate } : {}),
+          ...(extra.knownBy !== undefined ? { knownBy: extra.knownBy } : {}),
+          ...(extra.quotes !== undefined ? { quotes: extra.quotes } : {}),
+        },
+        {
+          rawMes: combinedRaw,
+          currentStoryDate: date?.value && !date.conflict ? date.value : anchor || null,
+          aliasMap: extra.aliasMap,
+          implicitSpeakers: extra.implicitSpeakers,
+        },
+      )
+    : undefined;
+  if (epistemic) r.epistemic = epistemic;
   if (old) {
     bindRevisions(db);
     Object.assign(old, r);
@@ -2105,6 +2136,7 @@ export async function chooseLayers(db, src, count, available = null) {
     .filter(
       (a) =>
         a.valid && !a.displayOnly &&
+        !((a.dirtyFloors?.length || a.dirtyRecordIds?.length) && !a.manual && !a.protected && !a.manualLock) &&
         (a.period?.length === 4
           ? db.settings.injectYears !== false
           : db.settings.injectMonths !== false) &&
@@ -2171,6 +2203,18 @@ export async function chooseLayers(db, src, count, available = null) {
     const date = r.date?.conflict || r.date?.anchorInvalid ? "" : r.date?.value ?? r.period ?? "";
     let body = stripThinkAndReasoning(r.text).trim();
     if (date && body.startsWith(date)) body = body.slice(date.length).trimStart();
+    if (r.epistemic) {
+      const claimPrefix = formatClaimPrefix(r.epistemic);
+      if (claimPrefix && !body.startsWith(claimPrefix)) body = claimPrefix + body;
+    }
+    if (archives.includes(r) && (r.dirtyFloors?.length || r.dirtyRecordIds?.length) && db.errata) {
+      const dFloors = new Set(r.dirtyFloors ?? []);
+      const dIds = new Set(r.dirtyRecordIds ?? []);
+      const errLines = Object.values(db.errata)
+        .filter((e) => e && ((e.recordId && dIds.has(e.recordId)) || (Number.isInteger(e.floor) && dFloors.has(e.floor))))
+        .map((e) => `[勘误·覆盖前文关于#${e.floor ?? e.recordId}的说法] ${e.correctedSummary}`.trim());
+      if (errLines.length) body = [body, ...errLines].filter(Boolean).join("\n");
+    }
     if (!body || (events.includes(r) && text.includes(body))) continue;
     const segment = {id:r.id,date,index:floors[0] ?? r.index ?? -1,sourceIds,ranges,
       revisions:refs.map(x=>[x.id,x.revision]), structured:{time:r.structured?.time},

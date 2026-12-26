@@ -79,7 +79,7 @@ export function renderHandbook(ui, parent) {
     });
 
     if (!matchedItems.length) {
-      reading.append(E("p", "这一时间范围暂未记录到对应剧情。", "sj-empty"));
+      reading.append(E("p", "暂无剧情记录", "sj-empty"));
     }
     parent.append(reading);
   }
@@ -88,8 +88,8 @@ export function renderHandbook(ui, parent) {
   const searchBox = E("section");
   searchBox.append(E("h2", "搜索记忆"));
   const searchRow = E("div", undefined, "sj-shelf-bar");
-  const input = ui.field(searchRow, "人物、地点、物品、日期或经历", ui.query);
-  input.placeholder = "输入关键词搜索往事";
+  const input = ui.field(searchRow, "关键词", ui.query);
+  input.placeholder = "人物、地点、物品、日期或经历";
   ui.button(searchRow, "搜索", () => {
     ui.query = input.value;
     ui.render();
@@ -229,7 +229,7 @@ export function renderHandbook(ui, parent) {
       growthSection.append(card);
     }
   } else {
-    growthSection.append(E("p", "暂无人物年龄或生日记录", "sj-help"));
+    growthSection.append(E("p", "暂无人物记录", "sj-help"));
   }
 }
 
@@ -244,9 +244,10 @@ function renderImportantDateManager(ui, parent) {
     const name = ui.field(form, "名称", existing?.name ?? seed.name ?? "");
     const date = ui.field(
       form,
-      "日期（YYYY-MM-DD 或 YYYY-MM 或 YYYY）",
+      "日期（必填）",
       existing?.date ?? seed.date ?? "",
     );
+    date.placeholder = "YYYY / YYYY-MM / YYYY-MM-DD";
     const repeat = ui.select(form, "重复方式", existing?.repeat ?? "year", [
       ["year", "每年重复"],
       ["once", "仅一次"],
@@ -330,21 +331,23 @@ function renderGrowthCorrector(ui, parent, profile) {
   form.append(E("h3", `校正 ${profile.name} 的年龄与生日`));
   const birthday = ui.field(
     form,
-    "生日（YYYY-MM-DD 或 MM-DD，留空为未知）",
+    "生日",
     profile.birthday ?? "",
   );
+  birthday.placeholder = "YYYY-MM-DD 或 MM-DD";
   const anchorAge = ui.field(
     form,
-    "已知年龄（岁，留空不指定）",
+    "已知年龄（岁）",
     profile.currentAge ?? profile.initialAge ?? "",
     "number",
   );
   const anchorDate = ui.field(
     form,
-    "该年龄对应的剧情日期（可选，YYYY-MM-DD）",
+    "年龄对应日期",
     M.currentStoryDate(ui.j.db, ui.j.src),
   );
   const row = E("div", undefined, "sj-inline-row");
+  anchorDate.placeholder = "YYYY-MM-DD（可选）";
   ui.button(row, "保存校正", () =>
     ui.j.change((db) => {
       saveGrowthCorrection(db, profile.name, {

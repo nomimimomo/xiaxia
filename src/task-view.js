@@ -188,7 +188,7 @@ export function taskView(ui, parent) {
     parent.append(E("p", j.taskState.message, "sj-help"));
 
   renderDrafts(ui, parent, action);
-  const box = disclosure(parent, "运行模式与摘要方式", false, "sj-task-mode", "tasks:mode");
+  const box = disclosure(parent, "摘要方式", false, "sj-task-mode", "tasks:mode");
   const mode = ui.select(box, "运行模式", db.settings.summaryMode ?? "manual", [
     ["manual", "手动整理"],
     ["auto", "自动摘要"],

@@ -10,6 +10,13 @@ export async function deliver(j, plan, tx = beginNative(j)) {
   if (plan.scope && ["epoch","owner","bookId","branchId","revision"].some(key =>
     plan.scope[key] !== undefined && plan.scope[key] !== (key === "branchId" ? tx.branch : tx[key])))
     throw Error("原生投递计划已过期");
+  if (plan.scope?.activeSpeaker !== undefined) {
+    const currentSpeaker = j.db?.settings?.activeSpeaker ?? j.context?.()?.name2 ?? null;
+    if (plan.scope.activeSpeaker !== currentSpeaker)
+      throw Error("原生投递计划已过期");
+    if (plan.scope.isGroupChat && !currentSpeaker && plan.scope.activeSpeaker)
+      throw Error("原生投递计划已过期");
+  }
   const s = j.db.settings,
     c = j.context(),
     mode = s.deliveryMode ?? "independent";

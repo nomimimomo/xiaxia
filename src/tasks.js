@@ -1288,6 +1288,13 @@ async function runSummaryTaskInner(
                         location: parsed.location,
                         people: parsed.people,
                       },
+                      toldDate: parsed.toldDate,
+                      occurredDate: parsed.occurredDate,
+                      factKind: parsed.factKind,
+                      targetDateText: parsed.targetDateText,
+                      items: parsed.items,
+                      quotes: parsed.quotes,
+                      epistemic: parsed.epistemic,
                     },
                   ],
                   errors: [],
@@ -1391,6 +1398,13 @@ async function runSummaryTaskInner(
               trigger: resolvedTrigger,
               promptVersion,
               structured: output.structured,
+              ...(output.toldDate !== undefined ? { toldDate: output.toldDate } : {}),
+              ...(output.occurredDate !== undefined ? { occurredDate: output.occurredDate } : {}),
+              ...(output.factKind !== undefined ? { factKind: output.factKind } : {}),
+              ...(output.targetDateText !== undefined ? { targetDateText: output.targetDateText } : {}),
+              ...(output.items !== undefined ? { items: output.items } : {}),
+              ...(output.quotes !== undefined ? { quotes: output.quotes } : {}),
+              ...(output.epistemic !== undefined ? { epistemic: output.epistemic } : {}),
             });
             if (record) {
               createdRecordIds.add(record.id);
@@ -1529,6 +1543,9 @@ async function runSummaryTaskInner(
     const prevMetaEntry = metaRef?.[KEY];
     const prevMetaClone =
       prevMetaEntry === undefined ? undefined : clone(prevMetaEntry);
+    if (task.done.length > initialDoneCount && typeof j.syncEntitiesInDb === "function") {
+      j.syncEntitiesInDb(j.db, j.db.records.filter((r) => r?.valid !== false));
+    }
     try {
       await j.save();
     } catch (error) {

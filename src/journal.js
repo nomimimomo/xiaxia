@@ -11,6 +11,7 @@ import {
   inferRule,
   summaryPromptText,
   SUMMARY_SYSTEM_PROMPT,
+  SUMMARY_JSON_PROMPT_V2,
 } from "./presets.js";
 import { archiveInput } from "./archive.js";
 import { consolidateRange } from "./organize.js";
@@ -40,8 +41,11 @@ import {
 import * as M from "./model.js";
 import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
+import { applyPromiseResolution } from "./pov-promises.js";
 import {propagateFloorCorrection} from "./correction.js";
 import {extractHostCharacters, syncEntityRegistry} from "./entity-registry.js";
+import {commitImportAtomic} from "./recovery-v2.js";
+import {BoundedUndoStack} from "./undo-stack.js";
 
 function idleTaskState() {
   return {
@@ -114,6 +118,85 @@ function canRestoreMeta(c, metaRef, prevEntry, error, pendingCommit) {
   return Boolean(written && current !== undefined && canonicalJson(current) === canonicalJson(written));
 }
 
+const importLock = Symbol("importLock");
+
+// Capture only changed fields. Truncate append-only lists by length so even
+// large imports and duplicate legacy ids can be undone without storing payloads.
+function memoryPatch(before, after, kind, entryId) {
+  const patch = { entryId, changes: [], prevDirtyPeriods: {} };
+  function diff(old, next, path) {
+    if (Object.is(old, next)) return;
+    if (Array.isArray(old) && Array.isArray(next) && old.length <= next.length) {
+      if (old.length !== next.length) patch.changes.push([[...path, "length"], old.length]);
+      old.forEach((item, i) => diff(item, next[i], [...path, i]));
+    } else if (old && next && typeof old === "object" && typeof next === "object"
+        && !Array.isArray(old) && !Array.isArray(next)) {
+      for (const key of new Set([...Object.keys(old), ...Object.keys(next)])) {
+        if (!Object.hasOwn(old, key)) patch.changes.push([[...path, key]]);
+        else if (!Object.hasOwn(next, key)) patch.changes.push([[...path, key], old[key]]);
+        else diff(old[key], next[key], [...path, key]);
+      }
+    } else patch.changes.push([path, old]);
+  }
+  const list = Array.isArray(before.summaries) ? "summaries" : "records";
+  if (kind === "import_commit") {
+    for (const key of [list, "legacyHistory", "checksum", "entityRegistry"]) {
+      if (!Object.hasOwn(before, key) && Object.hasOwn(after, key)) patch.changes.push([[key]]);
+      else diff(before[key], after[key], [key]);
+    }
+  } else {
+    const key = kind === "floor_correction" ? "records" : list;
+    const i = before[key].findIndex(x => x.id === entryId);
+    diff(before[key][i], after[key][i], [key, i]);
+    if (kind === "floor_correction") {
+      for (const task of before.tasks) {
+        const current = after.tasks.find(t => t.id === task.id);
+        task.drafts?.forEach((draft, index) => {
+          if (draft.recordId === entryId && draft.accepted !== current?.drafts?.[index]?.accepted)
+            patch.draft = { taskId: task.id, index, ...("accepted" in draft ? { accepted: draft.accepted } : {}) };
+        });
+      }
+      for (const field of ["errata", "entityRegistry"]) {
+        if (!Object.hasOwn(before, field) && Object.hasOwn(after, field)) patch.changes.push([[field]]);
+        else diff(before[field], after[field], [field]);
+      }
+      before.archives.forEach((a, index) => {
+        const b = after.archives[index];
+        const fields = ["dirty", "dirtyFloors", "dirtyRecordIds"];
+        if (fields.some(k => JSON.stringify(a[k]) !== JSON.stringify(b[k]))) {
+          patch.prevDirtyPeriods[index] = Object.fromEntries(fields.filter(k => Object.hasOwn(a,k)).map(k => [k,a[k]]));
+        }
+      });
+    }
+  }
+  return patch;
+}
+
+function restoreMemoryPatch(db, patch) {
+  for (const [path, ...previous] of patch.changes) {
+    const target = path.slice(0,-1).reduce((obj, key) => obj[key], db);
+    const key = path.at(-1);
+    if (!previous.length) delete target[key];
+    else if (key === "length" && Array.isArray(target)) target.length = previous[0];
+    else Object.defineProperty(target, key, {
+      value: structuredClone(previous[0]), writable: true, enumerable: true, configurable: true,
+    });
+  }
+  if (patch.draft) {
+    const { taskId, index } = patch.draft;
+    const draft = db.tasks.find(t => t.id === taskId)?.drafts?.[index];
+    if (draft?.recordId === patch.entryId) {
+      if ("accepted" in patch.draft) draft.accepted = patch.draft.accepted;
+      else delete draft.accepted;
+    }
+  }
+  for (const [index, fields] of Object.entries(patch.prevDirtyPeriods)) {
+    const archive = db.archives[index];
+    for (const key of ["dirty", "dirtyFloors", "dirtyRecordIds"]) delete archive[key];
+    Object.assign(archive, structuredClone(fields));
+  }
+}
+
 export class Journal {
   constructor(getContext, options = {}) {
     this.context = getContext;
@@ -135,6 +218,7 @@ export class Journal {
     this.remoteStaleInfo = null;
     this.runtimeHostEntities = [];
     this._activeChatLockKey = null;
+    this.undoStack = new BoundedUndoStack();
     this.tabCoord = options?.crossTab ?? createCrossTabCoordinator();
     this.tabCoord?.setOnRemoteStale?.((ev) => {
       const currentKey = this._activeChatLockKey ?? this._currentChatLockKey();
@@ -149,6 +233,118 @@ export class Journal {
   _currentChatLockKey() {
     if (!this.hasChat || !this.owner) return null;
     return normalizeChatLockKey(this.owner, this.db?.bookId ?? "");
+  }
+
+  syncEntitiesInDb(db, records = []) {
+    if (!db || typeof db !== "object") return;
+    if (!db.entityRegistry || typeof db.entityRegistry !== "object") {
+      db.entityRegistry = { items: [] };
+    }
+    const list = Array.isArray(records) ? records.filter(Boolean) : [];
+    if (!list.length) {
+      if (this.runtimeHostEntities?.length) {
+        syncEntityRegistry(db.entityRegistry, { hostCharacters: this.runtimeHostEntities });
+      }
+      return;
+    }
+    for (const rec of list) {
+      syncEntityRegistry(db.entityRegistry, {
+        hostCharacters: this.runtimeHostEntities,
+        summary: rec,
+      });
+    }
+  }
+
+  async commitV2Import(diffPreview, decisionsMap) {
+    this.assertWritable();
+    const chatKey = this._activeChatLockKey ?? this._currentChatLockKey();
+    const epoch = this.epoch;
+    let before, patch, committedDb;
+    const runAtomic = async (lock) => {
+      if (epoch !== this.epoch) throw Error("导入期间聊天已切换");
+      this.assertWritable();
+      return commitImportAtomic({
+        diffPreview,
+        decisionsMap,
+        hostIO: {
+          acquireLock: async () => ({ acquired: true, token: "journal-tx" }),
+          releaseLock: async () => {},
+          getJournal: () => (before = this.db),
+          setJournal: (next) => {
+            if (this.epoch !== epoch) throw Error("导入期间聊天已切换");
+            if (!committedDb) {
+              committedDb = next;
+              this.syncEntitiesInDb(next, next.records ?? []);
+              patch = memoryPatch(before, next, "import_commit");
+            }
+            this.db = next;
+          },
+          saveChat: async () => {
+            await this.save(null, { [importLock]: { chatKey, signal: lock?.signal } });
+          },
+          readBackVerify: async () => this.lastSave?.verified === true,
+        },
+      });
+    };
+    const res = this.tabCoord?.withLock && chatKey
+      ? await this.tabCoord.withLock(chatKey, runAtomic, {
+          generation: this.tabCoord.getChatGeneration?.(chatKey) ?? 0,
+        })
+      : await runAtomic();
+    if (res?.pauseAutoOps) {
+      this.remoteStale = true;
+      this.remoteStaleInfo = { source: "rollback_unverified" };
+      this.onUpdate?.();
+    }
+    if (res?.ok && this.db === committedDb && this.epoch === epoch) {
+      res.undo = this.pushMemoryFrame("import_commit", before.revision, patch);
+    }
+    return res;
+  }
+
+  pushMemoryFrame(kind, beforeRevision, patch) {
+    return this.undoStack.push({
+      kind, beforeRevision, patch, afterStateVersion: this.db.revision,
+      stateVersion: this.db.stateVersion, bookId: this.db.bookId, branchId: M.activeBranchId(this.db),
+    });
+  }
+
+  async resolvePromise(entryId, resolutionOpts = {}) {
+    const memory = { kind: "promise_resolve", entryId };
+    let result;
+    await this.change(db => {
+      result = applyPromiseResolution(db, entryId, {
+        chatFloors: this.context().chat, ...resolutionOpts,
+      });
+      memory.skip = !result.changed;
+    }, "跟进承诺", memory);
+    return memory.undo ? { ...result, undo: memory.undo } : result;
+  }
+
+  async undoLastMemoryOp() {
+    this.assertWritable();
+    const frames = this.undoStack.frames;
+    const top = frames.at(-1);
+    if (!top) return { ok: false, reason: "EMPTY" };
+    if (this.memoryUndoPending || top.afterStateVersion !== this.db.revision ||
+        top.stateVersion !== this.db.stateVersion || top.bookId !== this.db.bookId ||
+        top.branchId !== M.activeBranchId(this.db))
+      return { ok: false, reason: "VERSION_DRIFT" };
+    this.memoryUndoPending = true;
+    try {
+      await this.change(db => restoreMemoryPatch(db, top.patch), "撤销上次记忆操作", {
+        committed: () => {
+          if (frames.at(-1) !== top) return;
+          frames.pop();
+          const previous = frames.at(-1);
+          if (previous && previous.afterStateVersion === top.beforeRevision)
+            previous.afterStateVersion = this.db.revision;
+        },
+      });
+      return { ok: true, kind: top.kind };
+    } finally {
+      this.memoryUndoPending = false;
+    }
   }
 
   async reloadAfterRemoteStale() {
@@ -615,6 +811,7 @@ export class Journal {
       }
       result.removed = targets.length;
       result.restoredTurns = M.pendingTurns(db, this.src).filter((t) => !beforePending.has(t.id)).length;
+      this.syncEntitiesInDb(db);
     }, "删除摘要");
     return result;
   }
@@ -761,6 +958,7 @@ export class Journal {
     this.remoteStale = false;
     this.remoteStaleInfo = null;
     this.runtimeHostEntities = [];
+    this.undoStack?.clear?.();
     this._activeChatLockKey = null;
     this.tabCoord?.setActiveChatKey?.(null);
     invalidateNative(this);
@@ -961,7 +1159,7 @@ export class Journal {
     return meta?.[M.KEY];
   }
 
-  async save(native = null, {inspect} = {}) {
+  async save(native = null, {inspect, [importLock]: held} = {}) {
     const checkRemoteStale = () => {
       if (this.remoteStale) {
         const err = Error("当前聊天已在其他页签更新，请先重载后再保存");
@@ -971,7 +1169,11 @@ export class Journal {
       }
     };
     checkRemoteStale();
-    const guard = saveGuard(this,native);
+    const scopeGuard = saveGuard(this,native);
+    const guard = () => {
+      held?.signal?.throwIfAborted();
+      scopeGuard();
+    };
     const work = async () => {
       checkRemoteStale();
       guard();
@@ -1003,7 +1205,9 @@ export class Journal {
         }
         return result;
       };
-      if (this.tabCoord?.withLock && chatKey) {
+      // commitV2Import already holds the non-reentrant coordinator lock.
+      if (held && held.chatKey !== chatKey) throw Error("导入期间存档锁已变化");
+      if (!held && this.tabCoord?.withLock && chatKey) {
         let skipped = false;
         const result = await this.tabCoord.withLock(chatKey, commit, {
           onSkipped: () => {
@@ -1020,7 +1224,7 @@ export class Journal {
     return queued;
   }
 
-  async change(fn, reason = "编辑") {
+  async change(fn, reason = "编辑", memory = null) {
     this.assertWritable();
     if (this.busy) throw Error("任务正在运行，请先停止并等待当前请求结束");
     const before = M.clone(this.db), epoch = this.epoch;
@@ -1028,9 +1232,11 @@ export class Journal {
     let committed = false;
     try {
       await fn(this.db);
+      if (memory?.skip) return;
       if (epoch !== this.epoch || this.identity() !== this.owner) throw Error("设置保存期间聊天已切换");
       M.log(this.db, "操作", reason);
-      recordUndo(this.db, before, reason);
+      const patch = memory?.kind && memoryPatch(before, this.db, memory.kind, memory.entryId);
+      if (!memory) recordUndo(this.db, before, reason);
       await this.refresh();
       const expanded = this.db.settings.window > before.settings.window;
       if (this.db.settings.window !== before.settings.window) {
@@ -1040,7 +1246,10 @@ export class Journal {
       const protectedIds = expanded ? new Set(this.windowState().windowTurns.flatMap(t=>t.sourceIds)) : new Set();
       await this.applyVisibility(this.src.filter(x=>protectedIds.has(x.id)),false,true);
       committed = true;
+      if (patch) memory.undo = this.pushMemoryFrame(memory.kind, before.revision, patch);
+      memory?.committed?.();
       await this.inject();
+      if (patch) return memory.undo;
     } catch (e) {
       if (!committed && epoch === this.epoch && this.owner === before.owner && this.identity() === this.owner) {
         this.db = before;
@@ -1194,6 +1403,7 @@ export class Journal {
         });
       }
       const before = M.clone(this.db);
+      const extractedRecords = [];
       for (const s of targets) {
         try {
           const extractedRaw = M.extract(s.primary?.raw ?? s.raw, rule);
@@ -1206,12 +1416,18 @@ export class Journal {
               people: parsed.people,
             },
           });
-          if (ok) extracted++;
+          if (ok) {
+            extracted++;
+            extractedRecords.push(ok);
+          }
         } catch (e) {
           failed++;
           reasonSet.add(e.message);
           failures.push({ index: s.index, reason: e.message });
         }
+      }
+      if (extractedRecords.length) {
+        this.syncEntitiesInDb(this.db, extractedRecords);
       }
       if (failures.length) M.log(this.db, "提取", `第 ${Math.min(...failures.map((x) => x.index))}~${Math.max(...failures.map((x) => x.index))} 楼等 ${failures.length} 回合：${[...reasonSet].join("；")}`);
       if (!silent && targets.length) {
@@ -1661,8 +1877,12 @@ export class Journal {
       }
       if (!redo && record) throw Error("此回合已有摘要，请使用重新摘并审阅草稿");
       const settings = M.clone(this.db.settings);
-      const instructions = this.prompts(promptKind) +
-        "\n仅整理下方唯一目标回合。只返回已发生剧情的叙事摘要，可按「时间：…\n地点：…\n人物：…\n摘要：…」排版。缺少依据留空，不续写剧情。";
+      const hasCustomOverride = Boolean(settings.promptOverrides?.[promptKind]?.trim?.());
+      const instructions = this.prompts(promptKind) + "\n" + (
+        hasCustomOverride
+          ? "仅整理下方唯一目标回合。缺少依据留空，不续写剧情。"
+          : SUMMARY_JSON_PROMPT_V2
+      );
       const body = cleanTurnText(turn, settings);
       const prompt = instructions + "\n" + body;
       if ((await this.context().getTokenCountAsync(SUMMARY_SYSTEM_PROMPT + "\n" + prompt)) > settings.inputBudget)
@@ -1690,7 +1910,11 @@ export class Journal {
       const draft = { recordId: record?.id, sourceId: turn.primary.id, sourceIds: turn.sourceIds,
         hash: record?.hash ?? turn.contentVersion, primaryHash: turn.primary.hash, contentVersion: turn.contentVersion,
         compositeKey: turn.compositeKey, branchId, revision, floorRange: [turn.startIndex, turn.endIndex],
-        text: parsed.text || text, structured, date, rawOutput: String(output).slice(0, 12000), owner };
+        text: parsed.text || text, structured, date,
+        toldDate: parsed.toldDate, occurredDate: parsed.occurredDate,
+        factKind: parsed.factKind, targetDateText: parsed.targetDateText,
+        items: parsed.items, quotes: parsed.quotes, epistemic: parsed.epistemic,
+        rawOutput: String(output).slice(0, 12000), owner };
       let result = draft;
       if (!redo || adoptDirectly) {
         const before = M.clone(this.db);
@@ -1700,13 +1924,20 @@ export class Journal {
           if (record && redo) {
             // Explicit direct adoption is the only path allowed to replace manual/protected content.
             Object.assign(record, { text: draft.text, structured, date, revision: revision + 1,
-              manual: true, protected: true, updatedAt: Date.now() });
+              manual: true, protected: true, updatedAt: Date.now(),
+              ...(draft.epistemic ? { schemaVersion: 2, factKind: draft.factKind, toldDate: draft.toldDate,
+                occurredDate: draft.occurredDate, targetDateText: draft.targetDateText,
+                items: draft.items ?? [], quotes: draft.quotes ?? [], epistemic: draft.epistemic } : {}) });
             result = record;
           } else {
             result = M.upsert(this.db, turn, draft.text, { structured, method: "api", trigger: "manual",
-              promptVersion: await M.fingerprint(instructions) });
+              promptVersion: await M.fingerprint(instructions),
+              toldDate: draft.toldDate, occurredDate: draft.occurredDate,
+              factKind: draft.factKind, targetDateText: draft.targetDateText,
+              items: draft.items, quotes: draft.quotes, epistemic: draft.epistemic });
             if (!result) throw Error("记录已人工保护或退出记忆，未覆盖");
           }
+          this.syncEntitiesInDb(this.db, [result]);
           assertCurrent();
           await this.save();
           assertCurrent();
@@ -1785,6 +2016,33 @@ export class Journal {
       (record.trigger === "manual" && this.db.settings.promptOverrides?.manual?.trim() ? "manual" : "floor") });
   }
 
+  propagateCorrection(db, record) {
+    if (
+      Array.isArray(db.archives) &&
+      db.archives.some(
+        (a) =>
+          a &&
+          a.valid !== false &&
+          ((Array.isArray(a.sources) &&
+            a.sources.some((s) => (typeof s === "string" ? s : s?.id) === record.id)) ||
+            (Array.isArray(a.sourceFloors) && a.sourceFloors.includes(record.index))),
+      )
+    ) {
+      propagateFloorCorrection(
+        db,
+        { recordId: record.id, floor: record.index, sourceId: record.sourceId },
+        record,
+      );
+    }
+    if (!db.entityRegistry || typeof db.entityRegistry !== "object") {
+      db.entityRegistry = { items: [] };
+    }
+    syncEntityRegistry(db.entityRegistry, {
+      hostCharacters: this.runtimeHostEntities,
+      summary: record,
+    });
+  }
+
   async adoptFloorDraft(draft) {
     this.assertWritable();
     await this.refresh();
@@ -1794,7 +2052,14 @@ export class Journal {
         if (draft.owner !== this.owner || M.findTurnRecord(db, turn))
           throw Error("原文或摘要版本变化，草稿未采用");
         if (!M.upsert(db, turn, draft.text, { structured: draft.structured, method: "api",
-          trigger: "manual", manual: true, protected: true }))
+          trigger: "manual", manual: true, protected: true,
+          ...(draft.toldDate !== undefined ? { toldDate: draft.toldDate } : {}),
+          ...(draft.occurredDate !== undefined ? { occurredDate: draft.occurredDate } : {}),
+          ...(draft.factKind !== undefined ? { factKind: draft.factKind } : {}),
+          ...(draft.targetDateText !== undefined ? { targetDateText: draft.targetDateText } : {}),
+          ...(draft.items !== undefined ? { items: draft.items } : {}),
+          ...(draft.quotes !== undefined ? { quotes: draft.quotes } : {}),
+          ...(draft.epistemic !== undefined ? { epistemic: draft.epistemic } : {}) }))
           throw Error("原文或摘要版本变化，草稿未采用");
         return;
       }
@@ -1808,6 +2073,16 @@ export class Journal {
         throw Error("原文或摘要版本变化，草稿未采用");
       r.text = draft.text;
       if (draft.structured) r.structured = M.clone(draft.structured);
+      if (draft.epistemic) {
+        r.schemaVersion = 2;
+        r.factKind = draft.factKind ?? "fact";
+        r.toldDate = draft.toldDate ?? null;
+        r.occurredDate = draft.occurredDate ?? null;
+        r.targetDateText = draft.targetDateText ?? null;
+        r.items = Array.isArray(draft.items) ? M.clone(draft.items) : [];
+        r.quotes = Array.isArray(draft.quotes) ? M.clone(draft.quotes) : [];
+        r.epistemic = M.clone(draft.epistemic);
+      }
       if (draft.date?.value || (!r.date?.manual && draft.date)) {
         r.date = M.clone(draft.date);
       } else if (draft.structured?.time) {
@@ -1823,10 +2098,12 @@ export class Journal {
       r.manual = true;
       r.protected = true;
       r.updatedAt = Date.now();
-    }, "采用单楼重做草稿");
+      this.propagateCorrection(db, r);
+    }, "采用单楼重做草稿", draft.recordId ? { kind: "floor_correction", entryId: draft.recordId } : null);
   }
 
   async adoptSummaryDraft(taskId, sourceId) {
+    const memory = { kind: "floor_correction" };
     this.assertWritable();
     await this.refresh();
     return this.change((db) => {
@@ -1849,6 +2126,7 @@ export class Journal {
         record.revision !== draft.revision
       )
         throw Error("原文或摘要版本已变化，旧草稿未采用");
+      memory.entryId = record.id;
       record.text = draft.text;
       if (draft.structured) record.structured = M.clone(draft.structured);
       const combinedRaw = turn ? turn.raw : source.raw;
@@ -1864,32 +2142,9 @@ export class Journal {
       record.manual = true;
       record.protected = true;
       record.updatedAt = Date.now();
-      if (
-        Array.isArray(db.archives) &&
-        db.archives.some(
-          (a) =>
-            a &&
-            a.valid !== false &&
-            ((Array.isArray(a.sources) &&
-              a.sources.some((s) => (typeof s === "string" ? s : s?.id) === record.id)) ||
-              (Array.isArray(a.sourceFloors) && a.sourceFloors.includes(record.index))),
-        )
-      ) {
-        propagateFloorCorrection(
-          db,
-          { recordId: record.id, floor: record.index, sourceId: record.sourceId },
-          record,
-        );
-      }
-      if (!db.entityRegistry || typeof db.entityRegistry !== "object") {
-        db.entityRegistry = { items: [] };
-      }
-      syncEntityRegistry(db.entityRegistry, {
-        hostCharacters: this.runtimeHostEntities,
-        summary: record,
-      });
+      this.propagateCorrection(db, record);
       draft.accepted = true;
-    }, "采用批量重做草稿");
+    }, "采用批量重做草稿", memory);
   }
 
   async archive(period, options = {}) {

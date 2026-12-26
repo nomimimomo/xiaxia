@@ -105,6 +105,7 @@ export function configuration(ui, p) {
   };
   p.append(powerSection);
 
+  let rollbackStrip;
   if (j.db?.migrationRollback?.rawJson && !ui.isReadonly()) {
     const rb = j.db.migrationRollback;
     const strip = E("div", undefined, "sj-inline-strip");
@@ -120,7 +121,7 @@ export function configuration(ui, p) {
     });
     rbBtn.className = "sj-btn-danger";
     rbBtn.dataset.sjAct = "rollback-schema";
-    p.append(strip);
+    rollbackStrip = strip;
   }
 
   const chat = disclosure(p, "当前聊天设置", false, "sj-chat-settings", "settings:chat");
@@ -136,7 +137,8 @@ export function configuration(ui, p) {
   windowField.min = "0";
   const threshold = ui.field(chat, "大总结阈值 M", s.consolidateThreshold ?? 20, "number");
   threshold.min = "1";
-  const anchor = ui.field(chat, "剧情初始日期（YYYY / YYYY-MM / YYYY-MM-DD，可选）", s.timeAnchor ?? "");
+  const anchor = ui.field(chat, "剧情初始日期", s.timeAnchor ?? "");
+  anchor.placeholder = "YYYY / YYYY-MM / YYYY-MM-DD";
   const autoHide = switchRow(ui, chat, "自动隐藏正文", s.autoHide ?? true);
   const actions = E("div", undefined, "sj-inline-row");
   const exclude = ui.button(actions, "选择排除楼层", () => {
@@ -758,7 +760,7 @@ export function configuration(ui, p) {
     s.tagFilterMode ?? "blacklist",
     [
       ["blacklist", "发送全文并剔除干扰标签（默认）"],
-      ["whitelist", "标签白名单模式（仅发送选定标签内的正文）"],
+      ["whitelist", "仅发送白名单标签内的正文"],
     ],
   );
   const whitelistInput = ui.field(
@@ -771,7 +773,7 @@ export function configuration(ui, p) {
     "楼层不含白名单标签时的处理",
     s.whitelistFallback ?? "cleaned",
     [
-      ["cleaned", "自动回退为清洗后全文（避免漏掉普通对话/开场白）"],
+      ["cleaned", "回退为清洗后全文"],
       ["strict", "严格跳过未命中白名单的楼层"],
     ],
   );
@@ -967,7 +969,8 @@ export function configuration(ui, p) {
   // =========================================================================
   // 5. 文件备份导入导出与诊断日志
   // =========================================================================
-  const transferBox = disclosure(p, "备份、导入与恢复（JSON 文件）");
+  const transferBox = disclosure(p, "备份、导入与恢复", false, "", "settings:transfer");
+  if (rollbackStrip) transferBox.append(rollbackStrip);
   ui.transfer(transferBox);
 
   const diagBox = disclosure(p, "诊断与运行日志", false, "", "settings:diagnostics");

@@ -8,7 +8,8 @@ import { taskView } from "./task-view.js";
 import { configuration } from "./configuration.js";
 import { E, copyTextWithFallback, downloadJson, disclosure } from "./ui-dom.js";
 import { exportPrecheck, completeExport, importConflicts } from "./transfer.js";
-import { previewImportDiff, commitImportAtomic } from "./recovery-v2.js";
+import { previewImportDiff } from "./recovery-v2.js";
+import { buildSanitizedDiagnosticReport } from "./diagnostics-export.js";
 import { renderShelf } from "./ui-shelf.js";
 import {
   renderMemories,
@@ -487,7 +488,7 @@ export class JournalUI {
     );
     if (snapshots.length) {
       const snapBox = E("section", undefined, "sj-precheck-card");
-      snapBox.append(E("h3", "未完成的导出补全快照（支持断点续传）"));
+      snapBox.append(E("h3", "待续传的导出快照"));
       for (const snap of snapshots.slice(-3).reverse()) {
         const row = E("div", undefined, "sj-date-row");
         row.append(
@@ -517,7 +518,7 @@ export class JournalUI {
       p.append(E("small", this.exportStatusText, "sj-save-ok"));
     }
 
-    const file = this.field(p, "选择手账 JSON 文件（导入为往期历史记忆）", "", "file");
+    const file = this.field(p, "手账 JSON 文件", "", "file");
     file.accept = ".json";
     this.button(p, "核验导入文件", async () => {
       const f = file.files?.[0];
@@ -608,7 +609,7 @@ export class JournalUI {
         const row = E("div", undefined, "sj-row");
         const floor = item.incoming?.floor ?? item.local?.floor;
         const dateLabel = item.incoming?.occurredDate ?? item.incoming?.toldDate ?? "";
-        const keyText = [floor != null ? `#${floor}` : item.key, dateLabel].filter(Boolean).join(" · ");
+        const keyText = [floor != null ? `#${floor}` : item.key, dateLabel === "unknown" ? "" : dateLabel].filter(Boolean).join(" · ");
         row.append(E("span", keyText, "sj-key"));
         if (item.local?.locked || item.local?.protected) {
           const lockedTag = E("span", "已锁", "sj-tag sj-tag--warn");
@@ -626,8 +627,8 @@ export class JournalUI {
           const diffBox = E("div", undefined, "sj-field-diff");
           for (const d of item.fieldDiffs) {
             diffBox.append(
-              E("span", String(d.local ?? ""), "sj-val sj-val--local"),
-              E("span", String(d.incoming ?? ""), "sj-val sj-val--import"),
+              E("span", d.local === "unknown" ? "—" : String(d.local ?? ""), "sj-val sj-val--local"),
+              E("span", d.incoming === "unknown" ? "—" : String(d.incoming ?? ""), "sj-val sj-val--import"),
             );
           }
           li.append(diffBox);
@@ -643,6 +644,7 @@ export class JournalUI {
         ]) {
           const b = E("button", label);
           b.type = "button";
+          b.setAttribute("role", "radio");
           b.dataset.dec = dec;
           b.setAttribute("aria-checked", String(currentDec === dec));
           seg.append(b);
@@ -682,28 +684,21 @@ export class JournalUI {
         }
         if (ev.target?.closest?.('[data-sj-act="commit"]')) {
           commitBtn.disabled = true;
-          const res = await commitImportAtomic({
-            diffPreview: preview,
-            decisionsMap: this.v2ImportDecisions,
-            hostIO: {
-              acquireLock: async () => ({ acquired: true, token: "ui" }),
-              releaseLock: async () => {},
-              getJournal: () => j.db,
-              setJournal: (next) => { j.db = next; },
-              saveChat: async () => { await j.save(); },
-              readBackVerify: async () => j.lastSave?.verified !== false,
-            },
-          });
+          const res = await j.commitV2Import(preview, this.v2ImportDecisions);
           commitBtn.disabled = false;
-          if (!res.ok) {
+          if (!res?.ok) {
             this.exportStatusText =
-              res.error === "STALE_PREVIEW"
+              res?.error === "STALE_PREVIEW"
                 ? "存档已变更，请重新预览"
-                : `已回滚（${res.error}）`;
+                : res?.status === "rollback_verified"
+                  ? "导入失败，已核验恢复"
+                  : res?.status === "rollback_local_only"
+                    ? "导入失败，仅恢复本地状态"
+                    : `恢复失败，服务端状态待核验，已暂停自动操作（${res?.error ?? "ERROR"}）`;
           } else {
             this.v2ImportPreview = null;
             this.v2ImportDecisions = new Map();
-            this.exportStatusText = `已应用 ${res.committedCount} 项合并`;
+            this.exportStatusText = `已应用 ${res.appliedCount ?? res.committedCount} 项合并`;
           }
           this.render();
         }
@@ -715,7 +710,7 @@ export class JournalUI {
 
   diagnostics(p) {
     p.append(
-      E("h3", `健康检查（只读 · v${APP_VERSION}）`),
+      E("h3", "健康检查"),
       E(
         "pre",
         JSON.stringify(
@@ -729,6 +724,41 @@ export class JournalUI {
     this.button(bar, "重新核验", () => this.j.refresh());
     this.button(bar, "核验保存", () => this.j.save());
     this.button(bar, "更新注入预览", () => this.j.inject());
+    this.button(bar, "导出脱敏诊断", async () => {
+      const ctx = this.j.context?.() ?? {};
+      const ownRows = this.j.hiddenOwnership?.() ?? [];
+      const hiddenAudit = {
+        pluginHidden: ownRows.filter((x) => x.owner === "storyJournalHidden").length,
+        externalHidden: ownRows.filter((x) => x.owner === "external").length,
+        systemFloors: (this.j.src ?? []).filter((x) => x.isTrueSystem).length,
+        visibleFloors: ownRows.filter((x) => x.owner === "visible").length,
+      };
+      const persistedBytes = new TextEncoder().encode(JSON.stringify(this.j.db ?? {})).byteLength;
+      const res = buildSanitizedDiagnosticReport(
+        this.j.db,
+        {
+          pluginVersion: APP_VERSION,
+          isSecureContext: Boolean(globalThis.isSecureContext),
+          lockBackend: this.j.tabCoord?.mode === "web-locks" ? "web_locks" : "local_storage_lease",
+          isGroup: Boolean(ctx.groupId),
+          viewportWidth: globalThis.innerWidth ?? 0,
+          chatFloors: Array.isArray(ctx.chat) ? ctx.chat.length : 0,
+          entityNames: (this.j.db?.entityRegistry?.items ?? []).map((e) => e?.name).filter(Boolean),
+        },
+        {
+          persistedBytes,
+          hiddenAudit,
+          recentHandoffMs: this.j.preview?.elapsedMs != null ? [this.j.preview.elapsedMs] : [],
+          recentErrors: [],
+        },
+      );
+      if (!res.ok) throw Error(`诊断报告已阻断（${res.blockedReason}）`);
+      try {
+        await this.copyText(res.json, p);
+      } catch {
+        this.download("sj-diag.json", res.report);
+      }
+    });
     p.append(bar);
 
     // Read-only hidden floor ownership inspection (#1)
@@ -748,7 +778,7 @@ export class JournalUI {
       );
       const hiddenRows = items.filter((x) => x.hidden);
       if (!hiddenRows.length) {
-        ownBox.append(E("small", "当前聊天没有处于隐藏状态的楼层。", "sj-help"));
+        ownBox.append(E("small", "暂无隐藏楼层", "sj-help"));
       } else {
         for (const row of hiddenRows.slice(0, 60)) {
           const badge =

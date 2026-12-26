@@ -192,6 +192,28 @@ function capLegacyHistory(list, maxItems, maxBytes) {
  */
 export function compactJournalForSave(journal, limits = PERF_COST_LIMITS) {
   const src = journal && typeof journal === "object" ? journal : {};
+  // Live Journal snapshots must retain their schema and full evidence hashes.
+  if (limits.runtimeOnly) {
+    const out = { ...src };
+    if (Array.isArray(src.logs)) {
+      const cutoff = Date.now() - 7 * 86400000;
+      let bytes = 0;
+      out.logs = [];
+      for (const log of src.logs.slice(-100).reverse()) {
+        if (Number.isFinite(log?.at) && log.at < cutoff) continue;
+        bytes += new TextEncoder().encode(JSON.stringify(log)).length;
+        if (bytes > 64 * 1024) break;
+        out.logs.unshift(log);
+      }
+    }
+    if (Array.isArray(src.tasks)) out.tasks = src.tasks.map(task => {
+      if (task?.status !== "done" || typeof task.raw !== "string" || task.raw.length <= 32768 ||
+          !task.details?.some?.(d => d?.rawOutput === task.raw)) return task;
+      const { raw, ...rest } = task;
+      return rest;
+    });
+    return out;
+  }
   const summaries = Array.isArray(src.summaries)
     ? src.summaries.map(stripEmptyAndTransientFields)
     : Array.isArray(src.records)

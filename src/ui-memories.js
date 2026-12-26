@@ -4,6 +4,8 @@ import { attachmentButton, refreshAnnotations } from "./ui-annotations.js";
 import { memoryRows, sortTimeline } from "./reading.js";
 import { captureAnchor, restoreAnchor } from "./reading-nav.js";
 import { clearArchiveDirtyAfterRebuild } from "./correction.js";
+import { filterSummariesForView, applyPromiseResolution, PROMISE_ACTIONS_BY_KIND, getPromiseFactKind } from "./pov-promises.js";
+import { ReadingNavHost, SLIDING_THRESHOLD, buildReadingNavIndex, resolveReaderPresentation } from "./reading-nav-host.js";
 import { bindLongPress } from "./ui-gestures.js";
 import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
 
@@ -53,6 +55,49 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
   const at = last ? rows.findIndex(row => id(row) === last.id) : -1;
   let start = at < 0 ? Math.max(0, rows.length - PAGE_SIZE) : Math.max(0, at - last.slot);
   let limit = at < 0 ? PAGE_SIZE : last.limit;
+  if (
+    rows.length > SLIDING_THRESHOLD &&
+    typeof globalThis.IntersectionObserver === "function" &&
+    typeof parent?.querySelector === "function"
+  ) {
+    const shell = E("div", undefined, "sj-reader-shell");
+    const scroll = E("div", undefined, "sj-scroll");
+    scroll.dataset.sjScroll = "true";
+    const prevS = E("div", undefined, "sj-sentinel");
+    prevS.dataset.dir = "prev";
+    const winEl = E("div", undefined, "sj-reading-window");
+    winEl.dataset.sjWindow = "true";
+    const nextS = E("div", undefined, "sj-sentinel");
+    nextS.dataset.dir = "next";
+    scroll.append(prevS, winEl, nextS);
+    const baseLayer = E("section", undefined, "sj-layer sj-layer--base");
+    baseLayer.dataset.layer = "base";
+    baseLayer.append(scroll);
+    const floorLayer = E("section", undefined, "sj-layer sj-layer--overlay");
+    floorLayer.dataset.layer = "floor-viewer";
+    floorLayer.hidden = true;
+    const stage = E("div", undefined, "sj-stage");
+    stage.append(baseLayer, floorLayer);
+    shell.append(stage);
+    parent.append(shell);
+    const navHost = new ReadingNavHost(shell, {
+      renderCard: (row) => {
+        const holder = E("div");
+        draw(holder, row);
+        const card = holder.children[0] ?? holder;
+        if (card?.dataset) {
+          card.dataset.cardId = id(row);
+          card.dataset.entryId = id(row);
+        }
+        return card;
+      },
+    });
+    navHost.mountMonthItems(rows);
+    if (ui.observers) {
+      ui.observers.push({ disconnect: () => navHost.destroy() });
+    }
+    return;
+  }
   const page = E("div", undefined, "sj-reading-window");
   parent.append(page);
   let cards = [];
@@ -150,9 +195,224 @@ export function renderMemories(ui, parent) {
           : "",
     ),
   );
+  if (!ui.isReadonly() && ui.j.undoStack?.frames?.length > 0) {
+    const undoBtn = ui.button(head, "撤销", async () => {
+      await ui.j.undoLastMemoryOp();
+      ui.render();
+    });
+    undoBtn.className = "sj-mini-btn";
+  }
   parent.append(head);
-  if (activeRows.length) {
-    renderMemoryRows(ui, parent, activeRows);
+
+  const hasPovOrPromises =
+    (db.entityRegistry?.items?.length ?? 0) > 0 ||
+    activeRows.some(
+      (x) =>
+        x.value?.epistemic ||
+        (x.value?.factKind && x.value.factKind !== "fact") ||
+        (x.value?.epistemic?.factKind && x.value.epistemic.factKind !== "fact"),
+    );
+
+  let visibleRows = activeRows;
+  if (activeRows.length && hasPovOrPromises) {
+    if (!ui.memFilterState) {
+      ui.memFilterState = { tab: "all", entityId: null, showLegacyUnverified: false };
+    }
+    const fState = ui.memFilterState;
+    const rawItems = activeRows.map((x) => x.value);
+    const openRes = filterSummariesForView(rawItems, { tab: "open_promises" }, db.entityRegistry);
+    const curRes = filterSummariesForView(rawItems, fState, db.entityRegistry);
+    const allowedIds = new Set(curRes.items.map((x) => x.id));
+    visibleRows = activeRows.filter((x) => allowedIds.has(x.value.id));
+
+    const bar = E("div", undefined, "sj-chip-bar");
+    bar.dataset.sjFilterBar = "true";
+    for (const [tab, label] of [
+      ["all", "全部"],
+      ["pov", "视角"],
+      ["open_promises", openRes.items.length ? `待跟进 ${openRes.items.length}` : "待跟进"],
+    ]) {
+      const chip = E("button", label, "sj-chip");
+      chip.type = "button";
+      chip.dataset.tab = tab;
+      chip.setAttribute("aria-pressed", String(fState.tab === tab));
+      chip.onclick = () => {
+        fState.tab = tab;
+        if (tab === "pov" && !fState.entityId) {
+          const firstChar = (db.entityRegistry?.items ?? []).find((e) => e?.avatarKey) ?? db.entityRegistry?.items?.[0];
+          if (firstChar) fState.entityId = firstChar.id;
+        }
+        ui.render();
+      };
+      bar.append(chip);
+    }
+    parent.append(bar);
+
+    if (fState.tab === "pov") {
+      const povBar = E("div", undefined, "sj-chip-bar sj-chip-bar--sub");
+      povBar.dataset.sjPovBar = "true";
+      const chars = (db.entityRegistry?.items ?? [])
+        .filter((e) => e?.kind === "person")
+        .sort((a, b) => (b.avatarKey ? 1 : 0) - (a.avatarKey ? 1 : 0))
+        .slice(0, 12);
+      for (const ch of chars) {
+        const b = E("button", ch.name, "sj-chip");
+        b.type = "button";
+        b.dataset.entityId = ch.id;
+        b.setAttribute("aria-pressed", String(fState.entityId === ch.id));
+        b.onclick = () => { fState.entityId = ch.id; ui.render(); };
+        povBar.append(b);
+      }
+      const legacyBtn = E(
+        "button",
+        `含旧版未标${curRes.legacyUnverifiedCount ? ` ${curRes.legacyUnverifiedCount}` : ""}`,
+        "sj-chip sj-chip--muted",
+      );
+      legacyBtn.type = "button";
+      legacyBtn.setAttribute("aria-pressed", String(Boolean(fState.showLegacyUnverified)));
+      legacyBtn.onclick = () => {
+        fState.showLegacyUnverified = !fState.showLegacyUnverified;
+        ui.render();
+      };
+      povBar.append(legacyBtn);
+      parent.append(povBar);
+    }
+  }
+
+  if (visibleRows.length) {
+    let rowsToRender = visibleRows;
+    const isAllTab = !ui.memFilterState || ui.memFilterState.tab === "all";
+    const useCrumbNav =
+      isAllTab &&
+      typeof globalThis.IntersectionObserver === "function" &&
+      visibleRows.length > 20;
+    if (useCrumbNav) {
+      const navIndex = buildReadingNavIndex(visibleRows);
+      const navPlan = resolveReaderPresentation({
+        filteredSummaries: visibleRows,
+        filterTab: "all",
+        totalBranchSummaries: activeRows.length,
+        navIndex,
+      });
+      if (navPlan.showCrumb && navIndex.months.length) {
+        const navState = (ui.memNavSelection ??= { bookId: db.bookId, mode: "auto", key: null });
+        if (navState.bookId !== db.bookId) {
+          navState.bookId = db.bookId;
+          navState.mode = "auto";
+          navState.key = null;
+        }
+        const activeMonthKey =
+          navState.mode === "month" && navState.key
+            ? navState.key
+            : navState.mode === "auto" && navPlan.mode === "month_windowed" && navPlan.activeYear && navPlan.activeMonth
+              ? `${navPlan.activeYear}-${navPlan.activeMonth}`
+              : null;
+        const crumb = E("nav", undefined, "sj-crumb");
+        crumb.dataset.sjCrumb = "true";
+        const allBtn = E("button", "全部", "sj-crumb-btn");
+        allBtn.type = "button";
+        allBtn.dataset.level = "root";
+        allBtn.setAttribute("aria-current", String(!activeMonthKey));
+        allBtn.onclick = () => {
+          navState.mode = "all";
+          navState.key = null;
+          ui.render();
+        };
+        crumb.append(allBtn);
+        for (const mBucket of navIndex.months.slice(-6)) {
+          const sep = E("span", "/", "sj-crumb-sep");
+          const mBtn = E("button", `${mBucket.year}-${mBucket.month}`, "sj-crumb-btn");
+          mBtn.type = "button";
+          mBtn.dataset.level = "month";
+          mBtn.setAttribute("aria-current", String(activeMonthKey === mBucket.key));
+          mBtn.onclick = () => {
+            navState.mode = "month";
+            navState.key = mBucket.key;
+            ui.render();
+          };
+          crumb.append(sep, mBtn);
+        }
+        parent.append(crumb);
+        if (activeMonthKey) {
+          const found = navIndex.months.find((m) => m.key === activeMonthKey);
+          if (found) rowsToRender = found.items;
+        }
+      }
+    }
+    renderMemoryRows(ui, parent, rowsToRender);
+    if (ui.memFilterState?.tab === "open_promises" && !ui.isReadonly()) {
+      const chatFloors = Array.isArray(ui.j.context?.().chat) ? ui.j.context().chat : [];
+      const promiseList = E("div", undefined, "sj-detail-list");
+      for (const row of visibleRows.slice(0, 20)) {
+        const r = row.value;
+        const kind = getPromiseFactKind(r) || "promise";
+        const actionDefs = PROMISE_ACTIONS_BY_KIND[kind] ?? PROMISE_ACTIONS_BY_KIND.promise;
+        const wrap = E("div", undefined, "sj-sub-panel");
+        const headRow = E("div", undefined, "sj-bar");
+        const targetText = r.epistemic?.targetDateText ?? r.targetDateText ?? "";
+        headRow.append(E("span", [targetText === "unknown" ? "" : targetText, `#${r.index ?? r.floor ?? 0}`].filter(Boolean).join(" · "), "sj-mono"));
+        const actRow = E("div", undefined, "sj-inline-row");
+        const pickerBox = E("div", undefined, "sj-promise-picker");
+        const resolve = async (opts) => {
+          if (typeof ui.j.resolvePromise === "function") return await ui.j.resolvePromise(r.id, opts);
+          return ui.j.change(
+            (nextDb) => applyPromiseResolution(nextDb, r.id, { chatFloors, ...opts }),
+            "跟进待处理条目",
+          );
+        };
+        pickerBox.hidden = true;
+        let pendingAction = null;
+        const floorInput = E("input");
+        floorInput.type = "number";
+        floorInput.min = "0";
+        floorInput.max = String(Math.max(0, chatFloors.length - 1));
+        floorInput.placeholder = "依据楼层号";
+        const previewEl = E("small", "输入楼层号后查看原文确认", "sj-help");
+        const updatePreview = () => {
+          const idx = Number(floorInput.value);
+          if (floorInput.value.trim() === "" || !Number.isInteger(idx) || idx < 0 || idx >= chatFloors.length) {
+            previewEl.textContent = "请输入有效楼层号";
+            return;
+          }
+          const rawMes = String(chatFloors[idx]?.mes ?? "").trim();
+          previewEl.textContent = rawMes ? `#${idx}：${rawMes.slice(0, 120)}` : `#${idx}：（空正文）`;
+        };
+        floorInput.oninput = updatePreview;
+        const confirmRow = E("div", undefined, "sj-inline-row");
+        const confirmBtn = ui.button(confirmRow, "确认", () => {
+          const idx = Number(floorInput.value);
+          if (floorInput.value.trim() === "" || !Number.isInteger(idx) || idx < 0 || idx >= chatFloors.length) {
+            previewEl.textContent = "楼层号无效";
+            return;
+          }
+          return resolve({ action: pendingAction, resolvedFloor: idx });
+        });
+        confirmBtn.className = "sj-mini-btn sj-btn-accent";
+        const cancelBtn = ui.button(confirmRow, "取消", () => {
+          pickerBox.hidden = true;
+          pendingAction = null;
+        });
+        cancelBtn.className = "sj-mini-btn";
+        pickerBox.append(floorInput, previewEl, confirmRow);
+        for (const def of actionDefs) {
+          const btn = ui.button(actRow, def.label, () => {
+            if (!def.needsFloor) {
+              return resolve({ action: def.action });
+            }
+            pendingAction = def.action;
+            pickerBox.hidden = false;
+            updatePreview();
+          });
+          btn.className = "sj-mini-btn";
+        }
+        headRow.append(actRow);
+        wrap.append(headRow, pickerBox);
+        promiseList.append(wrap);
+      }
+      parent.append(promiseList);
+    }
+  } else if (activeRows.length) {
+    parent.append(E("p", "暂无匹配记录", "sj-empty"));
   } else {
     parent.append(
       E(
@@ -346,7 +606,7 @@ export function renderRecordCard(ui, parent, r) {
   card.dataset.sjRecordId = r.id;
   if (!ui.isReadonly() && !r.imported) ui.selection.attach(card, r.sourceId);
 
-  const dateText = r.date?.value
+  const dateText = r.date?.value && r.date.value !== "unknown"
     ? formatDateLabel(r.date)
     : r.structured?.time || "日期待确认";
   const floorBadge = r.imported
@@ -401,10 +661,11 @@ export function renderRecordCard(ui, parent, r) {
       const box = E("section", undefined, "sj-date-correct");
       const d = ui.field(
         box,
-        "剧情时间（YYYY / YYYY-MM / YYYY-MM-DD，留空为待确认）",
-        r.date?.value ?? "",
+        "剧情时间",
+        r.date?.value === "unknown" ? "" : r.date?.value ?? "",
       );
       const row = E("div", undefined, "sj-inline-row");
+      d.placeholder = "YYYY / YYYY-MM / YYYY-MM-DD";
       ui.button(row, "采用日期", () =>
         ui.j.change(() => {
           const val = d.value.trim();
@@ -596,7 +857,7 @@ export function renderDraftBox(ui, parent, textOrDraft, accept, onDiscard) {
   const structured = isObj ? textOrDraft.structured : null;
   const rawOutput = isObj ? String(textOrDraft.rawOutput ?? "") : "";
   const d = E("section", undefined, "sj-draft");
-  d.append(E("h3", "重新摘草稿（确认后替换旧摘要）"));
+  d.append(E("h3", "重新摘草稿"));
   if (structured) {
     const parts = [];
     if (structured.time) parts.push(`时间：${structured.time}`);
@@ -661,7 +922,7 @@ export function renderEventEditor(ui, parent, r, e) {
   if (candidates.length > 1 || r.date?.historicalCandidates?.length) {
     const candidate = ui.select(
       form,
-      "已有日期线索（请核对事件实际发生时间）",
+      "核对事件日期",
       "",
       [
         ["", "手动填写"],

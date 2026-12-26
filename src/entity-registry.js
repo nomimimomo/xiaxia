@@ -1,4 +1,5 @@
-import { cleanPlaceholder, formatClaimPrefix, normalizeText } from "./epistemic.js";
+import { cleanPlaceholder, formatClaimPrefix, normalizeText, canSpeakerKnow } from "./epistemic.js";
+export { canSpeakerKnow };
 import { recallNaturalMemories } from "./recall.js";
 
 export const MAX_ENTITIES = 250;
@@ -59,18 +60,8 @@ export function estimateTokensConservative(text) {
 }
 
 /**
- * 知情边界二次守卫：当条目存在明确 knownBy 且指定了当前发言角色时，
- * 仅允许 knownBy 包含 activeSpeakerId 的条目通过，防止剧透。
+ * 知情边界二次守卫：复用 epistemic.js 统一实现。
  */
-export function canSpeakerKnow(entry, activeSpeakerId) {
-  if (!entry) return false;
-  const speaker = cleanPlaceholder(activeSpeakerId);
-  if (!speaker) return true;
-  const knownBy = entry.epistemic?.knownBy ?? entry.knownBy ?? null;
-  if (!Array.isArray(knownBy) || knownBy.length === 0) return true;
-  const normSpeaker = normalizeText(speaker);
-  return knownBy.some((who) => normalizeText(who) === normSpeaker);
-}
 
 /**
  * 只读从 SillyTavern 上下文提取当前角色卡、群成员与用户 Persona。

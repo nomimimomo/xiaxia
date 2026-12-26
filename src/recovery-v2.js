@@ -193,6 +193,7 @@ function applyDecisionsPure(snapshotBefore, diffPreview, decisionsMap) {
   const listKey = Array.isArray(next.summaries) ? "summaries" : "records";
   if (!Array.isArray(next[listKey])) next[listKey] = [];
   if (!Array.isArray(next.legacyHistory)) next.legacyHistory = [];
+  let appliedCount = 0;
 
   const getDecision = (item) => {
     if (decisionsMap instanceof Map && decisionsMap.has(item.key)) {
@@ -209,11 +210,13 @@ function applyDecisionsPure(snapshotBefore, diffPreview, decisionsMap) {
     if (item.status === "add") {
       if (decision === "take_import") {
         next[listKey].push(structuredClone(item.incoming));
+        appliedCount++;
       } else if (decision === "archive_history") {
         next.legacyHistory.push({
           ...structuredClone(item.incoming),
           archivedFrom: "import_conflict",
         });
+        appliedCount++;
       }
       continue;
     }
@@ -227,31 +230,34 @@ function applyDecisionsPure(snapshotBefore, diffPreview, decisionsMap) {
         merged[diff.field] = structuredClone(diff.incoming);
       }
       next[listKey][idx] = merged;
+      appliedCount++;
     } else if (decision === "archive_history") {
       next.legacyHistory.push({
         ...structuredClone(item.incoming),
         archivedFrom: "import_conflict",
       });
+      appliedCount++;
     }
   }
 
-  return next;
+  return { next, appliedCount };
 }
 
 /**
- * 阶段 3：原子提交导入（持锁 -> 校验乐观锁 -> clone 应用 -> 写盘 -> 读回核验 -> 失败全回滚）。
+ * 阶段 3：原子提交导入（持锁 -> 校验乐观锁 -> clone 应用 -> 写盘 -> 读回核验 -> 失败诚实区分回滚结果）。
  */
 export async function commitImportAtomic({ diffPreview, decisionsMap, hostIO }) {
   const lock = await hostIO.acquireLock("story_journal_commit");
-  if (!lock?.acquired) return { ok: false, error: "LOCK_BUSY", rolledBack: false };
+  if (!lock?.acquired) return { ok: false, status: "lock_busy", error: "LOCK_BUSY", rolledBack: false };
 
   const snapshotBefore = structuredClone(hostIO.getJournal());
+  const beforeChecksum = snapshotBefore.checksum ?? computeRevisionHash(snapshotBefore);
   try {
     if (computeRevisionHash(snapshotBefore) !== diffPreview.baseRevisionHash) {
-      return { ok: false, error: "STALE_PREVIEW", rolledBack: false };
+      return { ok: false, status: "stale_preview", error: "STALE_PREVIEW", rolledBack: false };
     }
 
-    const nextState = applyDecisionsPure(snapshotBefore, diffPreview, decisionsMap);
+    const { next: nextState, appliedCount } = applyDecisionsPure(snapshotBefore, diffPreview, decisionsMap);
     nextState.checksum = computeRevisionHash(nextState);
 
     hostIO.setJournal(nextState);
@@ -259,11 +265,47 @@ export async function commitImportAtomic({ diffPreview, decisionsMap, hostIO }) 
     const verified = await hostIO.readBackVerify(nextState.checksum);
     if (!verified) throw new Error("READBACK_MISMATCH");
 
-    return { ok: true, committedCount: diffPreview.items.length, checksum: nextState.checksum };
+    return {
+      ok: true,
+      status: "verified",
+      appliedCount,
+      committedCount: appliedCount,
+      checksum: nextState.checksum,
+    };
   } catch (err) {
+    const errorMsg = err?.message ?? String(err);
     hostIO.setJournal(snapshotBefore);
-    await hostIO.saveChat?.().catch(() => {});
-    return { ok: false, error: err?.message ?? String(err), rolledBack: true };
+    try {
+      await hostIO.saveChat();
+      const restored = await hostIO.readBackVerify(beforeChecksum);
+      if (restored) {
+        return {
+          ok: false,
+          status: "rollback_verified",
+          rolledBack: true,
+          serverState: "restored",
+          error: errorMsg,
+        };
+      }
+      return {
+        ok: false,
+        status: "rollback_local_only",
+        rolledBack: false,
+        serverState: "unverified",
+        pauseAutoOps: true,
+        error: errorMsg,
+      };
+    } catch (rbErr) {
+      return {
+        ok: false,
+        status: "rollback_failed",
+        rolledBack: false,
+        serverState: "unverified",
+        pauseAutoOps: true,
+        error: errorMsg,
+        rollbackError: rbErr?.message ?? String(rbErr),
+      };
+    }
   } finally {
     await hostIO.releaseLock(lock.token);
   }

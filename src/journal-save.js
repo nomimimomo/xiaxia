@@ -1,5 +1,6 @@
 import {canonicalJson} from "./host-bridge.js";
 import {KEY, fingerprint, activeBranchId, confirmEvidence} from "./model.js";
+import {compactJournalForSave} from "./perf-guard.js";
 import {planKey} from "./auto-context.js";
 
 export const wireCopy = value => JSON.parse(JSON.stringify(value));
@@ -122,7 +123,11 @@ export async function commitJournal(j, native, guard, inspect) {
   let tx;
   try {
     const liveBase = canonical(j.context().chatMetadata?.[KEY]);
-    tx = await createCommitSnapshot(db,j.verifiedBaseline ?? j.loadedBaseline);
+    const large = new TextEncoder().encode(JSON.stringify(db)).byteLength > 500 * 1024;
+    const candidate = large ? compactJournalForSave(db, {runtimeOnly:true}) : db;
+    const trimmed = ["logs", "tasks"].filter(key => candidate[key] !== db[key] &&
+      canonical(candidate[key]) !== canonical(db[key])).map(key => [key, canonical(db[key])]);
+    tx = await createCommitSnapshot(candidate,j.verifiedBaseline ?? j.loadedBaseline);
     guard();
     j.pendingCommit = tx;
     await readPhase(j,tx,guard,stats,true,inspect);
@@ -151,6 +156,14 @@ export async function commitJournal(j, native, guard, inspect) {
       throw failure("content_mismatch","保存读回内容不一致，禁止自动隐藏",stored);
     guard();
     j.verifiedBaseline = baselineOf(stored);
+    // Keep edits made during I/O dirty, including changes to running tasks.
+    for (const [key, original] of trimmed) {
+      if (canonical(db[key]) !== original) continue;
+      if (key === "logs") db.logs = candidate.logs;
+      else db.tasks.forEach((task,i) => {
+        if (task && !Object.hasOwn(candidate.tasks[i], "raw")) delete task.raw;
+      });
+    }
     db.revision = tx.revision;
     if (native) native.revision = tx.revision;
     const localDirty = canonical(db) !== tx.canonical;

@@ -74,7 +74,7 @@ export function renderShelf(ui, parent) {
     "p",
     ui.books.length
       ? "没有匹配条件的存档。"
-      : "暂未读取到酒馆存档，可点击「刷新书架」重试。",
+      : "暂无存档",
     "sj-empty",
   );
   parent.append(emptyNote);

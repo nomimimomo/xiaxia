@@ -1,5 +1,5 @@
 import { sha256Fallback } from "./crypto.js";
-import { normalizeText } from "./epistemic.js";
+import { normalizeText, canSpeakerKnow, canSpeakerKnowWithSources } from "./epistemic.js";
 
 const SINGLE_CJK_RE = /^[\u4e00-\u9fff]$/;
 const AMBIGUOUS_MARGIN = 0.25;
@@ -167,8 +167,12 @@ export function disambiguateEntities(text, entityRegistry, { context = null } = 
 
 function collectRecallItems(db) {
   const items = [];
+  const recordsById = new Map();
   for (const r of db?.records ?? []) {
-    if (!r || r.valid === false) continue;
+    if (r?.id) recordsById.set(r.id, r);
+  }
+  for (const r of db?.records ?? []) {
+    if (!r || r.valid === false || r.displayOnly === true) continue;
     const floor = Number.isInteger(r.floor)
       ? r.floor
       : Number.isInteger(r.index)
@@ -199,12 +203,13 @@ function collectRecallItems(db) {
       importance: Number.isFinite(r.importance) ? r.importance : 0.5,
       text: String(r.text ?? r.summary ?? ""),
       knownBy: r.epistemic?.knownBy ?? r.knownBy ?? null,
+      restricted: Boolean(r.epistemic?.restricted || r.restricted),
       hasPendingErrata: Boolean(r.hasPendingErrata || db?.errata?.[`rec:${r.id}`] || db?.errata?.[`floor:${floor}`]),
       raw: r,
     });
   }
   for (const a of db?.archives ?? []) {
-    if (!a || a.valid === false) continue;
+    if (!a || a.valid === false || a.displayOnly === true) continue;
     const coveredFloors = Array.isArray(a.sourceFloors)
       ? a.sourceFloors
       : Array.isArray(a.coveredFloors)
@@ -212,16 +217,35 @@ function collectRecallItems(db) {
         : [];
     const maxFloor = coveredFloors.length ? Math.max(...coveredFloors) : -1;
     const entityIds = Array.isArray(a.entityIds) ? a.entityIds : [];
+    const srcList = Array.isArray(a.sources) ? a.sources : [];
+    let inheritedRestricted = Boolean(a.epistemic?.restricted || a.restricted);
+    if (srcList.length > 0) {
+      for (const ref of srcList) {
+        const id = typeof ref === "string" ? ref : ref?.id;
+        const rev = typeof ref === "object" && ref ? ref.revision : undefined;
+        const rec = recordsById.get(id);
+        if (!rec || (rev !== undefined && rec.revision !== rev)) {
+          inheritedRestricted = true;
+          break;
+        }
+        if (rec.epistemic?.restricted || rec.epistemic?.knownBy?.length || rec.knownBy?.length) {
+          inheritedRestricted = true;
+        }
+      }
+    }
     items.push({
       tier: a.period?.length === 4 ? "year" : "month",
       id: a.id ?? a.period,
       floor: -1,
       maxFloor,
       coveredFloors,
+      sources: srcList,
+      sourceFloors: a.sourceFloors,
       entityIds: [...new Set(entityIds)],
       importance: Number.isFinite(a.importance) ? a.importance : 0.65,
       text: String(a.text ?? ""),
-      knownBy: a.knownBy ?? null,
+      knownBy: a.epistemic?.knownBy ?? a.knownBy ?? null,
+      restricted: inheritedRestricted,
       hasPendingErrata: Boolean(a.dirtyFloors?.length || a.dirtyRecordIds?.length),
       raw: a,
     });
@@ -268,11 +292,17 @@ function scoreEntitiesWithIDF(item, queryEntities, docFreq, totalDocs) {
   return { entityScore: Math.min(1, score), strongHit };
 }
 
-function respectsEpistemicVisibility(item, activeSpeakers) {
-  if (!Array.isArray(activeSpeakers) || !activeSpeakers.length) return true;
-  if (!Array.isArray(item.knownBy) || !item.knownBy.length) return true;
-  const known = new Set(item.knownBy);
-  return activeSpeakers.some((who) => known.has(who));
+function respectsEpistemicVisibility(item, activeSpeakers, recordsById, options = {}) {
+  const target = item?.raw ?? item;
+  if (Array.isArray(activeSpeakers) && activeSpeakers.length > 0) {
+    return activeSpeakers.every((who) =>
+      canSpeakerKnowWithSources(target, who, recordsById, options),
+    );
+  }
+  if (options.failClosedOnMissingSpeaker === true) {
+    return canSpeakerKnowWithSources(target, null, recordsById, options);
+  }
+  return true;
 }
 
 /**
@@ -288,6 +318,7 @@ export function recallNaturalMemories({
   maxResults = 3,
   minScore = 0.45,
   activeSpeakers = null,
+  failClosedOnMissingSpeaker = false,
   entityRegistry = null,
   context = null,
 } = {}) {
@@ -309,6 +340,12 @@ export function recallNaturalMemories({
     : collectRecallItems(store);
   if (!items.length) return [];
 
+  const recordsById = new Map();
+  for (const r of store?.records ?? []) {
+    if (r?.id) recordsById.set(r.id, r);
+  }
+  const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker) };
+
   const docFreq = store.entityDocFreq instanceof Map
     ? store.entityDocFreq
     : buildEntityDocFreq(items);
@@ -319,12 +356,14 @@ export function recallNaturalMemories({
 
   const candidates = [];
   for (const item of items) {
+    // 0. 拒绝仅展示条目进入自然回忆
+    if (item.raw?.displayOnly === true || item.displayOnly === true) continue;
     // 1. 排除最近上下文窗口内的楼层
     if (item.maxFloor >= 0 && item.maxFloor >= currentFloor - minActiveGap) continue;
     // 2. 分支彻底隔离：校验楼层血缘指纹仍在当前 chat 中
     if (!verifyBranchAncestry(item, chat)) continue;
-    // 3. 知情边界过滤
-    if (!respectsEpistemicVisibility(item, activeSpeakers)) continue;
+    // 3. 知情边界过滤（含归档来源继承）
+    if (!respectsEpistemicVisibility(item, activeSpeakers, recordsById, epOpts)) continue;
     // 4. 跨层级常驻去重：已被清洁常驻月/年总结覆盖且无待决勘误的单楼跳过
     if (item.tier === "floor" && delivered.has(item.floor) && !item.hasPendingErrata) continue;
 

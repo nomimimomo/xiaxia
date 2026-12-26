@@ -29,7 +29,8 @@ const CLAIM_PREFIX_MAP = Object.freeze({
 export function cleanPlaceholder(value) {
   if (value === null || value === undefined) return null;
   const s = String(value).trim();
-  if (!s || PLACEHOLDER_RE.test(s)) return null;
+  if (!s) return null;
+  if (PLACEHOLDER_RE.test(s.normalize("NFKC").trim())) return null;
   return s;
 }
 
@@ -92,16 +93,16 @@ function collectCandidateNames(who, aliasMap) {
   return [...new Set(names.map((n) => normalizeText(n)).filter(Boolean))];
 }
 
-function mentionsEntity(normMes, who, aliasMap, implicitSet) {
+function mentionsEntity(normMes, who, aliasMap, implicitSet, allowSingleCharParticipant = false) {
   const normWho = normalizeText(who);
   if (!normWho) return false;
   if (implicitSet.has(normWho)) return true;
   const candidates = collectCandidateNames(who, aliasMap);
   for (const name of candidates) {
     if (implicitSet.has(name)) return true;
-    // 单字姓名避免与普通词子串误匹配，除非被显式列为 implicitSpeaker
+    // 单字姓名避免与普通词子串误匹配；仅在核验显式参与者或 implicitSpeakers 时允许字面命中
     if (name.length === 1 && /[\u4e00-\u9fff]/.test(name)) {
-      if (implicitSet.has(name)) return true;
+      if (allowSingleCharParticipant && normMes && normMes.includes(name)) return true;
       continue;
     }
     if (normMes && normMes.includes(name)) return true;
@@ -211,22 +212,33 @@ export function sanitizeEpistemicEntry(
     }
   }
 
-  // 2. 知情边界收紧：仅允许在场者 + 有原楼文本/隐式在场依据者
+  const inputParticipants = cleanStringList(input.participants);
+  const inputKnownBy = cleanStringList(input.knownBy);
+  const hadExplicitRestriction = inputParticipants.length > 0 || inputKnownBy.length > 0;
+
+  // 2. 知情边界收紧：原楼非空时，participants 与 knownBy 均须有原楼文本或隐式在场依据
   const normMes = normalizeText(rawMes);
   const implicitSet = new Set(
     cleanStringList(implicitSpeakers).map((s) => normalizeText(s)).filter(Boolean),
   );
-  const participantSet = new Set(entry.participants);
-  const verifiedKnown = [...entry.participants];
+  const verifiedParticipants = normMes
+    ? inputParticipants.filter((who) => mentionsEntity(normMes, who, aliasMap, implicitSet, true))
+    : [...inputParticipants];
+  const participantSet = new Set(verifiedParticipants);
+  const verifiedKnown = [...verifiedParticipants];
   const seenKnown = new Set(verifiedKnown);
-  for (const who of entry.knownBy) {
+  for (const who of inputKnownBy) {
     if (seenKnown.has(who)) continue;
-    if (participantSet.has(who) || mentionsEntity(normMes, who, aliasMap, implicitSet)) {
+    if (participantSet.has(who) || !normMes || mentionsEntity(normMes, who, aliasMap, implicitSet, false)) {
       seenKnown.add(who);
       verifiedKnown.push(who);
     }
   }
+  entry.participants = verifiedParticipants;
   entry.knownBy = verifiedKnown;
+  if (hadExplicitRestriction && verifiedKnown.length === 0) {
+    entry.restricted = true;
+  }
 
   // 3. 原话真实性核验（归一化空白/全半角，长度 4..60，至多 2 条）
   const seenQuotes = new Set();
@@ -253,4 +265,70 @@ export function sanitizeEpistemicEntry(
 export function formatClaimPrefix(entry) {
   const kind = normalizeFactKind(entry?.factKind ?? entry?.epistemic?.factKind);
   return CLAIM_PREFIX_MAP[kind] ?? "";
+}
+
+/**
+ * 统一人物知情可见性判断：
+ * 当条目带非空 knownBy 且指定 activeSpeakerId 时，仅在角色属于 knownBy 或 participants 时放行。
+ * 旧存档未标记知情人时默认返回 true，避免破坏既有行为。
+ */
+export function canSpeakerKnow(entry, activeSpeakerId, options = {}) {
+  if (!entry) return false;
+  const ep = entry.epistemic && typeof entry.epistemic === "object" ? entry.epistemic : null;
+  const knownList =
+    Array.isArray(ep?.knownBy) && ep.knownBy.length > 0
+      ? ep.knownBy
+      : Array.isArray(entry.knownBy) && entry.knownBy.length > 0
+        ? entry.knownBy
+        : [];
+  const restricted = Boolean(ep?.restricted || entry.restricted);
+  const isRestricted = restricted || knownList.length > 0;
+  const speaker = cleanPlaceholder(activeSpeakerId);
+  if (!speaker) {
+    if (options.failClosedOnMissingSpeaker === true && isRestricted) return false;
+    return !restricted;
+  }
+  if (restricted && knownList.length === 0) return false;
+  if (!isRestricted) return true;
+  const normSpeaker = normalizeText(speaker);
+  const participants = Array.isArray(ep?.participants) && ep.participants.length > 0
+    ? ep.participants
+    : !ep && Array.isArray(entry.participants)
+      ? entry.participants
+      : [];
+  const pool = [...knownList, ...participants];
+  return pool.some((who) => normalizeText(who) === normSpeaker);
+}
+
+/**
+ * 含来源继承的统一知情判断：
+ * - 先核验条目自身权限；
+ * - 若带非空 sources 引用，逐条校验来源记录存在、修订一致且当前角色有权知情（缺失/冲突一律拒绝）；
+ * - 若仅带 sourceFloors，则检查覆盖楼层对应记录的知情权限。
+ */
+export function canSpeakerKnowWithSources(item, activeSpeakerId, recordsById, options = {}) {
+  if (!canSpeakerKnow(item, activeSpeakerId, options)) return false;
+  const sources = item?.sources;
+  if (Array.isArray(sources) && sources.length > 0) {
+    for (const ref of sources) {
+      const id = typeof ref === "string" ? ref : ref?.id;
+      const rev = typeof ref === "object" && ref ? ref.revision : undefined;
+      const rec = recordsById?.get?.(id);
+      if (!rec) return false;
+      if (rev !== undefined && rec.revision !== rev) return false;
+      if (!canSpeakerKnow(rec, activeSpeakerId, options)) return false;
+    }
+    return true;
+  }
+  const floors = item?.sourceFloors;
+  if (Array.isArray(floors) && floors.length > 0 && recordsById?.values) {
+    const floorSet = new Set(floors);
+    for (const rec of recordsById.values()) {
+      const f = Number.isInteger(rec?.index) ? rec.index : rec?.floor;
+      if (Number.isInteger(f) && floorSet.has(f)) {
+        if (!canSpeakerKnow(rec, activeSpeakerId, options)) return false;
+      }
+    }
+  }
+  return true;
 }

@@ -1,4 +1,5 @@
 // Read native SillyTavern preset order and fish-noodle group metadata without editing either.
+export { SUMMARY_JSON_PROMPT_V2 } from "./summary-parser-v2.js";
 
 const FLOOR_RE = /摘要|楼层记忆|summary/i;
 const ARCHIVE_RE = /总结|归档|月度|年度|consolidat|long.?term/i;

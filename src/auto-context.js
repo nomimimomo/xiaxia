@@ -1,17 +1,103 @@
 import { chooseLayers, defaults, KEY, activeBranchId } from "./model.js";
-import { canSpeakerKnow, estimateTokensConservative } from "./entity-registry.js";
+import { estimateTokensConservative } from "./entity-registry.js";
+import { canSpeakerKnowWithSources } from "./epistemic.js";
 import { recallNaturalMemories } from "./recall.js";
 
 
+function fnvMixStr(h, value) {
+  if (value === undefined || value === null || value === "") return h;
+  const s = typeof value === "string" ? value : String(value);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h;
+}
+
+function fnvMixInt(h, n) {
+  h ^= (n | 0) & 0xffff;
+  h = Math.imul(h, 0x01000193);
+  h ^= ((n | 0) >>> 16) & 0xffff;
+  return Math.imul(h, 0x01000193);
+}
+
+function digestCollection(h, list) {
+  if (!Array.isArray(list)) return fnvMixInt(h, 0);
+  h = fnvMixInt(h, list.length);
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i];
+    if (!x) continue;
+    h = fnvMixStr(h, x.id);
+    h = fnvMixInt(h, x.revision ?? 0);
+    h = fnvMixInt(h, x.updatedAt ?? 0);
+    h = fnvMixInt(h, (x.valid === false ? 0 : 1) | (x.retired ? 2 : 0) | (x.displayOnly ? 4 : 0));
+    h = fnvMixStr(h, x.date?.value);
+    h = fnvMixStr(h, x.occurredDate);
+    h = fnvMixStr(h, x.factKind);
+    h = fnvMixInt(h, (x.epistemic?.knownBy?.length ?? 0) | (x.epistemic?.legacyUnverifiedEpistemic ? 0x1000 : 0) | (x.epistemic?.restricted ? 0x2000 : 0));
+    h = fnvMixInt(h, x.dirtyFloors?.length ?? 0);
+    if (typeof x.text === "string" && x.text.length) {
+      const len = x.text.length;
+      h = fnvMixInt(h, len);
+      const end1 = Math.min(len, 12);
+      for (let k = 0; k < end1; k++) {
+        h ^= x.text.charCodeAt(k);
+        h = Math.imul(h, 0x01000193);
+      }
+      if (len > 12) {
+        const mid = len >> 1;
+        const midEnd = Math.min(len, mid + 8);
+        for (let k = mid; k < midEnd; k++) {
+          h ^= x.text.charCodeAt(k);
+          h = Math.imul(h, 0x01000193);
+        }
+        const tailStart = Math.max(midEnd, len - 12);
+        for (let k = tailStart; k < len; k++) {
+          h ^= x.text.charCodeAt(k);
+          h = Math.imul(h, 0x01000193);
+        }
+      }
+    }
+  }
+  return h;
+}
+
 export function planScope(j) {
-  return {owner:j.owner,epoch:j.epoch,bookId:j.db.bookId,branchId:activeBranchId(j.db),
-    window:j.db.settings.window,revision:j.db.revision};
+  const c = j.context?.();
+  const s = j.db?.settings;
+  const activeSpeaker = s?.activeSpeaker ?? c?.name2 ?? null;
+  const isGroupChat = Boolean(c?.groupId || s?.groupId);
+  return {
+    owner: j.owner,
+    epoch: j.epoch,
+    bookId: j.db.bookId,
+    branchId: activeBranchId(j.db),
+    window: s.window,
+    revision: j.db.revision,
+    activeSpeaker,
+    isGroupChat,
+  };
 }
 
 export function planKey(j) {
-  const {settings,records,archives,events,anniversaries} = j.db;
-  return JSON.stringify([planScope(j),settings,records,archives,events,anniversaries,
-    j.src.map(s=>[s.id,s.hash,s.index])]);
+  const { settings, records, archives, events, anniversaries } = j.db;
+  const scope = planScope(j);
+  let h = 0x811c9dc5;
+  h = digestCollection(h, records);
+  h = digestCollection(h, archives);
+  h = digestCollection(h, events);
+  h = digestCollection(h, anniversaries);
+  const src = Array.isArray(j.src) ? j.src : [];
+  h = fnvMixInt(h, src.length);
+  for (let i = 0; i < src.length; i++) {
+    const s = src[i];
+    if (!s) continue;
+    h = fnvMixStr(h, s.id);
+    h = fnvMixStr(h, s.hash);
+    h = fnvMixInt(h, ((s.index ?? i) << 1) | (s.system ? 1 : 0));
+  }
+  const digestHex = (h >>> 0).toString(16).padStart(8, "0");
+  return `${JSON.stringify([scope, settings])}|${digestHex}|r${records?.length ?? 0}a${archives?.length ?? 0}e${events?.length ?? 0}n${anniversaries?.length ?? 0}s${src.length}`;
 }
 
 export async function contextPlan(j, available = null) {
@@ -39,8 +125,12 @@ export async function contextPlan(j, available = null) {
   // The host owns its preset/output budget. Never subtract estimates from the
   // user's memory allocation; only a known, smaller context limit can cap it.
   const allowance = Number.isFinite(max) && max > 0 ? Math.min(budget, max) : budget;
+  const activeSpeaker = s.activeSpeaker ?? c.name2 ?? null;
+  const isGroupChat = Boolean(c.groupId || s.groupId);
   const selected = {
     ...j.db,
+    activeSpeaker,
+    failClosedOnMissingSpeaker: isGroupChat,
     // A legacy standalone month may be read in a local selection preview only.
     requireCompleteSources: true,
     settings: {
@@ -56,44 +146,75 @@ export async function contextPlan(j, available = null) {
   const plan = await chooseLayers(
     selected, j.src, (t) => c.getTokenCountAsync(t), available,
   );
-  // 零浪费弹性自然回忆补充：仅当存在 entityRegistry 且有预算时启用，0 命中时原文本零改动
+  // 零浪费弹性自然回忆补充：兼容已有 entityRegistry 与内存只读合并的宿主角色/记录结构化实体
   let recalls = [];
   let recallTokens = 0;
   let finalText = plan.text;
   let finalTokens = plan.tokens;
-  const registryItems = j.db.entityRegistry?.items;
-  if (Array.isArray(registryItems) && registryItems.length > 0 && allowance > 0 && s.inject) {
+  const persistedRegistry = Array.isArray(j.db.entityRegistry?.items)
+    ? j.db.entityRegistry.items
+    : [];
+  const runtimeHosts = Array.isArray(j.runtimeHostEntities)
+    ? j.runtimeHostEntities.map((ch) => ({
+        id: `char:${ch.avatarKey}`,
+        kind: "person",
+        name: ch.name,
+        avatarKey: ch.avatarKey,
+        roleTags: ch.roleTags ?? ["card"],
+      }))
+    : [];
+  const registryMap = new Map();
+  for (const e of [...persistedRegistry, ...runtimeHosts]) {
+    if (e?.id && !registryMap.has(e.id)) registryMap.set(e.id, e);
+  }
+  const registryItems = [...registryMap.values()];
+  if (registryItems.length > 0 && allowance > 0 && s.inject) {
     const deliveredFloors = new Set();
     for (const seg of plan.segments ?? []) {
       for (const [a, b] of seg.ranges ?? []) {
         for (let f = a; f <= b; f++) deliveredFloors.add(f);
       }
     }
-    const activeSpeaker = c.name2 ?? null;
+    const recordsById = new Map();
+    for (const rec of j.db.records ?? []) {
+      if (rec?.id) recordsById.set(rec.id, rec);
+    }
     const rawHits = recallNaturalMemories({
       db: j.db,
       chat: Array.isArray(c.chat) ? c.chat : [],
       alreadyDeliveredFloors: deliveredFloors,
       maxResults: 3,
       activeSpeakers: activeSpeaker ? [activeSpeaker] : null,
+      failClosedOnMissingSpeaker: isGroupChat,
       entityRegistry: registryItems,
-    }).filter((hit) => canSpeakerKnow(hit.item?.raw ?? hit.item, activeSpeaker));
-    const recallCap = Math.floor(allowance * 0.25);
+    }).filter((hit) => {
+      const target = hit.item?.raw ?? hit.item;
+      if (target?.displayOnly === true) return false;
+      return canSpeakerKnowWithSources(target, activeSpeaker, recordsById, {
+        failClosedOnMissingSpeaker: isGroupChat,
+      });
+    });
+    const remBudget = Math.max(0, allowance - plan.tokens);
+    const recallCap = Math.min(Math.floor(allowance * 0.25), remBudget);
     const chosenLines = [];
     for (const hit of rawHits) {
       const line = String(hit.item?.text ?? "").trim();
       if (!line) continue;
-      const cost = estimateTokensConservative(line);
-      if (recallTokens + cost > recallCap) continue;
-      if (finalTokens + recallTokens + cost + (chosenLines.length === 0 ? 18 : 0) > allowance) continue;
+      const safeLine = line.replace(/<\/?recalled_memories\b[^>]*>/gi, (m) =>
+        m.replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+      );
+      const nextLines = [...chosenLines, safeLine];
+      const nextBlock = `<recalled_memories>\n${nextLines.join("\n")}\n</recalled_memories>`;
+      const blockCost = estimateTokensConservative(nextBlock);
+      if (blockCost > recallCap) continue;
+      const nextFull = plan.text ? `${plan.text}\n${nextBlock}` : nextBlock;
+      const measuredTotal = await c.getTokenCountAsync(nextFull);
+      if (!Number.isFinite(measuredTotal) || measuredTotal > allowance) continue;
       recalls.push(hit.item);
-      chosenLines.push(line);
-      recallTokens += cost;
-    }
-    if (chosenLines.length > 0) {
-      const block = `<recalled_memories>\n${chosenLines.join("\n")}\n</recalled_memories>`;
-      finalText = finalText ? `${finalText}\n${block}` : block;
-      finalTokens += recallTokens + 18;
+      chosenLines.push(safeLine);
+      finalText = nextFull;
+      finalTokens = measuredTotal;
+      recallTokens = Math.max(0, measuredTotal - plan.tokens);
     }
   }
   const covered = new Set(plan.sourceIds);

@@ -1,6 +1,9 @@
 import { activeBranchId, fingerprint, clone, exportBook, KEY } from "./model.js";
 import { validateBook } from "./transfer.js";
 import { setFloatingPromptDom, canonicalJson } from "./host-bridge.js";
+import { canSpeakerKnow } from "./epistemic.js";
+import { planWorldInfoDelta, hashProjContent } from "./world-delta.js";
+export { planWorldInfoDelta, hashProjContent };
 
 // One generation per journal. Never rebind a pending operation to the live chat.
 export function invalidateNative(j) {
@@ -18,6 +21,7 @@ export function nativeScope(j) {
   const c = j.context(), metadata = c?.chatMetadata, chat = c?.chat, identity = j.identity?.();
   const {bookId, settings} = db, branch = activeBranchId(db);
   const disabled = j.isPluginDisabled?.();
+  const speaker = settings.activeSpeaker ?? c?.name2 ?? null;
   const mode = settings.deliveryMode, inject = settings.inject, world = settings.worldName;
   const messages = (chat ?? []).map(m => [m, m.swipe_id, m.mes]);
   const noteInput = queryNoteInput();
@@ -63,6 +67,7 @@ export function nativeScope(j) {
         db.settings === settings && tx.journalRefValid() && queryNoteInput() === noteInput &&
         runToken === j.runToken && nativeGeneration === j.nativeGeneration &&
         disabled === j.isPluginDisabled?.() && mode === db.settings.deliveryMode &&
+        speaker === (settings.activeSpeaker ?? now.name2 ?? null) &&
         inject === db.settings.inject && world === db.settings.worldName &&
         messages.length === (now.chat?.length ?? 0) &&
         messages.every(([m,id,text],i)=>now.chat[i] === m && id === m.swipe_id && text === m.mes);
@@ -370,6 +375,60 @@ export async function removeNote(j, tx = beginNative(j)) {
   j.assert();
   return writeNote(j,tx,null,true);
 }
+// The plan is the allow-list, including selected month/year archives. Never
+// append an unselected archive or replace rendered errata with raw text.
+export function buildWorldProjectionItems(db, plan) {
+  const speaker = db.settings?.activeSpeaker ?? plan?.scope?.activeSpeaker ?? plan?.activeSpeaker;
+  if (plan?.scope?.activeSpeaker && plan.scope.activeSpeaker !== speaker) return [];
+  const records = new Map((db.records ?? []).map(r => [r.id, r]));
+  const entries = new Map(records);
+  for (const list of [db.archives, db.events, db.anniversaries])
+    for (const entry of list ?? []) entries.set(entry.id, entry);
+  const items = new Map();
+  for (const seg of plan?.segments ?? []) {
+    const entry = entries.get(seg.id) ?? seg;
+    if (!seg.id || entry.valid === false || entry.retired || entry.displayOnly ||
+        (entry.branchId && entry.branchId !== activeBranchId(db)) ||
+        !canSpeakerKnow(entry, speaker) || !canSpeakerKnow(seg, speaker)) continue;
+    if (speaker && entry.sources?.some(source =>
+      !canSpeakerKnow(records.get(source?.id ?? source), speaker))) continue;
+    const body = String(seg.line ?? seg.text ?? seg.content ?? "").trim();
+    if (!body) continue;
+    const projKey = "item:" + Array.from(String(seg.id), c => c.codePointAt(0).toString(16)).join("-");
+    const content = [seg.date, body].filter(Boolean).join(" ");
+    const item = { projKey, content, keys: [...(seg.keys ?? [])], constant: true, label: entry.period ?? "" };
+    items.set(projKey, { ...item, tag: "[SJ:PROJ:" + projKey + "#" + hashProjContent(item) + "]" });
+  }
+  return [...items.values()];
+}
+
+export async function syncWorldProjectionDelta(
+  j,
+  worldName,
+  desiredProjItems,
+  tx = nativeScope(j),
+) {
+  tx.check();
+  if (tx.disabled) return { changed: false, stats: null };
+  j.assertWritable?.();
+  const book = await tx.wait(readWorld(j, worldName, tx));
+  tx.check();
+  const delta = planWorldInfoDelta(book.entries, desiredProjItems);
+  if (!delta.hasChanges) {
+    return { changed: false, stats: delta.stats };
+  }
+  const baseline = await tx.wait(fingerprint(JSON.stringify(book)));
+  const latest = await tx.wait(readWorld(j, worldName, tx));
+  tx.check();
+  if ((await tx.wait(fingerprint(JSON.stringify(latest)))) !== baseline) {
+    throw Error("世界书读取期间发生修改，取消本次同步");
+  }
+  const nextBook = { ...clone(book), entries: delta.nextEntries };
+  await tx.wait(j.context().saveWorldInfo(worldName, nextBook, true));
+  tx.check();
+  return { changed: true, stats: delta.stats };
+}
+
 export async function guardNote(j, tx) {
   if (!j.db) return;
   const s = j.db.settings;

@@ -79,7 +79,11 @@ export function createCrossTabCoordinator(options = {}) {
         ? globalThis.window
         : null;
   const locks =
-    "locks" in options ? options.locks : (win?.navigator?.locks ?? null);
+    "locks" in options
+      ? options.locks
+      : win?.isSecureContext !== false && typeof win?.navigator?.locks?.request === "function"
+        ? win.navigator.locks
+        : null;
   const storage =
     "storage" in options ? options.storage : safeGetStorage(win);
   const BroadcastChannelCtor =

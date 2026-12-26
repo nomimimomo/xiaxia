@@ -41,6 +41,7 @@ import * as M from "./model.js";
 import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
 import {propagateFloorCorrection} from "./correction.js";
+import {extractHostCharacters, syncEntityRegistry} from "./entity-registry.js";
 
 function idleTaskState() {
   return {
@@ -132,6 +133,7 @@ export class Journal {
     this.taskState = idleTaskState();
     this.remoteStale = false;
     this.remoteStaleInfo = null;
+    this.runtimeHostEntities = [];
     this._activeChatLockKey = null;
     this.tabCoord = options?.crossTab ?? createCrossTabCoordinator();
     this.tabCoord?.setOnRemoteStale?.((ev) => {
@@ -153,6 +155,25 @@ export class Journal {
     this.remoteStale = false;
     this.remoteStaleInfo = null;
     await this.load();
+  }
+
+  async reconcileOnResume() {
+    if (!this.hasChat || this.isReadOnly() || this.busy || this.isPluginDisabled()) return false;
+    const c = this.context();
+    if (!hasActiveChat(c) || this.identity(c) !== this.owner) return false;
+    const epoch = this.epoch;
+    const owner = this.owner;
+    const stored = await this.readServer(c).catch(() => null);
+    if (!stored || epoch !== this.epoch || this.identity() !== owner) return false;
+    const remoteRev = Number(stored.revision);
+    const localRev = Number(this.verifiedBaseline?.revision ?? this.loadedBaseline?.revision ?? this.db?.revision ?? 0);
+    if (Number.isFinite(remoteRev) && remoteRev > localRev) {
+      this.remoteStale = true;
+      this.remoteStaleInfo = { rev: remoteRev, source: "resume" };
+      this.onUpdate?.();
+      return true;
+    }
+    return false;
   }
 
   destroyCrossTab() {
@@ -739,6 +760,7 @@ export class Journal {
     }
     this.remoteStale = false;
     this.remoteStaleInfo = null;
+    this.runtimeHostEntities = [];
     this._activeChatLockKey = null;
     this.tabCoord?.setActiveChatKey?.(null);
     invalidateNative(this);
@@ -849,6 +871,7 @@ export class Journal {
       : undefined;
     if (epoch !== this.epoch || this.identity() !== this.owner) return;
     this._activeChatLockKey = nextChatKey;
+    this.runtimeHostEntities = extractHostCharacters(c);
     this.tabCoord?.setActiveChatKey?.(nextChatKey);
     if (loadedHash !== undefined) {
       this.tabCoord?.setLocalSha256?.(nextChatKey, loadedHash);
@@ -1858,6 +1881,13 @@ export class Journal {
           record,
         );
       }
+      if (!db.entityRegistry || typeof db.entityRegistry !== "object") {
+        db.entityRegistry = { items: [] };
+      }
+      syncEntityRegistry(db.entityRegistry, {
+        hostCharacters: this.runtimeHostEntities,
+        summary: record,
+      });
       draft.accepted = true;
     }, "采用批量重做草稿");
   }

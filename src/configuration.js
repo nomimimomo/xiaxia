@@ -1,4 +1,5 @@
 import * as M from "./model.js";
+import { rollbackMigrationSnapshot } from "./recovery-v2.js";
 import {
   presetEntries,
   loadPresetByName,
@@ -103,6 +104,24 @@ export function configuration(ui, p) {
     ui.run(() => j.setPluginEnabled(disableSwitch.checked));
   };
   p.append(powerSection);
+
+  if (j.db?.migrationRollback?.rawJson && !ui.isReadonly()) {
+    const rb = j.db.migrationRollback;
+    const strip = E("div", undefined, "sj-inline-strip");
+    strip.dataset.sjRollback = "true";
+    const ver = E("span", `v${rb.fromVersion} → v${rb.toVersion} 快照`, "sj-mono");
+    ver.dataset.sjRollbackVer = "true";
+    strip.append(ver);
+    const rbBtn = ui.button(strip, "回退旧版", async () => {
+      const restored = rollbackMigrationSnapshot(j.db);
+      j.db = restored;
+      await j.save();
+      ui.render();
+    });
+    rbBtn.className = "sj-btn-danger";
+    rbBtn.dataset.sjAct = "rollback-schema";
+    p.append(strip);
+  }
 
   const chat = disclosure(p, "当前聊天设置", false, "sj-chat-settings", "settings:chat");
   const protection = E("small", "", "sj-help");

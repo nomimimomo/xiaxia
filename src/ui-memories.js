@@ -3,6 +3,7 @@ import { formatDateLabel } from "./time.js";
 import { attachmentButton, refreshAnnotations } from "./ui-annotations.js";
 import { memoryRows, sortTimeline } from "./reading.js";
 import { captureAnchor, restoreAnchor } from "./reading-nav.js";
+import { clearArchiveDirtyAfterRebuild } from "./correction.js";
 import { bindLongPress } from "./ui-gestures.js";
 import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
 
@@ -252,8 +253,33 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
   const label = a.kind === "range"
     ? a.label || (a.rangeStart != null && a.rangeEnd != null ? `第 ${a.rangeStart}–${a.rangeEnd} 楼范围总结` : "范围总结")
     : formatDateLabel(a.period);
+  const head = E("div", undefined, "sj-section-head");
+  head.append(E("h3", label));
+  const isDirty =
+    (Array.isArray(a.dirtyFloors) && a.dirtyFloors.length > 0) ||
+    (Array.isArray(a.dirtyRecordIds) && a.dirtyRecordIds.length > 0);
+  const isLocked = Boolean(a.manual || a.protected || a.manualLock);
+  let compareBox = null;
+  if (isDirty) {
+    const syncBtn = E("button", "需同步", "sj-pill sj-pill--dirty");
+    syncBtn.type = "button";
+    syncBtn.dataset.sjSyncPeriod = a.period || a.id;
+    syncBtn.onclick = () => {
+      if (isLocked && compareBox) {
+        compareBox.hidden = !compareBox.hidden;
+        return;
+      }
+      ui.run(() =>
+        ui.j.change(
+          (db) => clearArchiveDirtyAfterRebuild(db, a.period || a.id),
+          "同步单期脏标记",
+        ),
+      );
+    };
+    head.append(syncBtn);
+  }
   card.append(
-    E("h3", label),
+    head,
     E(
       "small",
       a.valid
@@ -263,6 +289,42 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
         : "关联来源已变化 · 暂不参与上下文",
     ),
   );
+  if (isDirty && isLocked) {
+    compareBox = E("div", undefined, "sj-compare");
+    compareBox.dataset.sjLockConfirm = "true";
+    compareBox.hidden = true;
+    const lockedBox = E("div", String(a.text ?? ""), "sj-compare-box");
+    lockedBox.dataset.box = "locked";
+    const errataMap = ui.j.db?.errata && typeof ui.j.db.errata === "object" ? ui.j.db.errata : {};
+    const dFloors = new Set(a.dirtyFloors ?? []);
+    const dIds = new Set(a.dirtyRecordIds ?? []);
+    const errLines = Object.values(errataMap)
+      .filter((e) => e && ((e.recordId && dIds.has(e.recordId)) || (Number.isInteger(e.floor) && dFloors.has(e.floor))))
+      .map((e) => `#${e.floor ?? e.recordId}：${e.correctedSummary ?? ""}`);
+    const errataBox = E("div", errLines.join("\n") || "暂无勘误内容", "sj-compare-box");
+    errataBox.dataset.box = "errata";
+    const btnRow = E("div", undefined, "sj-row sj-row--end");
+    const keepBtn = E("button", "保留锁定", "sj-btn");
+    keepBtn.type = "button";
+    keepBtn.dataset.sjAct = "keep-locked";
+    keepBtn.onclick = () => { compareBox.hidden = true; };
+    const applyBtn = E("button", "写入勘误", "sj-btn sj-btn-accent");
+    applyBtn.type = "button";
+    applyBtn.dataset.sjAct = "apply-errata";
+    applyBtn.onclick = () => {
+      ui.run(() =>
+        ui.j.change(
+          (db) => clearArchiveDirtyAfterRebuild(db, a.period || a.id, {
+            text: [String(a.text ?? ""), ...errLines].filter(Boolean).join("\n"),
+          }),
+          "锁定总结写入勘误",
+        ),
+      );
+    };
+    btnRow.append(keepBtn, applyBtn);
+    compareBox.append(lockedBox, errataBox, btnRow);
+    card.append(compareBox);
+  }
   renderEditable(ui, card, a);
   ui.button(card, "查看关联原文", () => {
     const byId = new Map(ui.j.db.records.map(r => [r.id, r]));

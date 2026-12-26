@@ -7,7 +7,7 @@ import { Journal } from "./src/journal.js";
 import { JournalUI } from "./src/ui.js";
 import { APP_VERSION } from "./src/version.js";
 import { mountAnnotations, unmountAnnotations } from "./src/ui-annotations.js";
-import { activeBranchId } from "./src/model.js";
+import { activeBranchId, KEY } from "./src/model.js";
 
 export function subscribe(ctx, name, handler) {
   const type = ctx.eventTypes?.[name], bus = ctx.eventSource;
@@ -262,6 +262,7 @@ async function initialize() {
     normalGeneration = false;
     journal.generation = false;
     journal.generationStartedAt = 0;
+    try { getContext().setExtensionPrompt?.(KEY, "", 1, 0); } catch {}
     await journal.load();
     if (disposed || id !== loadId || journal.identity() !== journal.owner) return;
     ui.syncHost();
@@ -404,6 +405,17 @@ async function initialize() {
   });
 
 
+  function onVisibilityChange() {
+    if (document.visibilityState === "visible") {
+      journal.reconcileOnResume().catch(() => {});
+    }
+  }
+  function onPageShow(event) {
+    if (event.persisted) journal.reconcileOnResume().catch(() => {});
+  }
+  document.addEventListener?.("visibilitychange", onVisibilityChange);
+  globalThis.addEventListener?.("pageshow", onPageShow);
+
   function destroy() {
     if (disposed) return;
     disposed = true;
@@ -416,7 +428,10 @@ async function initialize() {
     document.querySelector("#sj-ext-menu-item")?.remove();
     ctx.unregisterMacro?.("story_memory");
     delete globalThis.storyJournalHandoff;
+    document.removeEventListener?.("visibilitychange", onVisibilityChange);
+    globalThis.removeEventListener?.("pageshow", onPageShow);
     globalThis.removeEventListener?.("pagehide", pageHide);
+    journal.destroyCrossTab?.();
     delete globalThis[instance];
   }
   function pageHide(event) {

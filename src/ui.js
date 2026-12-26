@@ -8,6 +8,7 @@ import { taskView } from "./task-view.js";
 import { configuration } from "./configuration.js";
 import { E, copyTextWithFallback, downloadJson, disclosure } from "./ui-dom.js";
 import { exportPrecheck, completeExport, importConflicts } from "./transfer.js";
+import { previewImportDiff, commitImportAtomic } from "./recovery-v2.js";
 import { renderShelf } from "./ui-shelf.js";
 import {
   renderMemories,
@@ -43,6 +44,8 @@ export class JournalUI {
     this.openTaskDetails = new Set();
     this.confirmDeleteKey = "";
     this.promptSaveStatus = "";
+    this.v2ImportPreview = null;
+    this.v2ImportDecisions = new Map();
     this.cleanSaveStatus = "";
     this.rangeStateKey = "";
     this.rangeStartInput = "";
@@ -521,6 +524,26 @@ export class JournalUI {
       if (!f) throw Error("请先选择要导入的 JSON 文件");
       if (f.size > 20_000_000) throw Error("文件超过 20MB");
       const pack = JSON.parse(await f.text());
+      const isV2Import =
+        Number(pack?.schemaVersion ?? 0) >= 2 ||
+        pack?.sourceFormat === "wi_projection" ||
+        (pack?.format !== "story-journal" && Array.isArray(pack?.summaries));
+      if (isV2Import) {
+        const preview = previewImportDiff(j.db, pack, j.context().chat ?? []);
+        if (preview.blocked) {
+          this.v2ImportPreview = null;
+          this.v2ImportDecisions = new Map();
+          this.exportStatusText = `高版本存档（v${preview.version}），已只读拦截，拒绝降级覆盖。`;
+          this.render();
+          return;
+        }
+        this.v2ImportPreview = preview;
+        this.v2ImportDecisions = new Map(
+          preview.items.map((item) => [item.key, item.defaultDecision]),
+        );
+        this.render();
+        return;
+      }
       const conflicts = importConflicts(j.db, pack);
       if (conflicts.length) {
         const cBox = E("section", undefined, "sj-conflict-list");
@@ -554,6 +577,140 @@ export class JournalUI {
       okBtn.className = "sj-btn-accent";
       p.append(d);
     });
+
+    if (this.v2ImportPreview) {
+      const preview = this.v2ImportPreview;
+      const addCount = preview.items.filter((x) => x.status === "add").length;
+      const conflictCount = preview.items.filter((x) => x.status === "conflict").length;
+      const missingCount = preview.items.filter((x) => x.sourceState === "source_missing").length;
+
+      const sheet = E("section", undefined, "sj-sheet");
+      sheet.dataset.sjView = "import-preview";
+      sheet.setAttribute("aria-label", "导入冲突");
+
+      const bar = E("div", undefined, "sj-bar");
+      bar.append(
+        E("span", "导入预览", "sj-title"),
+        E("span", `${addCount} 新增 · ${conflictCount} 冲突 · ${missingCount} 缺原文`, "sj-badge"),
+      );
+      const closeBtn = E("button", "×", "sj-icon-btn");
+      closeBtn.type = "button";
+      closeBtn.dataset.sjAct = "close";
+      bar.append(closeBtn);
+      sheet.append(bar);
+
+      const list = E("ul", undefined, "sj-diff-list");
+      list.dataset.sjList = "diffs";
+      for (const item of preview.items) {
+        const li = E("li", undefined, "sj-diff-card");
+        li.dataset.key = item.key;
+
+        const row = E("div", undefined, "sj-row");
+        const floor = item.incoming?.floor ?? item.local?.floor;
+        const dateLabel = item.incoming?.occurredDate ?? item.incoming?.toldDate ?? "";
+        const keyText = [floor != null ? `#${floor}` : item.key, dateLabel].filter(Boolean).join(" · ");
+        row.append(E("span", keyText, "sj-key"));
+        if (item.local?.locked || item.local?.protected) {
+          const lockedTag = E("span", "已锁", "sj-tag sj-tag--warn");
+          lockedTag.dataset.tag = "locked";
+          row.append(lockedTag);
+        }
+        if (item.sourceState === "source_missing") {
+          const missTag = E("span", "缺原文", "sj-tag sj-tag--muted");
+          missTag.dataset.tag = "source_missing";
+          row.append(missTag);
+        }
+        li.append(row);
+
+        if (item.fieldDiffs?.length) {
+          const diffBox = E("div", undefined, "sj-field-diff");
+          for (const d of item.fieldDiffs) {
+            diffBox.append(
+              E("span", String(d.local ?? ""), "sj-val sj-val--local"),
+              E("span", String(d.incoming ?? ""), "sj-val sj-val--import"),
+            );
+          }
+          li.append(diffBox);
+        }
+
+        const seg = E("div", undefined, "sj-seg");
+        seg.setAttribute("role", "radiogroup");
+        const currentDec = this.v2ImportDecisions.get(item.key) ?? item.defaultDecision;
+        for (const [dec, label] of [
+          ["keep_local", "保留本地"],
+          ["take_import", "采用导入"],
+          ["archive_history", "归入往期"],
+        ]) {
+          const b = E("button", label);
+          b.type = "button";
+          b.dataset.dec = dec;
+          b.setAttribute("aria-checked", String(currentDec === dec));
+          seg.append(b);
+        }
+        li.append(seg);
+        list.append(li);
+      }
+      sheet.append(list);
+
+      const foot = E("div", undefined, "sj-bar sj-bar--sticky");
+      const cancelBtn = E("button", "取消", "sj-btn");
+      cancelBtn.type = "button";
+      cancelBtn.dataset.sjAct = "cancel";
+      const commitBtn = E("button", "应用合并", "sj-btn sj-btn-accent");
+      commitBtn.type = "button";
+      commitBtn.dataset.sjAct = "commit";
+      foot.append(cancelBtn, commitBtn);
+      sheet.append(foot);
+
+      sheet.addEventListener("click", async (ev) => {
+        const segBtn = ev.target?.closest?.("[data-dec]");
+        if (segBtn) {
+          const card = segBtn.closest("[data-key]");
+          const key = card?.dataset?.key;
+          if (!key) return;
+          this.v2ImportDecisions.set(key, segBtn.dataset.dec);
+          for (const b of card.querySelectorAll?.("[data-dec]") ?? []) {
+            b.setAttribute("aria-checked", String(b === segBtn));
+          }
+          return;
+        }
+        if (ev.target?.closest?.('[data-sj-act="close"], [data-sj-act="cancel"]')) {
+          this.v2ImportPreview = null;
+          this.v2ImportDecisions = new Map();
+          this.render();
+          return;
+        }
+        if (ev.target?.closest?.('[data-sj-act="commit"]')) {
+          commitBtn.disabled = true;
+          const res = await commitImportAtomic({
+            diffPreview: preview,
+            decisionsMap: this.v2ImportDecisions,
+            hostIO: {
+              acquireLock: async () => ({ acquired: true, token: "ui" }),
+              releaseLock: async () => {},
+              getJournal: () => j.db,
+              setJournal: (next) => { j.db = next; },
+              saveChat: async () => { await j.save(); },
+              readBackVerify: async () => j.lastSave?.verified !== false,
+            },
+          });
+          commitBtn.disabled = false;
+          if (!res.ok) {
+            this.exportStatusText =
+              res.error === "STALE_PREVIEW"
+                ? "存档已变更，请重新预览"
+                : `已回滚（${res.error}）`;
+          } else {
+            this.v2ImportPreview = null;
+            this.v2ImportDecisions = new Map();
+            this.exportStatusText = `已应用 ${res.committedCount} 项合并`;
+          }
+          this.render();
+        }
+      });
+
+      p.append(sheet);
+    }
   }
 
   diagnostics(p) {

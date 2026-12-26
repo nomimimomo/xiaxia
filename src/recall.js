@@ -1,9 +1,11 @@
+import { getOrBuildDerived } from "./derived-cache.js";
+import { buildRecallIndex, queryRecallIndex } from "./recall-index.js";
 import { sha256Fallback } from "./crypto.js";
-import { normalizeText, canSpeakerKnow, canSpeakerKnowWithSources } from "./epistemic.js";
+import { normalizeText, canSpeakerKnowWithSources } from "./epistemic.js";
 
 const SINGLE_CJK_RE = /^[\u4e00-\u9fff]$/;
 const AMBIGUOUS_MARGIN = 0.25;
-const HIGH_DF_RATIO = 0.6;
+
 
 /**
  * 计算楼层轻量血缘指纹（只返回哈希，绝不缓存或输出原文）。
@@ -253,45 +255,6 @@ function collectRecallItems(db) {
   return items;
 }
 
-function buildEntityDocFreq(items) {
-  const freq = new Map();
-  const total = Math.max(1, items.length);
-  for (const item of items) {
-    for (const eid of item.entityIds) {
-      freq.set(eid, (freq.get(eid) ?? 0) + 1);
-    }
-  }
-  const df = new Map();
-  for (const [eid, count] of freq.entries()) {
-    df.set(eid, { count, ratio: count / total });
-  }
-  return df;
-}
-
-function scoreEntitiesWithIDF(item, queryEntities, docFreq, totalDocs) {
-  let score = 0;
-  let strongHit = false;
-  let weakHits = 0;
-  const itemSet = new Set(item.entityIds);
-
-  for (const [eid, info] of queryEntities.entries()) {
-    if (!itemSet.has(eid)) continue;
-    const entry = docFreq.get(eid) ?? { count: 1, ratio: 1 / Math.max(1, totalDocs) };
-    // 主角等高频实体（出现率 > 60%）压制权重为 0，不能单独触发召回
-    if (totalDocs >= 3 && entry.ratio > HIGH_DF_RATIO) continue;
-    const idf = Math.log(1 + (totalDocs + 1) / (entry.count + 1));
-    const normIdf = Math.min(1, idf / Math.max(0.8, Math.log(totalDocs + 2)));
-    score += normIdf * info.score;
-    if (entry.ratio <= 0.35 || info.entity?.strong !== false) {
-      strongHit = true;
-    } else {
-      weakHits++;
-    }
-  }
-  if (!strongHit && weakHits >= 2) strongHit = true;
-  return { entityScore: Math.min(1, score), strongHit };
-}
-
 function respectsEpistemicVisibility(item, activeSpeakers, recordsById, options = {}) {
   const target = item?.raw ?? item;
   if (Array.isArray(activeSpeakers) && activeSpeakers.length > 0) {
@@ -299,10 +262,7 @@ function respectsEpistemicVisibility(item, activeSpeakers, recordsById, options 
       canSpeakerKnowWithSources(target, who, recordsById, options),
     );
   }
-  if (options.failClosedOnMissingSpeaker === true) {
-    return canSpeakerKnowWithSources(target, null, recordsById, options);
-  }
-  return true;
+  return canSpeakerKnowWithSources(target, null, recordsById, options);
 }
 
 /**
@@ -335,53 +295,34 @@ export function recallNaturalMemories({
   const queryEntities = disambiguateEntities(recentText, registry, { context });
   if (queryEntities.size === 0) return [];
 
-  const items = Array.isArray(store.allRecallableItems)
-    ? store.allRecallableItems
-    : collectRecallItems(store);
-  if (!items.length) return [];
-
+  const index = getOrBuildDerived(store, null, previous => {
+    const items = Array.isArray(store.allRecallableItems)
+      ? store.allRecallableItems : collectRecallItems(store);
+    return buildRecallIndex(items, previous, store);
+  }, "recall");
   const recordsById = new Map();
-  for (const r of store?.records ?? []) {
-    if (r?.id) recordsById.set(r.id, r);
+  for (const r of store.records ?? []) {
+    if (r?.id && !r.displayOnly && r.valid !== false) recordsById.set(r.id, r);
   }
-  const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker) };
-
-  const docFreq = store.entityDocFreq instanceof Map
-    ? store.entityDocFreq
-    : buildEntityDocFreq(items);
+  const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker || context?.groupId) };
   const currentFloor = chat.length - 1;
   const delivered = alreadyDeliveredFloors instanceof Set
     ? alreadyDeliveredFloors
     : new Set(alreadyDeliveredFloors ?? []);
 
   const candidates = [];
-  for (const item of items) {
-    // 0. 拒绝仅展示条目进入自然回忆
-    if (item.raw?.displayOnly === true || item.displayOnly === true) continue;
-    // 1. 排除最近上下文窗口内的楼层
-    if (item.maxFloor >= 0 && item.maxFloor >= currentFloor - minActiveGap) continue;
-    // 2. 分支彻底隔离：校验楼层血缘指纹仍在当前 chat 中
-    if (!verifyBranchAncestry(item, chat)) continue;
-    // 3. 知情边界过滤（含归档来源继承）
-    if (!respectsEpistemicVisibility(item, activeSpeakers, recordsById, epOpts)) continue;
-    // 4. 跨层级常驻去重：已被清洁常驻月/年总结覆盖且无待决勘误的单楼跳过
-    if (item.tier === "floor" && delivered.has(item.floor) && !item.hasPendingErrata) continue;
-
-    // 5. IDF 加权实体匹配 + 重要度 + 温和对数衰减
-    const { entityScore, strongHit } = scoreEntitiesWithIDF(
-      item,
-      queryEntities,
-      docFreq,
-      items.length,
-    );
-    if (!strongHit) continue;
-
+  queryRecallIndex(index, queryEntities, (item, entityScore) => {
+    if (item.raw?.displayOnly || item.displayOnly || item.raw?.valid === false) return;
+    if (item.maxFloor >= 0 && item.maxFloor >= currentFloor - minActiveGap) return;
+    if (item.tier === "floor" && delivered.has(item.floor) && !item.hasPendingErrata) return;
+    if (!respectsEpistemicVisibility(item, activeSpeakers, recordsById, epOpts)) return;
+    if (!verifyBranchAncestry(item, chat)) return;
     const age = Math.max(1, currentFloor - Math.max(0, item.maxFloor));
     const decay = 1 / (1 + Math.log1p(age / 120));
     const importance = Number.isFinite(item.importance) ? item.importance : 0.5;
     const score = 0.6 * entityScore + 0.25 * importance + 0.15 * decay;
     if (score >= minScore) candidates.push({ item, score });
-  }
+  }, store.entityDocFreq instanceof Map ? store.entityDocFreq : null);
 
   // 6. 候选集内部跨层级贪心去重（overlap >= 0.5 跳过）
   candidates.sort((a, b) => b.score - a.score);

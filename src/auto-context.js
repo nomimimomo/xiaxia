@@ -79,6 +79,35 @@ export function planScope(j) {
   };
 }
 
+// Preserve the full source check at both asynchronous delivery boundaries.
+const sourceDigests = new WeakMap();
+function digestSources(seed, src) {
+  const old = sourceDigests.get(src);
+  if (old?.seed === seed && old.ids.length === src.length) {
+    let i = 0;
+    for (; i < src.length; i++) {
+      const s = src[i];
+      if (old.ids[i] !== s?.id || old.hashes[i] !== s?.hash ||
+          old.flags[i] !== (s ? ((s.index ?? i) << 1) | (s.system ? 1 : 0) : -1)) break;
+    }
+    if (i === src.length) return old.digest;
+  }
+  const ids = [], hashes = [], flags = new Int32Array(src.length);
+  let digest = fnvMixInt(seed, src.length);
+  for (let i = 0; i < src.length; i++) {
+    const s = src[i];
+    ids.push(s?.id);
+    hashes.push(s?.hash);
+    flags[i] = s ? ((s.index ?? i) << 1) | (s.system ? 1 : 0) : -1;
+    if (!s) continue;
+    digest = fnvMixStr(digest, s.id);
+    digest = fnvMixStr(digest, s.hash);
+    digest = fnvMixInt(digest, flags[i]);
+  }
+  sourceDigests.set(src, { seed, ids, hashes, flags, digest });
+  return digest;
+}
+
 export function planKey(j) {
   const { settings, records, archives, events, anniversaries } = j.db;
   const scope = planScope(j);
@@ -88,14 +117,7 @@ export function planKey(j) {
   h = digestCollection(h, events);
   h = digestCollection(h, anniversaries);
   const src = Array.isArray(j.src) ? j.src : [];
-  h = fnvMixInt(h, src.length);
-  for (let i = 0; i < src.length; i++) {
-    const s = src[i];
-    if (!s) continue;
-    h = fnvMixStr(h, s.id);
-    h = fnvMixStr(h, s.hash);
-    h = fnvMixInt(h, ((s.index ?? i) << 1) | (s.system ? 1 : 0));
-  }
+  h = digestSources(h, src);
   const digestHex = (h >>> 0).toString(16).padStart(8, "0");
   return `${JSON.stringify([scope, settings])}|${digestHex}|r${records?.length ?? 0}a${archives?.length ?? 0}e${events?.length ?? 0}n${anniversaries?.length ?? 0}s${src.length}`;
 }
@@ -144,7 +166,7 @@ export async function contextPlan(j, available = null) {
     },
   };
   const plan = await chooseLayers(
-    selected, j.src, (t) => c.getTokenCountAsync(t), available,
+    selected, j.src, (t) => c.getTokenCountAsync(t), available, j.db,
   );
   // 零浪费弹性自然回忆补充：兼容已有 entityRegistry 与内存只读合并的宿主角色/记录结构化实体
   let recalls = [];
@@ -177,7 +199,7 @@ export async function contextPlan(j, available = null) {
     }
     const recordsById = new Map();
     for (const rec of j.db.records ?? []) {
-      if (rec?.id) recordsById.set(rec.id, rec);
+      if (rec?.id && !rec.displayOnly && rec.valid !== false) recordsById.set(rec.id, rec);
     }
     const rawHits = recallNaturalMemories({
       db: j.db,

@@ -1,3 +1,5 @@
+import { getOrBuildDerived, invalidateDerivedCache } from "./derived-cache.js";
+import { buildTailWindowTurns } from "./tail-turns.js";
 import {
   detectStoryDate,
   extractRawMetadata,
@@ -1395,6 +1397,12 @@ export function slidingWindowState(db, src = []) {
 
 export function reconcile(db, src, { readOnly = false } = {}) {
   if (readOnly) db = clone(db);
+  invalidateDerivedCache(db);
+  selectionIndex(db, src);
+  return db;
+}
+
+function reconcileSources(db, src) {
   sanitizeMemories(db);
   repairTurnProvenance(db, src);
   const branchId = activeBranchId(db);
@@ -1451,7 +1459,7 @@ export function reconcile(db, src, { readOnly = false } = {}) {
     db.branchAlert = null;
     refreshBranchSignature(db, src);
   }
-  return db;
+  return { by, lines: new WeakMap() };
 }
 function bindRevisions(db) {
   const by = new Map(db.records.map(r => [r.id, r.revision]));
@@ -1559,8 +1567,12 @@ export function contextEligible(db, r, { allowRetired = false } = {}) {
     r.branchId === activeBranchId(db) && r.bookId === db.bookId &&
     r.sourceState === "complete" && !r.date?.anchorInvalid && (r.text?.trim() || (allowRetired && r.retired)));
 }
+function selectionIndex(db, src) {
+  return getOrBuildDerived(db, src, () => reconcileSources(db, src), "selection");
+}
+
 export function active(db, src) {
-  reconcile(db, src);
+  selectionIndex(db, src);
   return db.records.filter((r) => r.valid && !r.retired);
 }
 export function upsert(db, sOrTurn, text, extra = {}) {
@@ -2215,21 +2227,21 @@ export function health(db, src) {
 
 // Select representations as one coverage chain. Coverage is committed only after a
 // representation fits the budget, so a rejected year falls back to month/floor.
-export async function chooseLayers(db, src, count, available = null) {
+export async function chooseLayers(db, src, count, available = null, owner = db) {
   if (db.settings.pluginDisabled || db.settings.summaryMode === "disabled") {
     return { text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], emptyReason: "插件或上下文注入已停用" };
   }
-  const rs = active(db, src);
+  const { by: indices, lines } = selectionIndex(owner, src);
+  const rs = db.records.filter(r => r.valid && !r.retired);
   const rawWindow = Number(db?.settings?.window ?? 5);
   const windowSize = Number.isFinite(rawWindow) ? Math.max(0, Math.trunc(rawWindow)) : 5;
   const recent = new Set();
   if (windowSize > 0) {
-    const allTurns = buildRpTurns(db, src);
-    const tail = allTurns.slice(Math.max(0, allTurns.length - windowSize));
+    const tail = buildTailWindowTurns(db, src, windowSize);
     for (const t of tail) {
       for (const s of t.sources) recent.add(s.id);
     }
-    for (const s of allTurns.trailingUsers ?? []) recent.add(s.id);
+    for (const s of tail.trailingUsers ?? []) recent.add(s.id);
   }
 
   const {sortTimeline} = await import("./reading.js");
@@ -2237,7 +2249,7 @@ export async function chooseLayers(db, src, count, available = null) {
   const epOpts = { failClosedOnMissingSpeaker: Boolean(db.failClosedOnMissingSpeaker) };
   const checkSpeaker = Boolean(activeSpeaker || epOpts.failClosedOnMissingSpeaker);
   const excludedSet = new Set(db.settings.excludedSourceIds ?? []);
-  const indices = new Map(src.map(x => [x.id, x.index]));
+
   const eligibleIds = new Set();
   const records = new Map();
   const epistemicBlocked = [];
@@ -2257,7 +2269,7 @@ export async function chooseLayers(db, src, count, available = null) {
       eligibleIds.add(r.id);
     }
   }
-  const rsById = new Map(rs.map(r => [r.id, r]));
+  const rsById = db.events.length ? new Map(rs.map(r => [r.id, r])) : null;
   const eligible = rs.filter(r =>
     eligibleIds.has(r.id) ||
     (r.imported && !r.displayOnly && (!checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts))),
@@ -2368,6 +2380,23 @@ export async function chooseLayers(db, src, count, available = null) {
     const isArchive = archivesSet.has(r);
     const isEvent = eventsSet.has(r);
     const supplemental = (isArchive && standalone(r) && r.sources.some(x=>!eligibleIds.has(x.id))) || isEvent || r.reminder || r.imported;
+    // Replay only the cheap budget probe. Recheck permissions above and
+    // always ask the current tokenizer before skipping a candidate.
+    const probing = tokens > 0 && budgetLimit - tokens <= 64;
+    const cached = probing && lines.get(r);
+    const date = r.date?.conflict || r.date?.anchorInvalid ? "" : r.date?.value ?? r.period ?? "";
+    let probed = false;
+    if (cached && !supplemental && !isArchive && !r.sources && !covered.has(r.id) &&
+        cached.text === r.text && cached.date === date && cached.kind === r.epistemic?.factKind &&
+        cached.ep === !!r.epistemic && cached.source === r.sourceIds?.[0] && r.sourceIds.length === 1 &&
+        cached.floor === indices.get(cached.source)?.index) {
+      const est = await count(text + (date && !segDates.has(date) ? date + " " : "") + cached.line);
+      if (!Number.isFinite(est) || est > budgetLimit) {
+        omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
+        continue;
+      }
+      probed = true;
+    }
     const ids = r.sources?.map(x => typeof x === "string" ? x : x.id) ?? [r.id];
     if (!supplemental && ids.some(id => covered.has(id))) {
       omitted.push({id:r.id,reason:"已由上级归档覆盖"});
@@ -2375,14 +2404,13 @@ export async function chooseLayers(db, src, count, available = null) {
     }
     const refs = ids.map(id => records.get(id)).filter(Boolean);
     const sourceIds = supplemental ? [] : [...new Set(refs.flatMap(x => x.sourceIds))];
-    const floors = sourceIds.map(id => indices.get(id)).sort((a,b)=>a-b);
+    const floors = sourceIds.map(id => indices.get(id)?.index).sort((a,b)=>a-b);
     const ranges = [];
     for (const floor of floors) {
       if (ranges.at(-1)?.[1]+1 === floor) ranges.at(-1)[1] = floor;
       else ranges.push([floor,floor]);
     }
     const label = ranges.map(([a,b])=>a===b?a:a+"–"+b).join("、");
-    const date = r.date?.conflict || r.date?.anchorInvalid ? "" : r.date?.value ?? r.period ?? "";
     let body = stripThinkAndReasoning(r.text).trim();
     if (date && body.startsWith(date)) body = body.slice(date.length).trimStart();
     if (r.epistemic) {
@@ -2405,7 +2433,11 @@ export async function chooseLayers(db, src, count, available = null) {
     const segStart = segStartOf(segment);
     // Cheap additive token pre-check before rebuilding full rendered output when nearly full
     const minExtra = (date && !segDates.has(date) ? date + " " : "") + segment.line + "\n";
-    if (tokens > 0 && budgetLimit - tokens <= 64) {
+    if (probing && !probed) {
+      if (!isArchive && !supplemental && !r.sources && sourceIds.length === 1) {
+        lines.set(r, { text:r.text, date, kind:r.epistemic?.factKind, ep:!!r.epistemic,
+          source:sourceIds[0], floor:floors[0], line:segment.line + "\n" });
+      }
       const est = await count(text + minExtra);
       if (!Number.isFinite(est) || est > budgetLimit) {
         omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
@@ -2423,7 +2455,8 @@ export async function chooseLayers(db, src, count, available = null) {
           copy.splice(insertPos(copy, segment), 0, segment);
           return copy;
         })();
-    const output = render(next);
+    const output = !needFullResort && next[0] === segment && !date
+      ? segment.line + "\n" + text : render(next);
     const n = await count(output);
     if (!Number.isFinite(n) || n > budgetLimit) {
       if (!prevUntimed && segStart === null) untimedDates.delete(date);

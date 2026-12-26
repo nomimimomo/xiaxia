@@ -1,3 +1,28 @@
+import { classifyHiddenFloorOwner, classifyThirdPartyMounts } from "./third-party-probe.js";
+
+function ownershipCounts(host, stats) {
+  const floors = stats?.hiddenFloors ?? host?.hiddenFloors;
+  const mounts = classifyThirdPartyMounts(stats?.domDescriptors ?? host?.domDescriptors,
+    stats?.journalRect ?? host?.journalRect);
+  function count(owners) {
+    const totals = { storyJournal: 0, native: 0, external: 0, unspecified: 0 };
+    for (const owner of owners) {
+      if (owner === "story-journal") totals.storyJournal++;
+      else if (owner === "st-native") totals.native++;
+      else if (owner === "external-unspecified") totals.unspecified++;
+      else totals.external++;
+    }
+    return totals;
+  }
+  const hidden = count(Array.isArray(floors) ? floors.map(classifyHiddenFloorOwner) : []);
+  if (!Array.isArray(floors)) {
+    hidden.storyJournal = Number(stats?.hiddenAudit?.pluginHidden ?? 0);
+    hidden.unspecified = Number(stats?.hiddenAudit?.externalHidden ?? 0);
+  }
+  return { hidden, mounts: count(mounts.map(m => m.owner)),
+    overlaps: mounts.filter(m => m.overlaps).length };
+}
+
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{2,40}$/;
 
 // 输出前二次敏感扫描黑名单（不含任何真实本机路径字面量）
@@ -155,6 +180,7 @@ export function buildSanitizedDiagnosticReport(journal, hostMeta = {}, runtimeSt
         (s) => s?.epistemic?.legacyUnverifiedEpistemic === true,
       ).length,
     },
+    thirdParty: ownershipCounts(hostMeta, runtimeStats),
     hiddenAudit: {
       pluginHidden: Number(runtimeStats?.hiddenAudit?.pluginHidden ?? 0),
       externalHidden: Number(runtimeStats?.hiddenAudit?.externalHidden ?? 0),

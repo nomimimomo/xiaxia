@@ -1,3 +1,4 @@
+import { assessHostHydration, createChatSwitchGuard } from "./src/host-guards.js";
 import { summarizeCompleted } from "./src/automatic.js";
 import { filterWorldEntries } from "./src/native-delivery.js";
 import { guardNote, refreshAuthorsNote } from "./src/mirrors.js";
@@ -97,7 +98,11 @@ if (globalThis.SillyTavern && !globalThis[instance]) {
 
 async function initialize() {
   const getContext = () => SillyTavern.getContext();
-  const journal = new Journal(getContext);
+  let switching = false;
+  const journal = new Journal(() => {
+    const ctx = getContext();
+    return switching ? { ...ctx, readOnly: true } : ctx;
+  });
   const ui = new JournalUI(journal);
   journal.refreshAuthorsNote = tx => refreshAuthorsNote(journal, [
     new URL("../../floating-prompt/index.js", import.meta.url),
@@ -217,7 +222,7 @@ async function initialize() {
   };
   let scheduled = null;
   const sync = () => {
-    if (disposed) return;
+    if (disposed || switching) return;
     clearTimeout(scheduled);
     const epoch = journal.epoch;
     scheduled = setTimeout(async () => {
@@ -254,8 +259,27 @@ async function initialize() {
       }
     }, 300);
   };
-  listen("CHAT_CHANGED", async () => {
-    const id = ++loadId;
+  const switchGuard = createChatSwitchGuard({
+    getContext,
+    async onHydrated(ctx, _epoch, current) {
+      if (disposed || !current()) return;
+      await journal.load();
+      if (disposed || !current()) return;
+      const live = getContext();
+      if (!assessHostHydration(live, ctx.chatId).ready || journal.identity(live) !== journal.owner ||
+          live.chat !== ctx.chat || live.chatMetadata !== ctx.chatMetadata) return;
+      switching = false;
+      ui.syncHost();
+      if (ui.root.open) ui.render();
+    },
+  });
+  listen("CHAT_CHANGED", async chatId => {
+    ++loadId;
+    switching = true;
+    ++journal.epoch;
+    journal.hasChat = false;
+    journal.preview = null;
+    journal.registration = journal.verifiedKey = null;
     annotations.reset();
     clearTimeout(scheduled);
     completedIds.clear();
@@ -263,15 +287,7 @@ async function initialize() {
     journal.generation = false;
     journal.generationStartedAt = 0;
     try { getContext().setExtensionPrompt?.(KEY, "", 1, 0); } catch {}
-    await journal.load();
-    if (disposed || id !== loadId || journal.identity() !== journal.owner) return;
-    ui.syncHost();
-    if (hasActiveChat(getContext()) && !journal.isPluginDisabled()) {
-      await journal.inject();
-      if (disposed || id !== loadId) return;
-      sync();
-    }
-    if (ui.root.open) ui.render();
+    await switchGuard.switchChat(chatId);
   });
   for (const name of [
     "MESSAGE_SENT",

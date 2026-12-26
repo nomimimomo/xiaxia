@@ -1,9 +1,6 @@
 import { contextPlan, planKey } from "./auto-context.js";
 import { hasActiveChat } from "./host-bridge.js";
 import { KEY } from "./model.js";
-import { RuntimeIndexCache } from "./perf-guard.js";
-
-const handoffIndexCache = new RuntimeIndexCache(2);
 
 export async function handoff(j, chat, contextSize, type) {
   const c = j.context(), s = j.db?.settings;
@@ -22,8 +19,6 @@ export async function handoff(j, chat, contextSize, type) {
   try {
     await j.refresh();
     const key = planKey(j);
-    // Warm read-only derived cache without touching chat_metadata or saveChat
-    handoffIndexCache.getOrBuild(j.owner || j.db?.bookId || "default", j.db);
     // Delivery is independent of which sources the host kept in its request
     // copies. Do not mutate messages or require the optional symbols.ignore API.
     const plan = await contextPlan(j);
@@ -34,8 +29,9 @@ export async function handoff(j, chat, contextSize, type) {
     );
     if (epoch !== j.epoch || j.identity() !== j.owner || key !== planKey(j)) return;
     plan.registered = result !== false && plan.channel === "extensionPrompt" && !!plan.text;
+    const covered = new Set(plan.coveredSourceIds);
     plan.gapSourceIds = j.src.filter(x=>x.system && x.owned &&
-      (!plan.registered || !plan.coveredSourceIds.includes(x.id))).map(x=>x.id);
+      (!plan.registered || !covered.has(x.id))).map(x=>x.id);
     j.registration = {key,plan};
     const elapsedMs = (typeof performance?.now === "function" ? performance.now() : Date.now()) - t0;
     j.preview = {

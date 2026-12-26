@@ -1,4 +1,6 @@
 import * as M from "./model.js";
+import { freezePrequelRecord } from "./prequel.js";
+import { aggregateEntityStatus } from "./entity-status.js";
 import { formatDateLabel, validDate } from "./time.js";
 import { cleanPreviewSnippet } from "./new-date.js";
 import { searchMemories, timelineItems } from "./reading.js";
@@ -140,6 +142,7 @@ export function renderHandbook(ui, parent) {
     }
   }
   parent.append(searchBox);
+  renderEntityStatus(ui, searchBox);
 
   // 3. 重要日期（含倒计时、增删改与线索确认）
   const datesBox = E("section");
@@ -231,6 +234,57 @@ export function renderHandbook(ui, parent) {
   } else {
     growthSection.append(E("p", "暂无人物记录", "sj-help"));
   }
+}
+
+function renderEntityStatus(ui, parent) {
+  const panel = disclosure(parent, "实体近况", false, "sj-entities", "entities");
+  const tabs = E("div", undefined, "sj-entity-tabs");
+  const list = E("div", undefined, "sj-entity-list");
+  panel.append(tabs, list);
+  const categories = [["people", "人物"], ["locations", "地点"], ["items", "物品"]];
+  function chip(node, source) {
+    if (!source) return;
+    const parts = ["前传", source.title, source.floor == null ? null : "第 " + source.floor + " 楼"];
+    node.append(E("span", parts.filter(Boolean).join(" · "), "sj-prequel-chip"));
+  }
+  function show(key) {
+    ui.entityTab = key;
+    const { db } = ui.j;
+    const context = ui.j.context();
+    const group = Boolean(context.groupId || db.settings?.groupId);
+    const past = (db.prequelRecords ?? []).map(r => freezePrequelRecord(r));
+    const tables = aggregateEntityStatus(db.records, past, {
+      activeSpeaker: db.settings?.activeSpeaker ?? context.activeSpeaker ?? (group ? null : context.name2),
+      isGroupChat: group,
+    });
+    for (const button of tabs.children)
+      button.setAttribute("aria-pressed", String(button.dataset.key === key));
+    list.replaceChildren();
+    for (const row of tables[key]) {
+      const card = E("div", undefined, "sj-entity-row");
+      card.append(E("strong", row.name));
+      chip(card, row.prequel);
+      const detail = [row.lastFloor == null ? null : "第 " + row.lastFloor + " 楼",
+        row.lastDate, row.lastLocation, ...row.relatedItems].filter(Boolean);
+      if (detail.length) card.append(E("small", detail.join(" · ")));
+      for (const entry of row.pendingFollowUps) {
+        card.append(E("small", entry.text ? "待跟进 · " + entry.text : "待跟进"));
+        chip(card, entry.prequel);
+      }
+      list.append(card);
+    }
+  }
+  for (const [key, title] of categories) {
+    const button = E("button", title);
+    button.type = "button";
+    button.dataset.key = key;
+    button.onclick = () => show(key);
+    tabs.append(button);
+  }
+  panel.ontoggle = () => {
+    if (panel.open) show(ui.entityTab ?? "people");
+    else list.replaceChildren();
+  };
 }
 
 function renderImportantDateManager(ui, parent) {

@@ -407,7 +407,16 @@ export async function syncWorldProjectionDelta(
   worldName,
   desiredProjItems,
   tx = nativeScope(j),
+  hostHooks = {},
 ) {
+  const focused = () => hostHooks.isEditorFocusedOnWorld?.(worldName);
+  function defer() {
+    const queue = hostHooks.deferQueue;
+    if (typeof queue === "function") queue(worldName);
+    else if (queue?.add) queue.add(worldName);
+    else queue?.push?.(worldName);
+    return { changed: false, status: "deferred_editor_focused" };
+  }
   tx.check();
   if (tx.disabled) return { changed: false, stats: null };
   j.assertWritable?.();
@@ -417,15 +426,50 @@ export async function syncWorldProjectionDelta(
   if (!delta.hasChanges) {
     return { changed: false, stats: delta.stats };
   }
+  if (focused()) return defer();
   const baseline = await tx.wait(fingerprint(JSON.stringify(book)));
   const latest = await tx.wait(readWorld(j, worldName, tx));
   tx.check();
   if ((await tx.wait(fingerprint(JSON.stringify(latest)))) !== baseline) {
     throw Error("世界书读取期间发生修改，取消本次同步");
   }
-  const nextBook = { ...clone(book), entries: delta.nextEntries };
+  tx.check();
+  if (focused()) return defer();
+  // Preserve host references for untouched entries, isolate all changed payloads.
+  const nextBook = structuredClone({ ...book, entries: {} });
+  nextBook.entries = { ...delta.nextEntries };
+  const hashes = new Map();
+  const digest = entry => hashProjContent({ keys: entry.key, content: entry.content });
+  for (const uid of new Set([...Object.keys(book.entries), ...Object.keys(delta.nextEntries)])) {
+    const next = delta.nextEntries[uid];
+    if (next === book.entries[uid]) continue;
+    if (next) nextBook.entries[uid] = structuredClone(next);
+    hashes.set(uid, next ? digest(next) : null);
+  }
   await tx.wait(j.context().saveWorldInfo(worldName, nextBook, true));
   tx.check();
+  const saved = await tx.wait(readWorld(j, worldName, tx));
+  tx.check();
+  const host = j.context();
+  const views = [saved];
+  const cached = host.worldInfoCache?.get?.(worldName) ?? host.worldInfoCache?.[worldName];
+  if (cached !== undefined) views.push(cached);
+  if (typeof host.loadWorldInfo === "function") {
+    views.push(await tx.wait(host.loadWorldInfo(worldName)));
+    tx.check();
+  }
+  for (const view of views) {
+    for (const [key, expected] of hashes) {
+      const entry = view?.entries?.[key];
+      if (!view?.entries || (expected === null ? entry !== undefined :
+          !entry || String(entry.uid) !== key || digest(entry) !== expected))
+        return { changed: false, status: "cache_verify_mismatch", uid: Number(key) };
+    }
+  }
+  if (hostHooks.isEditorShowingWorld?.(worldName) && !focused() && hostHooks.reloadEditor) {
+    await tx.wait(Promise.resolve(hostHooks.reloadEditor(worldName)));
+    tx.check();
+  }
   return { changed: true, stats: delta.stats };
 }
 

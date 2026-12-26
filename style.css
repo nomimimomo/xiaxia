@@ -1559,3 +1559,38 @@
 }
 
 
+
+#sj-journal .sj-entity-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sj-sp-1);
+}
+#sj-journal .sj-entity-tabs button {
+  min-width: 0;
+  padding: var(--sj-sp-1);
+  white-space: nowrap;
+}
+#sj-journal .sj-entity-tabs [aria-pressed="true"] {
+  color: var(--sj-accent);
+  border-color: currentColor;
+  background: var(--sj-accent-soft);
+}
+#sj-journal .sj-entity-list,
+#sj-journal .sj-entity-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sj-sp-1);
+  overflow-wrap: anywhere;
+}
+#sj-journal .sj-entity-row {
+  padding-block: var(--sj-sp-2);
+  border-bottom: 1px solid var(--sj-line);
+}
+#sj-journal .sj-prequel-chip {
+  justify-self: start;
+  max-width: 100%;
+  padding: var(--sj-sp-1) var(--sj-sp-2);
+  border-radius: var(--sj-sp-2);
+  background: var(--sj-accent-soft);
+  color: var(--sj-ink);
+}

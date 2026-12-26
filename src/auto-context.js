@@ -1,4 +1,6 @@
 import { chooseLayers, defaults, KEY, activeBranchId } from "./model.js";
+import { canSpeakerKnow, estimateTokensConservative } from "./entity-registry.js";
+import { recallNaturalMemories } from "./recall.js";
 
 
 export function planScope(j) {
@@ -54,6 +56,46 @@ export async function contextPlan(j, available = null) {
   const plan = await chooseLayers(
     selected, j.src, (t) => c.getTokenCountAsync(t), available,
   );
+  // 零浪费弹性自然回忆补充：仅当存在 entityRegistry 且有预算时启用，0 命中时原文本零改动
+  let recalls = [];
+  let recallTokens = 0;
+  let finalText = plan.text;
+  let finalTokens = plan.tokens;
+  const registryItems = j.db.entityRegistry?.items;
+  if (Array.isArray(registryItems) && registryItems.length > 0 && allowance > 0 && s.inject) {
+    const deliveredFloors = new Set();
+    for (const seg of plan.segments ?? []) {
+      for (const [a, b] of seg.ranges ?? []) {
+        for (let f = a; f <= b; f++) deliveredFloors.add(f);
+      }
+    }
+    const activeSpeaker = c.name2 ?? null;
+    const rawHits = recallNaturalMemories({
+      db: j.db,
+      chat: Array.isArray(c.chat) ? c.chat : [],
+      alreadyDeliveredFloors: deliveredFloors,
+      maxResults: 3,
+      activeSpeakers: activeSpeaker ? [activeSpeaker] : null,
+      entityRegistry: registryItems,
+    }).filter((hit) => canSpeakerKnow(hit.item?.raw ?? hit.item, activeSpeaker));
+    const recallCap = Math.floor(allowance * 0.25);
+    const chosenLines = [];
+    for (const hit of rawHits) {
+      const line = String(hit.item?.text ?? "").trim();
+      if (!line) continue;
+      const cost = estimateTokensConservative(line);
+      if (recallTokens + cost > recallCap) continue;
+      if (finalTokens + recallTokens + cost + (chosenLines.length === 0 ? 18 : 0) > allowance) continue;
+      recalls.push(hit.item);
+      chosenLines.push(line);
+      recallTokens += cost;
+    }
+    if (chosenLines.length > 0) {
+      const block = `<recalled_memories>\n${chosenLines.join("\n")}\n</recalled_memories>`;
+      finalText = finalText ? `${finalText}\n${block}` : block;
+      finalTokens += recallTokens + 18;
+    }
+  }
   const covered = new Set(plan.sourceIds);
   const reasons = new Set(plan.omitted.map(x=>x.reason));
   if (!s.inject) reasons.add("注入关闭");
@@ -61,7 +103,7 @@ export async function contextPlan(j, available = null) {
   if (j.db.records.some(r=>r.displayOnly)) reasons.add("仅展示摘要不替代原文");
   if (j.db.records.some(r=>r.sourceState !== "complete")) reasons.add("来源未核实");
   return {
-    ...status,...plan, ...placement,selected:!!plan.text,
+    ...status,...plan, text: finalText, tokens: finalTokens, recalls, recallTokens, ...placement,selected:!!finalText,
     coveredSourceIds:plan.sourceIds,
     uncoveredSourceIds:all.filter(id=>!covered.has(id)),
     reasons:[...reasons],

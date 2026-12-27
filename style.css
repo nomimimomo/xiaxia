@@ -1594,3 +1594,26 @@
   background: var(--sj-accent-soft);
   color: var(--sj-ink);
 }
+
+#sj-journal .sj-prequel .sj-pq-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sj-sp-1);
+  margin-block: var(--sj-sp-2);
+  min-width: 0;
+}
+#sj-journal .sj-pq-row > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+#sj-journal .sj-pq-row > :is(select, span) {
+  flex: 1 1 35%;
+}
+#sj-journal .sj-pq-missing {
+  color: var(--SmartThemeBodyColor);
+  border: 1px solid var(--SmartThemeBorderColor);
+  border-radius: var(--sj-sp-1);
+  padding-inline: var(--sj-sp-1);
+}

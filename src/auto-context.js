@@ -1,3 +1,4 @@
+import { buildPrequelPromptSection, prequelWarmup } from "./context-prequel.js";
 import { chooseLayers, defaults, KEY, activeBranchId } from "./model.js";
 import { estimateTokensConservative } from "./entity-registry.js";
 import { canSpeakerKnowWithSources } from "./epistemic.js";
@@ -66,7 +67,8 @@ export function planScope(j) {
   const c = j.context?.();
   const s = j.db?.settings;
   const activeSpeaker = s?.activeSpeaker ?? c?.name2 ?? null;
-  const isGroupChat = Boolean(c?.groupId || s?.groupId);
+  // Group IDs can be numeric zero. Keep the cache scope and all selection paths aligned.
+  const isGroupChat = [c?.groupId, s?.groupId].some(id => id === 0 || Boolean(id));
   return {
     owner: j.owner,
     epoch: j.epoch,
@@ -132,14 +134,20 @@ export async function contextPlan(j, available = null) {
   };
 
   const scope = planScope(j);
-  const all = j.src.filter(x=>!x.isTrueSystem).map(x=>x.id);
   const status = {scope,registered:false,sent:null,selected:false,segments:[],
-    coveredSourceIds:[],uncoveredSourceIds:all,reasons:[]};
-  if (j.isPluginDisabled?.()) return {
-    ...status,reasons:["插件已停用"],
-    text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], capacity: null,
-    emptyReason: s.inject ? "插件已停用" : "注入关闭", ...placement,
-  };
+    coveredSourceIds:[],uncoveredSourceIds:[],reasons:[]};
+  if (j.isPluginDisabled?.()) {
+    const all = [];
+    for (let i = 0; i < j.src.length; i++) {
+      const x = j.src[i];
+      if (!x.isTrueSystem) all.push(x.id);
+    }
+    return {
+      ...status,uncoveredSourceIds:all,reasons:["插件已停用"],
+      text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], capacity: null,
+      emptyReason: s.inject ? "插件已停用" : "注入关闭", ...placement,
+    };
+  }
   const c = j.context(), max = Number(c.maxContext);
   const configured = Number(s.budget);
   const budget = Number.isFinite(configured) && configured >= 0
@@ -147,8 +155,8 @@ export async function contextPlan(j, available = null) {
   // The host owns its preset/output budget. Never subtract estimates from the
   // user's memory allocation; only a known, smaller context limit can cap it.
   const allowance = Number.isFinite(max) && max > 0 ? Math.min(budget, max) : budget;
-  const activeSpeaker = s.activeSpeaker ?? c.name2 ?? null;
-  const isGroupChat = Boolean(c.groupId || s.groupId);
+  const { activeSpeaker, isGroupChat } = scope;
+  const warming = s.inject && allowance > 0 ? prequelWarmup.warmup(j) : null;
   const selected = {
     ...j.db,
     activeSpeaker,
@@ -239,18 +247,43 @@ export async function contextPlan(j, available = null) {
       recallTokens = Math.max(0, measuredTotal - plan.tokens);
     }
   }
+  const past = warming && await warming;
+  if (past?.length) {
+    const chosen = new Set(plan.chosen);
+    const currentLayers = [j.db.records, j.db.archives, j.db.events]
+      .flatMap(rows => (rows ?? []).filter(r => r.factHash && chosen.has(r.id)));
+    const section = await buildPrequelPromptSection({
+      prequelRecords: past, allowance, activeSpeaker, isGroupChat,
+      currentText: finalText, currentTokens: finalTokens, currentLayers,
+      getTokenCountAsync: t => c.getTokenCountAsync(t),
+    });
+    if (section) {
+      const joined = finalText ? finalText + "\n" + section : section;
+      const total = await c.getTokenCountAsync(joined);
+      if (prequelWarmup.isCurrent(j, past) && JSON.stringify(scope) === JSON.stringify(planScope(j)) &&
+          Number.isFinite(total) && total >= 0 && total <= allowance) {
+        finalText = joined;
+        finalTokens = total;
+      }
+    }
+  }
   const covered = new Set(plan.sourceIds);
+  const uncoveredSourceIds = [];
+  for (let i = 0; i < j.src.length; i++) {
+    const x = j.src[i];
+    if (!x.isTrueSystem && !covered.has(x.id)) uncoveredSourceIds.push(x.id);
+  }
   const reasons = new Set(plan.omitted.map(x=>x.reason));
   if (!s.inject) reasons.add("注入关闭");
-  if (plan.emptyReason) reasons.add(plan.emptyReason);
+  if (!finalText && plan.emptyReason) reasons.add(plan.emptyReason);
   if (j.db.records.some(r=>r.displayOnly)) reasons.add("仅展示摘要不替代原文");
   if (j.db.records.some(r=>r.sourceState !== "complete")) reasons.add("来源未核实");
   return {
     ...status,...plan, text: finalText, tokens: finalTokens, recalls, recallTokens, ...placement,selected:!!finalText,
     coveredSourceIds:plan.sourceIds,
-    uncoveredSourceIds:all.filter(id=>!covered.has(id)),
+    uncoveredSourceIds,
     reasons:[...reasons],
-    emptyReason: plan.text ? "" : allowance === 0
+    emptyReason: finalText ? "" : allowance === 0
       ? "记忆预算设为 0，请在设置中增加预算" : plan.emptyReason || "没有可用的记忆文本",
     capacity: {
       contextLimit: Number.isFinite(max) && max > 0 ? max : null,

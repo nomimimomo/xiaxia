@@ -45,6 +45,8 @@ import { applyPromiseResolution } from "./pov-promises.js";
 import {propagateFloorCorrection} from "./correction.js";
 import {extractHostCharacters, syncEntityRegistry} from "./entity-registry.js";
 import {commitImportAtomic} from "./recovery-v2.js";
+import { HealthUndoStack, applySafeHealthRepairs, readPrequelHealthStatus, runJournalHealthCheck } from "./health-check.js";
+const healthOnly = Symbol("healthOnly");
 import {BoundedUndoStack} from "./undo-stack.js";
 
 function idleTaskState() {
@@ -218,6 +220,7 @@ export class Journal {
     this.remoteStaleInfo = null;
     this.runtimeHostEntities = [];
     this._activeChatLockKey = null;
+    this.healthUndo = new HealthUndoStack();
     this.undoStack = new BoundedUndoStack();
     this.tabCoord = options?.crossTab ?? createCrossTabCoordinator();
     this.tabCoord?.setOnRemoteStale?.((ev) => {
@@ -958,6 +961,7 @@ export class Journal {
     this.remoteStale = false;
     this.remoteStaleInfo = null;
     this.runtimeHostEntities = [];
+    this.healthUndo.clear();
     this.undoStack?.clear?.();
     this._activeChatLockKey = null;
     this.tabCoord?.setActiveChatKey?.(null);
@@ -1159,7 +1163,7 @@ export class Journal {
     return meta?.[M.KEY];
   }
 
-  async save(native = null, {inspect, [importLock]: held} = {}) {
+  async save(native = null, {inspect, [importLock]: held, [healthOnly]: health} = {}) {
     const checkRemoteStale = () => {
       if (this.remoteStale) {
         const err = Error("当前聊天已在其他页签更新，请先重载后再保存");
@@ -1181,8 +1185,10 @@ export class Journal {
       const commit = async () => {
         checkRemoteStale();
         guard();
-        M.sanitizeMemories(this.db);
-        pruneTasks(this.db);
+        if (!health) {
+          M.sanitizeMemories(this.db);
+          pruneTasks(this.db);
+        }
         const result = await commitJournal(this,native,guard,inspect);
         if (result?.verified && chatKey) {
           const hash =
@@ -1224,6 +1230,46 @@ export class Journal {
     return queued;
   }
 
+  async inspectHealth() {
+    const {db,epoch} = this, revision = db.revision;
+    const status = this.prequelStatusMap ?? await readPrequelHealthStatus(db);
+    if (this.db !== db || this.epoch !== epoch || db.revision !== revision) throw Error("存档已变化，请重新体检");
+    return {issues:this.runHealthCheck(status),
+      unchecked:status instanceof Map && [...status.values()].includes("unchecked")};
+  }
+
+  runHealthCheck(status = this.prequelStatusMap) {
+    return runJournalHealthCheck(this.db, this.src.length, status);
+  }
+
+  repairHealthIssues(issues) {
+    return this.commitHealthChange(stack => applySafeHealthRepairs(this.db, this.src.length, issues, stack), "修复存档");
+  }
+
+  undoHealthRepair() {
+    return this.commitHealthChange(stack => stack.popAndApplyInverse(this.db), "撤销存档修复");
+  }
+
+  async commitHealthChange(plan, reason) {
+    if (this.healthPending) throw Error("正在保存修复");
+    this.assertWritable();
+    const stack = new HealthUndoStack();
+    stack.frames = this.healthUndo.frames.map(frame => ({...frame}));
+    const result = plan(stack);
+    if (result.ok === false) throw Error("没有可撤销的修复或存档已变化");
+    if (result.changed === false) return false;
+    this.healthPending = true;
+    try {
+      await this.change(db => {
+        for (const key of Object.keys(db)) if (!Object.hasOwn(result.nextDb,key)) delete db[key];
+        Object.assign(db,result.nextDb);
+      }, reason, { [healthOnly]: true, committed: () => { this.healthUndo = stack; } });
+      return true;
+    } finally {
+      this.healthPending = false;
+    }
+  }
+
   async change(fn, reason = "编辑", memory = null) {
     this.assertWritable();
     if (this.busy) throw Error("任务正在运行，请先停止并等待当前请求结束");
@@ -1234,6 +1280,14 @@ export class Journal {
       await fn(this.db);
       if (memory?.skip) return;
       if (epoch !== this.epoch || this.identity() !== this.owner) throw Error("设置保存期间聊天已切换");
+      if (memory?.[healthOnly]) {
+        // Metadata only. No reconciliation, visibility edits or generation.
+        await this.save(null, { [healthOnly]:true });
+        committed = true;
+        memory.committed();
+        this.preview = this.registration = null;
+        return;
+      }
       M.log(this.db, "操作", reason);
       const patch = memory?.kind && memoryPatch(before, this.db, memory.kind, memory.entryId);
       if (!memory) recordUndo(this.db, before, reason);

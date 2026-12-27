@@ -9,6 +9,7 @@ import { configuration } from "./configuration.js";
 import { E, copyTextWithFallback, downloadJson, disclosure } from "./ui-dom.js";
 import { exportPrecheck, completeExport, importConflicts } from "./transfer.js";
 import { previewImportDiff } from "./recovery-v2.js";
+import { collectThirdPartyDomDescriptors, assertNoSensitiveLeak } from "./dom-probe-adapter.js";
 import { buildSanitizedDiagnosticReport } from "./diagnostics-export.js";
 import { renderShelf } from "./ui-shelf.js";
 import {
@@ -734,6 +735,8 @@ export class JournalUI {
         visibleFloors: ownRows.filter((x) => x.owner === "visible").length,
       };
       const persistedBytes = new TextEncoder().encode(JSON.stringify(this.j.db ?? {})).byteLength;
+      const domDescriptors = collectThirdPartyDomDescriptors(globalThis.document, globalThis.window)
+        .map(row => ({ ...row, id: row.idSignature ?? row.classSignatures[0] }));
       const res = buildSanitizedDiagnosticReport(
         this.j.db,
         {
@@ -746,6 +749,8 @@ export class JournalUI {
           entityNames: (this.j.db?.entityRegistry?.items ?? []).map((e) => e?.name).filter(Boolean),
         },
         {
+          domDescriptors,
+          journalRect: p.closest?.("dialog, .sj-panel")?.getBoundingClientRect?.() ?? p.getBoundingClientRect?.(),
           persistedBytes,
           hiddenAudit,
           recentHandoffMs: this.j.preview?.elapsedMs != null ? [this.j.preview.elapsedMs] : [],
@@ -753,6 +758,7 @@ export class JournalUI {
         },
       );
       if (!res.ok) throw Error(`诊断报告已阻断（${res.blockedReason}）`);
+      if (!assertNoSensitiveLeak(res.json)) throw Error("诊断报告未通过敏感信息检查");
       try {
         await this.copyText(res.json, p);
       } catch {

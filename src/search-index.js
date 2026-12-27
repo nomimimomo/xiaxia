@@ -1,0 +1,167 @@
+import { canSpeakerKnowWithSources, cleanPlaceholder, isIsoDate } from "./epistemic.js";
+import { claimKind } from "./prequel.js";
+
+const words = input => [...new Set((Array.isArray(input) ? input : [input])
+  .flatMap(s => String(s ?? "").toLowerCase().split(/\s+/)).filter(Boolean))];
+
+export function tokenizeForSearch(input) {
+  const tokens = new Set();
+  for (const run of String(input).toLowerCase().match(/[a-z0-9]+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? []) {
+    if (/^[a-z0-9]/.test(run)) tokens.add(run);
+    else {
+      const chars = Array.from(run);
+      for (let i = 1; i < chars.length; i++) tokens.add(chars[i-1] + chars[i]);
+    }
+  }
+  return [...tokens];
+}
+
+// Half-open UTF-16 offsets in the original text, including after emoji.
+export function computeHighlightRanges(text, query) {
+  const ranges = [];
+  for (const word of words(query)) {
+    const literal = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    for (const m of String(text ?? "").matchAll(new RegExp(literal, "giu")))
+      ranges.push([m.index, m.index + m[0].length]);
+  }
+  const merged = [];
+  for (const pair of ranges.sort((a,b) => a[0]-b[0])) {
+    const last = merged.at(-1);
+    if (last && last[1] > pair[0]) last[1] = Math.max(last[1], pair[1]);
+    else merged.push(pair);
+  }
+  return merged;
+}
+
+function month(date) {
+  const s = String(date ?? "");
+  if (/^[1-9]\d{3}(0[1-9]|1[0-2])$/.test(s)) return Number(s);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(s) && !isIsoDate(s)) return 0;
+  return Number(s.slice(0,4) + s.slice(5,7));
+}
+
+// Short ASCII shingles retain substring semantics without scanning the vocabulary.
+function indexTokens(text) {
+  const keys = new Set();
+  for (const token of tokenizeForSearch(text)) {
+    if (!/^[a-z0-9]/.test(token)) keys.add(token);
+    else for (let i = 0; i < token.length; i++)
+      for (let n = 1; n <= 3 && i+n <= token.length; n++) keys.add(token.slice(i,i+n));
+  }
+  for (const pair of text.match(/\p{Script=Han}[a-z0-9]/gu) ?? []) keys.add(pair);
+  return keys;
+}
+
+export function buildReadingSearchIndex(db, sort = rows => rows) {
+  const records = (db.records ?? db.entries ?? []).filter(r => r.valid !== false && !r.retired);
+  const recordsById = new Map(records.map(r => [r.id,r]));
+  const events = new Map();
+  for (const e of db.events ?? []) if (e.valid) {
+    for (const ref of e.sources ?? []) {
+      const id = ref.id ?? ref;
+      if (!events.has(id)) events.set(id, []);
+      events.get(id).push({ item:e, text:[e.title,e.text,e.keywords].join(" ").toLowerCase() });
+    }
+  }
+  const rows = sort([...records, ...(db.archives ?? []).filter(a => a.valid !== false)].map((r,i) => {
+    const archive = i >= records.length;
+    const date = archive ? r.period : r.date?.conflict || r.date?.anchorInvalid ? "" :
+      r.date?.value ?? r.occurredDate ?? r.epistemic?.occurredDate ?? (typeof r.date === "string" ? r.date : "");
+    return {kind:archive ? "archive" : "record", value:r, index:archive ? -1 : r.index, date:date ?? ""};
+  }));
+  const postings = new Map(), texts = [];
+  const ymCodes = new Int32Array(rows.length), kindBits = new Uint8Array(rows.length);
+  rows.forEach(({value:r,date},i) => {
+    ymCodes[i] = month(date);
+    kindBits[i] = claimKind(r) === "fact" ? 1 : 2;
+    const s = r.structured;
+    texts[i] = [r.text,date,s?.time,s?.location,s?.people,r.participants,r.epistemic?.participants,
+      r.items,r.epistemic?.items,r.location].flat().filter(Boolean).join(" ").toLowerCase();
+    const linked = events.get(r.id)?.map(e => e.text) ?? [];
+    for (const token of indexTokens([texts[i], ...linked].join(" "))) {
+      if (!postings.has(token)) postings.set(token, []);
+      postings.get(token).push(i);
+    }
+  });
+  for (const [token,list] of postings) postings.set(token,Int32Array.from(list));
+  return {rows,recordsById,events,postings,texts,ymCodes,kindBits,permissions:new Map(),intersections:new Map()};
+}
+
+function candidates(index, terms) {
+  const lists = [];
+  for (const token of tokenizeForSearch(terms.join(" "))) {
+    const list = index.postings.get(/^[a-z0-9]/.test(token) ? token.slice(0,3) : token);
+    if (!list) return new Int32Array();
+    lists.push(list);
+  }
+  for (const pair of terms.join(" ").match(/\p{Script=Han}[a-z0-9]/gu) ?? []) {
+    const list = index.postings.get(pair);
+    if (!list) return new Int32Array();
+    lists.push(list);
+  }
+  if (!lists.length) return null;
+  const cache = index.intersections;
+  const key = JSON.stringify(terms);
+  if (cache.has(key)) return cache.get(key);
+  lists.sort((a,b) => a.length-b.length);
+  let result = lists[0];
+  if (lists.length > 1) result = result.slice();
+  for (let k = 1; k < lists.length && result.length; k++) {
+    const other = lists[k];
+    let n = 0, j = 0;
+    for (let p = 0; p < result.length; p++) {
+      const id = result[p];
+      while (j < other.length && other[j] < id) j++;
+      if (other[j] === id) result[n++] = id;
+    }
+    result = result.subarray(0,n);
+  }
+  if (cache.size >= 32) cache.delete(cache.keys().next().value);
+  cache.set(key,result);
+  return result;
+}
+
+export function searchMemoriesFast(index, opts = {}, ctx = {}) {
+  const terms = words(opts.keywords ?? opts.query);
+  const group = ctx.isGroupChat || ctx.isGroup || ctx.failClosedOnMissingSpeaker || (ctx.groupId != null && ctx.groupId !== "");
+  const speaker = cleanPlaceholder(ctx.activeSpeakerId ?? ctx.activeSpeaker ?? ctx.speakerId ?? ctx.speaker);
+  const filter = opts.speakerFilter === "all" ? null : cleanPlaceholder(opts.speakerFilter);
+  const items = [];
+  if (group && !speaker) return {total:0,items};
+  const policy = {failClosedOnMissingSpeaker:true};
+  // Bounded per-perspective memo, discarded with the revision's index.
+  function perspective(id) {
+    if (!index.permissions.has(id)) {
+      if (index.permissions.size >= 4) index.permissions.delete(index.permissions.keys().next().value);
+      index.permissions.set(id,new WeakMap());
+    }
+    const memo = index.permissions.get(id);
+    return item => {
+      if (!memo.has(item)) memo.set(item,canSpeakerKnowWithSources(item,id,index.recordsById,policy));
+      return memo.get(item);
+    };
+  }
+  const allowed = perspective(speaker || filter);
+  const narrower = filter && speaker && filter !== speaker && perspective(filter);
+  const visible = item => allowed(item) && (!narrower || narrower(item));
+  const from = month(opts.fromYm), to = month(opts.toYm);
+  const bit = {fact:1,pending:2}[opts.factFilter];
+  const ids = candidates(index,terms);
+  const count = ids?.length ?? index.rows.length;
+  const offset = Math.max(0,opts.offset ?? 0), limit = opts.limit ?? opts.pageSize ?? 50;
+  let total = 0;
+  for (let k = 0; k < count; k++) {
+    const pos = opts.direction === "asc" ? k : count-1-k;
+    const i = ids ? ids[pos] : pos;
+    const ym = index.ymCodes[i];
+    if ((bit && bit !== index.kindBits[i]) || (from && ym < from) || (to && (!ym || ym > to))) continue;
+    const row = index.rows[i];
+    if (row.value.valid === false || row.value.retired) continue;
+    if (!terms.every(term => index.texts[i].includes(term) ||
+        index.events.get(row.value.id)?.some(e => e.text.includes(term) && visible(e.item)))) continue;
+    if (!visible(row.value)) continue;
+    if (total++ >= offset && items.length < limit)
+      items.push({...row,matchRanges:computeHighlightRanges(row.value.text,terms)});
+  }
+  return {total,items};
+}

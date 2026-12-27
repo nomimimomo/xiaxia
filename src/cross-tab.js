@@ -1,3 +1,4 @@
+import { createCrossTabWorldCoordinator } from "./cross-tab-world-sync.js";
 import { randomId, sha256Fallback } from "./crypto.js";
 
 export const LOCK_PREFIX = "sj:v1:lock:";
@@ -655,8 +656,15 @@ export function createCrossTabCoordinator(options = {}) {
   }
 
   // --- 跨页签版本广播 ---
+  const worldSync = createCrossTabWorldCoordinator({
+    tabId, postMessage: postSync, fetchServerWorldInfo: options.fetchServerWorldInfo,
+  });
   function handleIncomingSync(msg) {
     if (destroyed || !msg || typeof msg !== "object") return;
+    if (msg.type === "sj_wi_delta") {
+      if (worldSync.handleMessage(msg)) options.onWorldDelta?.(msg);
+      return;
+    }
     if (msg.type !== "COMMITTED") return;
     if (msg.tabId === tabId) return;
 
@@ -738,6 +746,11 @@ export function createCrossTabCoordinator(options = {}) {
       kind,
       ts: now(),
     };
+    return postSync(payload);
+  }
+
+  function postSync(payload) {
+    if (destroyed) return;
     if (channel) {
       channel.postMessage(payload);
     } else if (storage) {
@@ -837,6 +850,7 @@ export function createCrossTabCoordinator(options = {}) {
     getChatGeneration,
     abortPending,
     publishCommit,
+    worldSync,
     setLocalSha256,
     setActiveChatKey,
     setOnRemoteStale(fn) {

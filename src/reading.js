@@ -61,3 +61,15 @@ export function searchMemories(db,query,direction = "desc") {
   const linked=new Set(db.events.filter(e=>e.valid&&[e.title,e.text,e.keywords].join(' ').toLocaleLowerCase().includes(term)).flatMap(e=>e.sources));
   return sortTimeline([...db.records.filter(r=>r.valid&&([r.text,r.date.value,r.structured?.time,r.structured?.location,...(r.structured?.people??[])].filter(Boolean).join(' ').toLocaleLowerCase().includes(term)||linked.has(r.id))).map(r=>({kind:'record',value:r,index:r.index,date:r.date.value})),...db.archives.filter(a=>a.valid&&[a.text,a.period].join(' ').toLocaleLowerCase().includes(term)).map(a=>({kind:'archive',value:a,index:-1,date:a.period}))], direction);
 }
+
+import { buildReadingSearchIndex, searchMemoriesFast } from "./search-index.js";
+
+const readingIndexes = new WeakMap();
+export function searchMemoriesStructured(db, queryOpts, ctx = {}) {
+  let cache = readingIndexes.get(db);
+  if (!cache || cache.revision !== db.revision || cache.branch !== db.activeBranchId || cache.records !== db.records) {
+    cache = {revision:db.revision, branch:db.activeBranchId, records:db.records, index:buildReadingSearchIndex(db, sortTimeline)};
+    readingIndexes.set(db,cache);
+  }
+  return searchMemoriesFast(cache.index,queryOpts,ctx);
+}

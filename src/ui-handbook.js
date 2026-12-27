@@ -3,7 +3,7 @@ import { freezePrequelRecord } from "./prequel.js";
 import { aggregateEntityStatus } from "./entity-status.js";
 import { formatDateLabel, validDate } from "./time.js";
 import { cleanPreviewSnippet } from "./new-date.js";
-import { searchMemories, timelineItems } from "./reading.js";
+import { searchMemoriesStructured, timelineItems } from "./reading.js";
 import { captureAnchor, restoreAnchor } from "./reading-nav.js";
 import {
   growthProfiles,
@@ -92,31 +92,66 @@ export function renderHandbook(ui, parent) {
   const searchRow = E("div", undefined, "sj-shelf-bar");
   const input = ui.field(searchRow, "关键词", ui.query);
   input.placeholder = "人物、地点、物品、日期或经历";
-  ui.button(searchRow, "搜索", () => {
-    ui.query = input.value;
+  const filter = ui.searchKind ?? "all";
+  const search = kind => {
+    ui.query = input.value.trim();
+    ui.searchKind = kind;
+    ui.searchOffset = 0;
     ui.render();
+  };
+  ui.button(searchRow, "搜索", () => search(filter));
+  if (ui.query || filter !== "all") ui.button(searchRow, "清空", () => {
+    input.value = "";
+    search("all");
   });
-  if (ui.query) {
-    ui.button(searchRow, "清空", () => {
-      ui.query = "";
-      ui.render();
-    });
+  const chips = E("div", undefined, "sj-chip-bar");
+  chips.style.gap = "4px";
+  for (const [kind,label] of [["all","全部"],["fact","事实"],["pending","待跟进"]]) {
+    const button = ui.button(chips,label,() => search(kind));
+    button?.classList.add("sj-chip");
+    button?.setAttribute("aria-pressed",String(kind === filter));
   }
-  searchBox.append(searchRow);
-  if (ui.query) {
-    const result = searchMemories(db, ui.query, "asc");
-    searchBox.append(
-      E("small", result.length ? `找到 ${result.length} 条相关记忆` : "没有找到匹配的历史记录"),
-    );
+  const health = E("div");
+  ui.button(chips,"体检",async () => {
+    const {issues,unchecked} = await ui.j.inspectHealth();
+    const labels = {
+      BROKEN_ARCHIVE_SOURCE:"归档来源失效", ORPHAN_TOMBSTONE:"孤立退役标记",
+      DUPLICATE_COMPOSITE_KEY:"重复记忆", STALE_ENTITY_REGISTRY:"实体索引失效",
+      OUT_OF_RANGE_DIRTY_FLOOR:"楼层越界", MISSING_PREQUEL_REF:"前传缺失",
+    };
+    const counts = new Map();
+    for (const {code} of issues) counts.set(code,(counts.get(code) ?? 0)+1);
+    const summary = [...counts].map(([code,n]) => labels[code]+" "+n);
+    if (unchecked) summary.push("前传未核验");
+    health.textContent = summary.join(" · ") || "未发现异常";
+  });
+  searchBox.append(searchRow,chips,health);
+  if (ui.query || filter !== "all") {
+    const context = ui.j.context();
+    const groupId = context.groupId ?? db.settings?.groupId;
+    const group = groupId != null && groupId !== "";
+    const opts = {query:ui.query,factFilter:filter,direction:"asc",offset:ui.searchOffset ?? 0,limit:50};
+    const ctx = {isGroupChat:group,activeSpeaker:context.activeSpeaker ?? db.activeSpeaker ?? db.settings?.activeSpeaker ?? (group ? null : context.name2)};
+    let page = searchMemoriesStructured(db,opts,ctx);
+    if (opts.offset && !page.items.length) {
+      ui.searchOffset = opts.offset = 0;
+      page = searchMemoriesStructured(db,opts,ctx);
+    }
+    const {items:result,total} = page;
+    const searchKey = JSON.stringify(["search",ui.query,filter,opts.offset]);
+    chips.append(E("small",total+" 条"));
+    const move = delta => { ui.searchOffset = opts.offset+delta; ui.render(); };
+    if (opts.offset) ui.button(searchBox,"上一页",() => move(-50));
+    if (opts.offset+50 < total) ui.button(searchBox,"下一页",() => move(50));
     if (result.length) {
       const found = E("div");
-      renderMemoryRows(ui, found, result, "search:" + ui.query);
+      renderMemoryRows(ui, found, result, searchKey);
       searchBox.append(found);
       const main = ui.root?.querySelector?.("main");
       if (main && ui.observers) {
         let map = handbookSearchAnchors.get(ui);
         if (!map) handbookSearchAnchors.set(ui, (map = new Map()));
-        const aKey = JSON.stringify([db.bookId, db.activeBranchId, "search:" + ui.query]);
+        const aKey = JSON.stringify([db.bookId, db.activeBranchId, searchKey]);
         const prevAnchor = map.get(aKey);
         ui.observers.push({
           disconnect() {

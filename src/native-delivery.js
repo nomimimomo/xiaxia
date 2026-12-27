@@ -1,9 +1,15 @@
-import { beginNative, readWorld, removeNote, mirrorNote } from "./mirrors.js";
+import { beginNative, readWorld, removeNote, mirrorNote, defaultWorldEditorHooks } from "./mirrors.js";
 import { resolveChatId } from "./host-bridge.js";
 import { clone, fingerprint, KEY, exportBook } from "./model.js";
 // The complete graph stays in chat metadata; native locations contain a saved,
 // budgeted projection and (for world books) a non-prompt recovery snapshot.
-export async function deliver(j, plan, tx = beginNative(j)) {
+export async function deliver(
+  j,
+  plan,
+  tx = beginNative(j),
+  hostHooks = defaultWorldEditorHooks(j),
+  worldSync = hostHooks?.worldSync ?? j.tabCoord?.worldSync,
+) {
   tx.check();
   if (tx.disabled) return;
   j.assertWritable?.();
@@ -45,8 +51,32 @@ export async function deliver(j, plan, tx = beginNative(j)) {
   j.worldProjection = null;
   j.projectionScope = null;
   if (mode !== "world" || !s.inject) return;
-  const book = await readWorld(j, s.worldName, tx);
+  const defaultHooks = defaultWorldEditorHooks(j);
+  if (hostHooks === defaultHooks) hostHooks?.cancelDeferred?.(s.worldName);
+  const read = () => readWorld(j, s.worldName, tx);
+  const book = worldSync
+    ? (await tx.wait(worldSync.loadFreshBaselineForWrite(s.worldName, read, read))).book
+    : await read();
   tx.check();
+  const focused = () => Boolean(hostHooks?.isEditorFocusedOnWorld?.(s.worldName));
+  const deferDeliver = (entryRef) => {
+    if (hostHooks?.deferDelta) {
+      if (hostHooks === defaultHooks) {
+        const retry = () => deliver(j, plan, tx, hostHooks, worldSync);
+        hostHooks.deferDelta(s.worldName, new Map([["deliver", retry]]));
+      } else {
+        hostHooks.deferDelta(
+          s.worldName,
+          new Map([["deliver", { worldName: s.worldName, uid: entryRef?.uid, content: plan.text }]]),
+        );
+      }
+    }
+    const queue = hostHooks?.deferQueue;
+    if (typeof queue === "function") queue(s.worldName);
+    else if (queue?.add) queue.add(s.worldName);
+    else queue?.push?.(s.worldName);
+    return { changed: false, status: "deferred_editor_focused", world: s.worldName };
+  };
   const baseline = await tx.wait(fingerprint(JSON.stringify(book))),
     data = clone(book),
     epoch = j.epoch;
@@ -99,11 +129,15 @@ export async function deliver(j, plan, tx = beginNative(j)) {
   entry.content = plan.text;
   entry.storyJournalData = snapshot;
   if (changed) {
+    if (focused()) return deferDeliver(entry);
     const latest = await readWorld(j,s.worldName,tx);
     tx.check();
     if (await tx.wait(fingerprint(JSON.stringify(latest))) !== baseline)
       throw Error("世界书读取期间发生修改，取消本次同步");
     tx.check();
+    if (focused()) return deferDeliver(entry);
+    if (worldSync?.isWorldStale?.(s.worldName))
+      throw Error("其他页签已更新世界书，取消本次同步");
     if (j.nativeWorldWrite) throw Error("世界书保存尚未完成，请稍后重试");
     const pending = {bookId:tx.bookId, owner:tx.owner, epoch, status:"待核验"};
     j.nativeWorldWrite = pending;
@@ -116,6 +150,20 @@ export async function deliver(j, plan, tx = beginNative(j)) {
       tx.check();
       if (JSON.stringify(stored.entries?.[entry.uid]) !== JSON.stringify(entry))
         throw Error("世界书保存读回不一致");
+      const host = j.context();
+      const cacheViews = [];
+      const cached = host.worldInfoCache?.get?.(s.worldName) ?? host.worldInfoCache?.[s.worldName];
+      if (cached !== undefined) cacheViews.push(cached);
+      if (typeof host.loadWorldInfo === "function") {
+        cacheViews.push(await tx.wait(host.loadWorldInfo(s.worldName)));
+        tx.check();
+      }
+      for (const view of cacheViews) {
+        const vEntry = view?.entries?.[entry.uid];
+        if (!vEntry || JSON.stringify(vEntry) !== JSON.stringify(entry))
+          throw Error("世界书缓存读回不一致");
+      }
+      try { worldSync?.broadcastDelta?.(s.worldName); } catch { /* Channel unavailable after save. */ }
       const hash = await tx.wait(fingerprint(plan.text));
       tx.check();
       tx.db.deliveryWorldHash = tx.worldHash = hash;
@@ -130,6 +178,10 @@ export async function deliver(j, plan, tx = beginNative(j)) {
       throw Object.assign(Error("世界书保存已发出，结果待核验：" + error.message),{nativeStale:!tx.current(),cause:error});
     } finally {
       if (j.nativeWorldWrite === pending) j.nativeWorldWrite = null;
+    }
+    if (hostHooks?.isEditorShowingWorld?.(s.worldName) && !focused() && hostHooks.reloadEditor) {
+      await tx.wait(Promise.resolve(hostHooks.reloadEditor(s.worldName)));
+      tx.check();
     }
   }
   tx.check();

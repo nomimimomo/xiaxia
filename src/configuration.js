@@ -1,3 +1,8 @@
+import { buildPrequelBundle } from "./prequel-bundle.js";
+import { prequelStore } from "./prequel-store.js";
+import { prequelWarmup } from "./context-prequel.js";
+import { validatePrequelRefs } from "./prequel.js";
+import { cleanPlaceholder } from "./epistemic.js";
 import * as M from "./model.js";
 import { rollbackMigrationSnapshot } from "./recovery-v2.js";
 import {
@@ -52,6 +57,85 @@ function clearSettingsDrafts(ui) {
   for (const key of [...ui.drafts.keys()]) {
     if (key.startsWith("settings:")) ui.drafts.delete(key);
   }
+}
+
+function prequelPanel(ui, parent, current) {
+  const j = ui.j;
+  const box = disclosure(parent, "前传卷", false, "sj-prequel", "settings:prequel");
+  const actions = E("div", null, "sj-pq-row"), rows = E("div");
+  const select = E("select");
+  select.setAttribute("aria-label", "前传卷");
+  const refs = () => j.db.settings.prequelRefs ?? [];
+  const title = t => Array.from(cleanPlaceholder(t) ?? "前传卷").slice(0, 24).join("");
+  async function save(next) {
+    if (!current()) return;
+    next = next.map((r, i) => ({ ...r, order: next.length - i }));
+    if (!validatePrequelRefs(next)) throw Error("前传卷引用无效");
+    await j.change(({ settings }) => {
+      settings.prequelRefs = next;
+      prequelWarmup.invalidate(j);
+    }, "前传卷");
+    if (current()) await refresh();
+  }
+  ui.button(actions, "生成", async () => {
+    if (!current()) return;
+    const b = await buildPrequelBundle(j.db, { title: title(j.context().name2) });
+    if (!current()) return;
+    if (!b.payload.records.length) throw Error("没有可用的前传记录");
+    if (!await prequelStore.put(b)) throw Error("前传卷过大");
+    if (current()) await refresh(b.bundleId);
+  }).disabled = !current();
+  actions.append(select);
+  const mount = ui.button(actions, "挂载", async () => {
+    const b = await prequelStore.get(select.value);
+    if (!current() || !b || refs().length >= 3 || refs().some(r => r.sourceKey === b.bundleId)) return;
+    await save([...refs(), {
+      refId: b.contentHash.slice(0, 24), title: title(b.payload.title),
+      sourceKey: b.bundleId, sourceType: "external_snapshot_ref", entryPrefix: "pq",
+      contentHash: b.contentHash, charBindingKey: j.db.bookId, enabled: true, maxBudgetRatio: 0.25,
+    }]);
+  });
+  mount.disabled = true;
+  box.append(actions, rows);
+  let sequence = 0;
+  async function refresh(selected) {
+    const ticket = ++sequence;
+    const all = await prequelStore.list();
+    if (!current() || ticket !== sequence) return;
+    select.replaceChildren();
+    rows.replaceChildren();
+    const items = refs();
+    if (!validatePrequelRefs(items)) return;
+    for (const b of all) {
+      if (items.some(r => r.sourceKey === b.bundleId)) continue;
+      const opt = E("option", title(b.title) + " · " + b.contentHash.slice(0, 6));
+      opt.value = b.bundleId;
+      opt.selected = selected === b.bundleId;
+      select.append(opt);
+    }
+    select.disabled = mount.disabled = items.length >= 3 || !select.children.length;
+    items.forEach((ref, i) => {
+      const row = E("div", null, "sj-pq-row");
+      const check = E("input");
+      check.type = "checkbox";
+      check.setAttribute("aria-label", "启用" + title(ref.title));
+      check.checked = ref.enabled;
+      check.onchange = () => ui.run(() => save(items.map(r => r === ref ? { ...r, enabled: check.checked } : r)));
+      row.append(check, E("span", title(ref.title)));
+      if (!all.some(b => b.bundleId === ref.sourceKey && b.contentHash === ref.contentHash))
+        row.append(E("small", "缺失", "sj-pq-missing"));
+      for (const [label, n] of [["上移", i - 1], ["下移", i + 1]]) {
+        ui.button(row, label, () => {
+          const next = items.slice();
+          [next[i], next[n]] = [next[n], next[i]];
+          return save(next);
+        }).disabled = !items[n];
+      }
+      ui.button(row, "卸载", () => save(items.filter(r => r !== ref)));
+      rows.append(row);
+    });
+  }
+  void refresh();
 }
 
 export function configuration(ui, p) {
@@ -971,6 +1055,7 @@ export function configuration(ui, p) {
   // =========================================================================
   const transferBox = disclosure(p, "备份、导入与恢复", false, "", "settings:transfer");
   if (rollbackStrip) transferBox.append(rollbackStrip);
+  prequelPanel(ui, transferBox, current);
   ui.transfer(transferBox);
 
   const diagBox = disclosure(p, "诊断与运行日志", false, "", "settings:diagnostics");

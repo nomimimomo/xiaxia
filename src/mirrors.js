@@ -1,3 +1,5 @@
+import { createWorldEditorHostHooks } from "./st-worldbook-host.js";
+import { fetchServerWorldInfo } from "./cross-tab-world-sync.js";
 import { activeBranchId, fingerprint, clone, exportBook, KEY } from "./model.js";
 import { validateBook } from "./transfer.js";
 import { setFloatingPromptDom, canonicalJson } from "./host-bridge.js";
@@ -170,15 +172,7 @@ export async function readWorld(j, name, tx = nativeScope(j)) {
   if (!name.trim()) throw Error("请选择目标 User 世界书");
   const c = j.context(),
     epoch = j.epoch;
-  const response = await fetch("/api/worldinfo/get", {
-    method: "POST",
-    cache: "no-store",
-    headers: c.getRequestHeaders(),
-    body: JSON.stringify({ name }),
-  });
-  tx.check();
-  if (!response.ok) throw Error("世界书不可读取：" + response.status);
-  const book = await response.json();
+  const book = await fetchServerWorldInfo(name, c, () => tx.check());
   tx.check();
   j.assert();
   if (epoch !== j.epoch) throw Error("读取期间聊天切换");
@@ -402,15 +396,47 @@ export function buildWorldProjectionItems(db, plan) {
   return [...items.values()];
 }
 
+// A projection is a complete desired snapshot. Only the latest one may retry.
+const editorHooks = new WeakMap();
+function defaultEditor(j) {
+  if (editorHooks.has(j)) return editorHooks.get(j);
+  const doc = globalThis.document;
+  const hooks = createWorldEditorHostHooks({
+    doc, getContext: () => j.context(),
+    loadWorldModule: () => import(new URL("../../../../world-info.js", import.meta.url).href),
+    onFlushDeferred(name, queue) {
+      const retry = queue.get("deliver") ?? queue.get("projection");
+      retry?.().catch(error => {
+        if (!error.nativeStale) console.warn("今日说法：世界书延迟同步未完成，请重新核验");
+      });
+    },
+  });
+  editorHooks.set(j, hooks);
+  return hooks;
+}
+export function defaultWorldEditorHooks(j) {
+  return defaultEditor(j);
+}
+
 export async function syncWorldProjectionDelta(
   j,
   worldName,
   desiredProjItems,
   tx = nativeScope(j),
-  hostHooks = {},
+  hostHooks = defaultEditor(j),
+  worldSync = hostHooks.worldSync ?? j.tabCoord?.worldSync,
 ) {
   const focused = () => hostHooks.isEditorFocusedOnWorld?.(worldName);
   function defer() {
+    if (hostHooks.deferDelta) {
+      if (hostHooks === editorHooks.get(j)) {
+        const snapshot = structuredClone(desiredProjItems);
+        const retry = () => syncWorldProjectionDelta(j, worldName, snapshot, tx, hostHooks, worldSync);
+        hostHooks.deferDelta(worldName, new Map([["projection", retry]]));
+      } else {
+        hostHooks.deferDelta(worldName, new Map(desiredProjItems.map(item => [item.projKey, item])));
+      }
+    }
     const queue = hostHooks.deferQueue;
     if (typeof queue === "function") queue(worldName);
     else if (queue?.add) queue.add(worldName);
@@ -420,7 +446,12 @@ export async function syncWorldProjectionDelta(
   tx.check();
   if (tx.disabled) return { changed: false, stats: null };
   j.assertWritable?.();
-  const book = await tx.wait(readWorld(j, worldName, tx));
+  if (hostHooks === editorHooks.get(j)) hostHooks.cancelDeferred(worldName);
+  const read = () => readWorld(j, worldName, tx);
+  const baselineResult = worldSync
+    ? await tx.wait(worldSync.loadFreshBaselineForWrite(worldName, read, read))
+    : { book: await tx.wait(read()) };
+  const { book } = baselineResult;
   tx.check();
   const delta = planWorldInfoDelta(book.entries, desiredProjItems);
   if (!delta.hasChanges) {
@@ -435,6 +466,7 @@ export async function syncWorldProjectionDelta(
   }
   tx.check();
   if (focused()) return defer();
+  if (worldSync?.isWorldStale(worldName)) throw Error("其他页签已更新世界书，取消本次同步");
   // Preserve host references for untouched entries, isolate all changed payloads.
   const nextBook = structuredClone({ ...book, entries: {} });
   nextBook.entries = { ...delta.nextEntries };
@@ -450,6 +482,7 @@ export async function syncWorldProjectionDelta(
   tx.check();
   const saved = await tx.wait(readWorld(j, worldName, tx));
   tx.check();
+  try { worldSync?.broadcastDelta(worldName); } catch { /* Channel unavailable after save. */ }
   const host = j.context();
   const views = [saved];
   const cached = host.worldInfoCache?.get?.(worldName) ?? host.worldInfoCache?.[worldName];
@@ -470,7 +503,8 @@ export async function syncWorldProjectionDelta(
     await tx.wait(Promise.resolve(hostHooks.reloadEditor(worldName)));
     tx.check();
   }
-  return { changed: true, stats: delta.stats };
+  return { changed: true, stats: delta.stats,
+    ...(worldSync ? { source: baselineResult.source } : {}) };
 }
 
 export async function guardNote(j, tx) {

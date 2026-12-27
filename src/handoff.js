@@ -30,8 +30,15 @@ export async function handoff(j, chat, contextSize, type) {
     if (epoch !== j.epoch || j.identity() !== j.owner || key !== planKey(j)) return;
     plan.registered = result !== false && plan.channel === "extensionPrompt" && !!plan.text;
     const covered = new Set(plan.coveredSourceIds);
-    plan.gapSourceIds = j.src.filter(x=>x.system && x.owned &&
-      (!plan.registered || !covered.has(x.id))).map(x=>x.id);
+    const gapSourceIds = [];
+    const src = j.src;
+    for (let i = 0; i < src.length; i++) {
+      const x = src[i];
+      if (x.system && x.owned && (!plan.registered || !covered.has(x.id))) {
+        gapSourceIds.push(x.id);
+      }
+    }
+    plan.gapSourceIds = gapSourceIds;
     j.registration = {key,plan};
     const elapsedMs = (typeof performance?.now === "function" ? performance.now() : Date.now()) - t0;
     j.preview = {

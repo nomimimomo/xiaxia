@@ -43,6 +43,7 @@ import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
 import { applyPromiseResolution } from "./pov-promises.js";
 import {propagateFloorCorrection} from "./correction.js";
+import { floorScope } from "./epistemic-partition.js";
 import {extractHostCharacters, syncEntityRegistry} from "./entity-registry.js";
 import {commitImportAtomic} from "./recovery-v2.js";
 import { HealthUndoStack, applySafeHealthRepairs, readPrequelHealthStatus, runJournalHealthCheck } from "./health-check.js";
@@ -122,6 +123,16 @@ function canRestoreMeta(c, metaRef, prevEntry, error, pendingCommit) {
 
 const importLock = Symbol("importLock");
 
+const ARCHIVE_CORRECTION_FIELDS = [
+  "dirty",
+  "dirtyReason",
+  "dirtyFloors",
+  "dirtyRecordIds",
+  "sources",
+  "sourceFloors",
+  "errata",
+];
+
 // Capture only changed fields. Truncate append-only lists by length so even
 // large imports and duplicate legacy ids can be undone without storing payloads.
 function memoryPatch(before, after, kind, entryId) {
@@ -164,9 +175,17 @@ function memoryPatch(before, after, kind, entryId) {
       }
       before.archives.forEach((a, index) => {
         const b = after.archives[index];
-        const fields = ["dirty", "dirtyFloors", "dirtyRecordIds"];
-        if (fields.some(k => JSON.stringify(a[k]) !== JSON.stringify(b[k]))) {
-          patch.prevDirtyPeriods[index] = Object.fromEntries(fields.filter(k => Object.hasOwn(a,k)).map(k => [k,a[k]]));
+        if (!b) return;
+        const changed = ARCHIVE_CORRECTION_FIELDS.filter(
+          (k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]),
+        );
+        if (changed.length) {
+          patch.prevDirtyPeriods[index] = {
+            _keys: changed,
+            ...Object.fromEntries(
+              changed.filter((k) => Object.hasOwn(a, k)).map((k) => [k, a[k]]),
+            ),
+          };
         }
       });
     }
@@ -192,10 +211,16 @@ function restoreMemoryPatch(db, patch) {
       else delete draft.accepted;
     }
   }
-  for (const [index, fields] of Object.entries(patch.prevDirtyPeriods)) {
+  for (const [index, entry] of Object.entries(patch.prevDirtyPeriods)) {
     const archive = db.archives[index];
-    for (const key of ["dirty", "dirtyFloors", "dirtyRecordIds"]) delete archive[key];
-    Object.assign(archive, structuredClone(fields));
+    if (!archive) continue;
+    const keys = Array.isArray(entry?._keys)
+      ? entry._keys
+      : ["dirty", "dirtyFloors", "dirtyRecordIds"];
+    for (const key of keys) delete archive[key];
+    for (const key of keys) {
+      if (Object.hasOwn(entry, key)) archive[key] = structuredClone(entry[key]);
+    }
   }
 }
 
@@ -2070,7 +2095,7 @@ export class Journal {
       (record.trigger === "manual" && this.db.settings.promptOverrides?.manual?.trim() ? "manual" : "floor") });
   }
 
-  propagateCorrection(db, record) {
+  propagateCorrection(db, record, options = {}) {
     if (
       Array.isArray(db.archives) &&
       db.archives.some(
@@ -2086,6 +2111,7 @@ export class Journal {
         db,
         { recordId: record.id, floor: record.index, sourceId: record.sourceId },
         record,
+        options,
       );
     }
     if (!db.entityRegistry || typeof db.entityRegistry !== "object") {
@@ -2125,6 +2151,7 @@ export class Journal {
         r.revision !== draft.revision
       )
         throw Error("原文或摘要版本变化，草稿未采用");
+      const prevScopeKey = floorScope(r).scopeKey;
       r.text = draft.text;
       if (draft.structured) r.structured = M.clone(draft.structured);
       if (draft.epistemic) {
@@ -2137,6 +2164,8 @@ export class Journal {
         r.quotes = Array.isArray(draft.quotes) ? M.clone(draft.quotes) : [];
         r.epistemic = M.clone(draft.epistemic);
       }
+      if (draft.knownBy !== undefined) r.knownBy = M.clone(draft.knownBy);
+      if (draft.restricted !== undefined) r.restricted = !!draft.restricted;
       if (draft.date?.value || (!r.date?.manual && draft.date)) {
         r.date = M.clone(draft.date);
       } else if (draft.structured?.time) {
@@ -2152,7 +2181,7 @@ export class Journal {
       r.manual = true;
       r.protected = true;
       r.updatedAt = Date.now();
-      this.propagateCorrection(db, r);
+      this.propagateCorrection(db, r, { oldScopeKey: prevScopeKey });
     }, "采用单楼重做草稿", draft.recordId ? { kind: "floor_correction", entryId: draft.recordId } : null);
   }
 
@@ -2181,8 +2210,12 @@ export class Journal {
       )
         throw Error("原文或摘要版本已变化，旧草稿未采用");
       memory.entryId = record.id;
+      const prevScopeKey = floorScope(record).scopeKey;
       record.text = draft.text;
       if (draft.structured) record.structured = M.clone(draft.structured);
+      if (draft.epistemic) record.epistemic = M.clone(draft.epistemic);
+      if (draft.knownBy !== undefined) record.knownBy = M.clone(draft.knownBy);
+      if (draft.restricted !== undefined) record.restricted = !!draft.restricted;
       const combinedRaw = turn ? turn.raw : source.raw;
       const det = detectStoryDate(
         combinedRaw,
@@ -2196,18 +2229,103 @@ export class Journal {
       record.manual = true;
       record.protected = true;
       record.updatedAt = Date.now();
-      this.propagateCorrection(db, record);
+      this.propagateCorrection(db, record, { oldScopeKey: prevScopeKey });
       draft.accepted = true;
     }, "采用批量重做草稿", memory);
   }
 
   async archive(period, options = {}) {
     if (!/^\d{4}(-\d{2})?$/.test(period) || !validDate(period)) throw Error("归档年月无效");
-    return this._archiveDraft(() => {
-      const old = this.db.archives.find((a) => !a.imported && (a.branchId ?? M.DEFAULT_BRANCH_ID) === M.activeBranchId(this.db) && a.period === period);
-      if (old?.manual || old?.protected) throw Error("归档已人工修改或保护，请先核对人工内容；不会自动覆盖");
-      return { ...archiveInput(this.db, period), id: old?.id };
-    }, { period }, options);
+    const ctx = this.context?.() ?? {};
+    const isGroup = options.isGroup !== undefined
+      ? !!options.isGroup
+      : !!(ctx.isGroup || this.db.isGroup || (ctx.groupId != null && ctx.groupId !== ""));
+    const findExisting = (bucket) => this.db.archives.find(
+      (a) =>
+        !a.imported &&
+        (a.branchId ?? M.DEFAULT_BRANCH_ID) === M.activeBranchId(this.db) &&
+        a.period === period &&
+        (a.scopeKey === bucket.scopeKey || (bucket.scopeKind === "public" && !a.scopeKey)),
+    );
+    const isLocked = (old) => !!(old?.manual || old?.protected || old?.manualLock);
+    if (!isGroup) {
+      return this._archiveDraft(() => {
+        const old = this.db.archives.find((a) => !a.imported && (a.branchId ?? M.DEFAULT_BRANCH_ID) === M.activeBranchId(this.db) && a.period === period);
+        if (isLocked(old)) throw Error("归档已人工修改或保护，请先核对人工内容；不会自动覆盖");
+        return { ...archiveInput(this.db, period), id: old?.id };
+      }, { period, dirty: false, dirtyReason: null, dirtyFloors: [], dirtyRecordIds: [], needsUpdate: false }, options);
+    }
+    if (options.scopeKey) {
+      const metadata = { period };
+      return this._archiveDraft(() => {
+        const { buckets } = archiveInput(this.db, period, { isGroup: true });
+        const bucket = buckets.find((b) => b.scopeKey === options.scopeKey);
+        if (!bucket) throw Error("归档作用域不存在或已变化");
+        const old = findExisting(bucket);
+        if (isLocked(old)) throw Error("归档已人工修改或保护，请先核对人工内容；不会自动覆盖");
+        Object.assign(metadata, {
+          scopeKey: bucket.scopeKey,
+          scopeKind: bucket.scopeKind,
+          knownBy: bucket.knownBy,
+          dirty: false,
+          dirtyReason: null,
+          dirtyFloors: [],
+          dirtyRecordIds: [],
+          needsUpdate: false,
+          errata: [],
+        });
+        return { ...bucket, id: old?.id };
+      }, metadata, options);
+    }
+    this.assertEnabled();
+    this.assertWritable();
+    const nested = options.parentToken !== undefined && options.parentToken === this.runToken && this.busy;
+    if (!nested) this.assertNotBusy();
+    const epoch = this.epoch, owner = this.owner;
+    const token = nested ? options.parentToken : this.beginRunToken();
+    this.busy = true;
+    if (!nested) this.stopped = false;
+    try {
+      await this.refresh();
+      if (epoch !== this.epoch || owner !== this.owner || this.runToken !== token || this.stopped) {
+        const error = Error("已取消阶段总结或聊天已切换");
+        error.isCancelled = true;
+        throw error;
+      }
+      const { buckets } = archiveInput(this.db, period, { isGroup: true });
+      if (!buckets.length) throw Error("该年月没有可整理的有效来源");
+      const unlocked = buckets.filter((bucket) => !isLocked(findExisting(bucket)));
+      if (!unlocked.length) throw Error("归档已人工修改或保护，请先核对人工内容；不会自动覆盖");
+      const drafts = [];
+      for (const bucket of unlocked) {
+        const metadata = {
+          period,
+          scopeKey: bucket.scopeKey,
+          scopeKind: bucket.scopeKind,
+          knownBy: bucket.knownBy,
+          dirty: false,
+          dirtyReason: null,
+          dirtyFloors: [],
+          dirtyRecordIds: [],
+          needsUpdate: false,
+          errata: [],
+        };
+        const draft = await this._archiveDraft(() => {
+          const old = findExisting(bucket);
+          if (isLocked(old)) throw Error("归档已人工修改或保护，请先核对人工内容；不会自动覆盖");
+          return { ...bucket, id: old?.id };
+        }, metadata, { ...options, parentToken: token });
+        drafts.push(draft);
+      }
+      return options.allBuckets || drafts.length > 1 ? drafts : drafts[0];
+    } finally {
+      if (!nested && epoch === this.epoch && this.runToken === token) {
+        this.busy = false;
+        if (this.taskState?.running) this.taskState.running = false;
+        try { if (!this.isMainGenerating()) this.context().activateSendButtons?.(); }
+        finally { this.onUpdate?.(); }
+      }
+    }
   }
 
   async _archiveDraft(inputFactory, metadata, { parentToken, saveDraft = false } = {}) {
@@ -2275,8 +2393,15 @@ export class Journal {
         )
       )
         throw Error("草稿所属存档或来源版本已变化，请重新整理");
-      const old = db.archives.find((a) => a.id === draft.id);
-      if (old?.manual || old?.protected)
+      const old = db.archives.find(
+        (a) =>
+          a.id === draft.id ||
+          (draft.scopeKey &&
+            !a.imported &&
+            (a.branchId ?? M.DEFAULT_BRANCH_ID) === (draft.branchId ?? M.DEFAULT_BRANCH_ID) &&
+            a.scopeKey === draft.scopeKey),
+      );
+      if (old?.manual || old?.protected || old?.manualLock)
         throw Error("归档存在人工编辑或保护，未覆盖");
       if (old) Object.assign(old, draft);
       else db.archives.push(draft);

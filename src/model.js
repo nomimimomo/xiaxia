@@ -10,6 +10,7 @@ import {
 import { mergeBook, validateBook } from "./transfer.js";
 import { randomId, digest } from "./crypto.js";
 import { recognizeDate } from "./time.js";
+import { floorScope, blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
 import { sanitizeEpistemicEntry, formatClaimPrefix, canSpeakerKnow, canSpeakerKnowWithSources } from "./epistemic.js";
 import { parseStructuredSummaryV2, stripReasoningAndFences } from "./summary-parser-v2.js";
 export { parseStructuredSummaryV2, stripReasoningAndFences };
@@ -1494,6 +1495,7 @@ function refreshDerived(db) {
         (r) =>
           r.valid &&
           !r.retired &&
+          (!a.scopeKey || a.scopeKey === (a.period?.length === 4 ? "year:" : "month:") + a.period + ":" + floorScope(r).scopeKey) &&
           r.date.value.startsWith(a.period ?? "\u0000") &&
           !a.sources.some((s) => s.id === r.id),
       );
@@ -2246,7 +2248,7 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
 
   const {sortTimeline} = await import("./reading.js");
   const activeSpeaker = db.activeSpeaker ?? null;
-  const epOpts = { failClosedOnMissingSpeaker: Boolean(db.failClosedOnMissingSpeaker) };
+  const epOpts = { failClosedOnMissingSpeaker: Boolean(db.failClosedOnMissingSpeaker || db.isGroup || (db.groupId != null && db.groupId !== "")) };
   const checkSpeaker = Boolean(activeSpeaker || epOpts.failClosedOnMissingSpeaker);
   const excludedSet = new Set(db.settings.excludedSourceIds ?? []);
 
@@ -2255,7 +2257,10 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
   const epistemicBlocked = [];
   for (const r of db.records) {
     records.set(r.id, r);
-    const speakerOk = !checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts);
+    // Unmarked legacy floors retain their original public delivery contract.
+    const speakerOk = epOpts.failClosedOnMissingSpeaker
+      ? (!r.epistemic && r.knownBy === undefined && !r.restricted && !r.scopeKind) || visibleFloor(r, activeSpeaker)
+      : !checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts);
     if (checkSpeaker && r.valid && !speakerOk) {
       epistemicBlocked.push({ id: r.id, reason: "当前角色不知情" });
     }
@@ -2295,7 +2300,10 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
           ? db.settings.injectYears !== false
           : db.settings.injectMonths !== false) &&
         a.sources.length &&
-        (!checkSpeaker || canSpeakerKnowWithSources(a, activeSpeaker, records, epOpts)) &&
+        !blockedArchive(a) &&
+        (!checkSpeaker || filterConsolidatedForSpeaker([a], {
+          speaker: activeSpeaker, isGroup: epOpts.failClosedOnMissingSpeaker, recordsById: records,
+        }).length) &&
         (a.sources.every(x => eligibleIds.has(x.id) && records.get(x.id).revision === x.revision) || standalone(a)) &&
         (a.kind === "range" || !now ||
           monthNumber(now) - monthNumber(a.period) >=

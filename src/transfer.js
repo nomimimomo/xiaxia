@@ -1,6 +1,7 @@
 import { validDate } from "./time.js";
 import * as M from "./model.js";
-import { stalePeriods } from "./organize.js";
+import { stalePeriods, pendingBuckets } from "./organize.js";
+import { normalizeKnownBy, buildScopeKey, floorScope } from "./epistemic-partition.js";
 import { runSummaryTask } from "./tasks.js";
 import { archiveInput } from "./archive.js";
 const object = (x) => !!x && typeof x === "object" && !Array.isArray(x);
@@ -63,6 +64,7 @@ export function validateBook(pack) {
     ids.add(value);
     return value;
   };
+  const VALID_FACT_KINDS = new Set(["fact", "promise", "plan", "rumor", "wish", "prediction"]);
   const parseRecord = (r, provenanceOnly = false) => {
     if (
       !object(r) ||
@@ -72,7 +74,7 @@ export function validateBook(pack) {
       !/^[a-f0-9]{64}(?:\+[a-f0-9]{64})*$/i.test(r.hash)
     )
       fail("楼层版本或来源指纹无效");
-    return {
+    const rec = {
       id: unique(r.id),
       sourceId: id(r.sourceId),
       hash: r.hash,
@@ -96,6 +98,26 @@ export function validateBook(pack) {
           : owner + ":" + r.id,
       valid: true,
     };
+    if (integer(r.schemaVersion, 1)) rec.schemaVersion = r.schemaVersion;
+    if (typeof r.factKind === "string" && VALID_FACT_KINDS.has(r.factKind)) rec.factKind = r.factKind;
+    for (const field of ["toldDate", "occurredDate", "targetDateText"]) {
+      if (r[field] === null) rec[field] = null;
+      else if (typeof r[field] === "string" && r[field].length <= 2000) rec[field] = r[field];
+    }
+    for (const field of ["items", "quotes"]) {
+      if (Array.isArray(r[field])) rec[field] = r[field].filter((x) => typeof x === "string").map((x) => x.slice(0, 2000));
+    }
+    if (r.displayOnly === true) rec.displayOnly = true;
+    if (r.restricted === true) rec.restricted = true;
+    if (r.scopeKind === "public" || r.scopeKind === "restricted") rec.scopeKind = r.scopeKind;
+    if (Array.isArray(r.knownBy)) rec.knownBy = normalizeKnownBy(r.knownBy);
+    if (object(r.epistemic)) {
+      const ep = structuredClone(r.epistemic);
+      if (Array.isArray(ep.knownBy)) ep.knownBy = normalizeKnownBy(ep.knownBy);
+      rec.epistemic = ep;
+    }
+    if (object(r.resolution)) rec.resolution = structuredClone(r.resolution);
+    return rec;
   };
   const records = pack.records.map((r) => parseRecord(r));
   const provenance = (pack.provenance ?? []).map((r) => parseRecord(r, true));
@@ -127,7 +149,18 @@ export function validateBook(pack) {
       )
     )
       fail("归档来源版本不一致");
-    return {
+    if (a.scopeKind !== undefined && a.scopeKind !== "public" && a.scopeKind !== "restricted")
+      fail("归档作用域类型无效");
+    if (a.knownBy !== undefined && !Array.isArray(a.knownBy))
+      fail("归档知情人列表无效");
+    const knownBy = a.knownBy !== undefined ? normalizeKnownBy(a.knownBy) : undefined;
+    let scopeKey;
+    if (a.scopeKey !== undefined) {
+      scopeKey = string(a.scopeKey, "归档作用域键", 2048);
+    } else if (a.scopeKind === "restricted" && a.kind !== "range") {
+      scopeKey = (a.period.length === 4 ? "year:" : "month:") + a.period + ":" + buildScopeKey("restricted", knownBy ?? []);
+    }
+    const next = {
       id: unique(a.id),
       period: a.period,
       ...(a.kind === "range" ? { kind: "range", period: "", rangeStart: a.rangeStart, rangeEnd: a.rangeEnd, label: string(a.label ?? "范围总结", "范围名称", 2000) } : {}),
@@ -138,6 +171,34 @@ export function validateBook(pack) {
       origin: typeof a.origin === "string" ? a.origin : owner + ":" + a.id,
       valid: true,
     };
+    if (a.scopeKind !== undefined) next.scopeKind = a.scopeKind;
+    if (knownBy !== undefined) next.knownBy = knownBy;
+    if (scopeKey !== undefined) next.scopeKey = scopeKey;
+    if (a.manualLock === true) next.manualLock = true;
+    if (a.displayOnly === true) next.displayOnly = true;
+    if (typeof a.dirty === "boolean") next.dirty = a.dirty;
+    if (a.dirtyReason === null || typeof a.dirtyReason === "string") next.dirtyReason = a.dirtyReason;
+    if (Array.isArray(a.dirtyFloors)) next.dirtyFloors = a.dirtyFloors.filter((f) => integer(f));
+    if (Array.isArray(a.dirtyRecordIds)) next.dirtyRecordIds = a.dirtyRecordIds.filter((x) => typeof x === "string" && x.trim()).map((x) => x.slice(0, 2048));
+    if (Array.isArray(a.sourceFloors)) next.sourceFloors = a.sourceFloors.filter((f) => integer(f));
+    if (Array.isArray(a.errata)) next.errata = structuredClone(a.errata);
+
+    // Fail-closed consistency check: restricted sources must not enter a public or wider-audience archive.
+    for (const s of next.sources) {
+      const rec = byRecord.get(s.id);
+      const srcScope = floorScope(rec);
+      if (srcScope.scopeKind !== "restricted") continue;
+      if (
+        next.scopeKind !== "restricted" ||
+        !next.knownBy?.length ||
+        !next.knownBy.every((who) => srcScope.knownBy.includes(who))
+      ) {
+        next.dirty = true;
+        next.dirtyReason = "epistemic_downgrade";
+        break;
+      }
+    }
+    return next;
   };
   const archives = pack.archives.map(parseArchive);
   const archiveDrafts = (pack.archiveDrafts ?? []).map(parseArchive);
@@ -253,8 +314,15 @@ export function mergeBook(db, pack, newId) {
         originalSources: r.sources ? structuredClone(r.sources) : undefined,
         originalEventId: r.eventId ?? undefined,
       };
-      if (collection === "archives" || collection === "archiveDrafts")
+      if (collection === "archives" || collection === "archiveDrafts") {
         next.sources = r.sources.map((x) => ({ ...x, id: remap.get(x.id) }));
+        if (Array.isArray(r.dirtyRecordIds))
+          next.dirtyRecordIds = r.dirtyRecordIds.map((x) => remap.get(x) ?? x);
+        if (Array.isArray(r.errata))
+          next.errata = r.errata.map((e) =>
+            object(e) && e.recordId ? { ...structuredClone(e), recordId: remap.get(e.recordId) ?? e.recordId } : structuredClone(e),
+          );
+      }
       else if (collection === "events")
         next.sources = r.sources.map((x) => remap.get(x));
       else if (collection === "anniversaries") {
@@ -276,7 +344,7 @@ export function importConflicts(db, pack) {
     for (const incoming of p[key]) {
       const old = (db[collection] ?? []).find((r) => r.origin === incoming.origin);
       if (!old) continue;
-      const fields = ["text", "date", "revision", "hash", "primaryHash", "contentVersion", "sourceId", "sourceIds", "structured", "period", "rangeStart", "rangeEnd", "label", "name", "title", "importance", "protected", "manual"]
+      const fields = ["text", "date", "revision", "hash", "primaryHash", "contentVersion", "sourceId", "sourceIds", "structured", "period", "rangeStart", "rangeEnd", "label", "name", "title", "importance", "protected", "manual", "scopeKind", "scopeKey", "knownBy", "restricted", "epistemic", "manualLock", "dirtyReason"]
         .filter((field) => JSON.stringify(old[field] ?? "") !== JSON.stringify(incoming[field] ?? ""));
       if (incoming.sources && JSON.stringify(old.originalSources ?? old.sources ?? []) !== JSON.stringify(incoming.sources)) fields.push("sources");
       if (incoming.eventId && (old.originalEventId ?? old.eventId) !== incoming.eventId) fields.push("eventId");
@@ -286,16 +354,25 @@ export function importConflicts(db, pack) {
   return conflicts;
 }
 
+function detectIsGroup(j) {
+  const ctx = j?.context?.() ?? {};
+  return !!(ctx.isGroup || j?.db?.isGroup || (ctx.groupId != null && ctx.groupId !== ""));
+}
+
 export function exportPrecheck(j) {
+  const isGroup = detectIsGroup(j);
   const pending = M.pendingTurns(j.db, j.src);
-  const periods = stalePeriods(j.db, j.src);
+  const periods = stalePeriods(j.db, j.src, isGroup);
+  const bucketCount = isGroup
+    ? periods.reduce((n, p) => n + pendingBuckets(j.db, p).length, 0)
+    : periods.length;
   return {
     pendingTurns: pending.map((t) => ({ id: t.id, sourceId: t.sourceId, sourceIds: [...t.sourceIds], contentVersion: t.contentVersion, compositeKey: t.compositeKey, startIndex: t.startIndex, endIndex: t.endIndex })),
     stalePeriods: periods,
-    estimatedCalls: pending.length + periods.length,
+    estimatedCalls: pending.length + bucketCount,
     snapshotRevision: j.db.revision,
     totalValidRecords: j.db.records.filter((r) => r.valid && !r.retired).length,
-    summaryText: pending.length + " 回合待摘要，" + periods.length + " 个阶段待更新；预计至少 " + (pending.length + periods.length) + " 次 API 调用（补摘要后可能识别出新阶段），直接导出不调用 API。",
+    summaryText: pending.length + " 回合待摘要，" + periods.length + " 个阶段待更新；预计至少 " + (pending.length + bucketCount) + " 次 API 调用（补摘要后可能识别出新阶段），直接导出不调用 API。",
   };
 }
 
@@ -361,18 +438,50 @@ export async function completeExport(j, { snapshotId, precheck } = {}) {
     }
     const view = { ...j.db, records: j.db.records.filter((r) => allowed.has(r.id)) };
     const frozenSrc = j.src.filter((s) => snapshot.sourceVersions.some((v) => v.id === s.id && v.hash === s.hash));
-    snapshot.periods ??= stalePeriods(view, frozenSrc);
+    const isGroup = detectIsGroup(j);
+    snapshot.periods ??= stalePeriods(view, frozenSrc, isGroup);
+    if (isGroup) snapshot.doneBuckets ??= [];
     for (const period of snapshot.periods) {
       if (snapshot.donePeriods.includes(period)) continue;
       current();
       if (j.stopped) break;
-      const draft = await j._archiveDraft(() => archiveInput(view, period), { period });
-      current();
-      j.db.archiveDrafts ??= [];
-      j.db.archiveDrafts = j.db.archiveDrafts.filter((d) => d.id !== draft.id);
-      j.db.archiveDrafts.push(draft);
-      snapshot.donePeriods.push(period);
-      await j.save();
+      if (isGroup) {
+        const buckets = pendingBuckets(view, period);
+        for (const bucket of buckets) {
+          if (snapshot.doneBuckets.includes(bucket.scopeKey)) continue;
+          current();
+          if (j.stopped) break;
+          const draft = await j._archiveDraft(() => bucket, {
+            period,
+            scopeKey: bucket.scopeKey,
+            scopeKind: bucket.scopeKind,
+            knownBy: bucket.knownBy,
+            dirty: false,
+            dirtyReason: null,
+            dirtyFloors: [],
+            dirtyRecordIds: [],
+            needsUpdate: false,
+            errata: [],
+          });
+          current();
+          j.db.archiveDrafts ??= [];
+          j.db.archiveDrafts = j.db.archiveDrafts.filter((d) => d.id !== draft.id);
+          j.db.archiveDrafts.push(draft);
+          snapshot.doneBuckets.push(bucket.scopeKey);
+          await j.save();
+        }
+        if (j.stopped) break;
+        snapshot.donePeriods.push(period);
+        await j.save();
+      } else {
+        const draft = await j._archiveDraft(() => archiveInput(view, period), { period });
+        current();
+        j.db.archiveDrafts ??= [];
+        j.db.archiveDrafts = j.db.archiveDrafts.filter((d) => d.id !== draft.id);
+        j.db.archiveDrafts.push(draft);
+        snapshot.donePeriods.push(period);
+        await j.save();
+      }
     }
     snapshot.status = j.stopped ? "paused" : "done";
     if (snapshot.status === "done") {

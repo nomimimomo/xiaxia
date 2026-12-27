@@ -1,5 +1,5 @@
 import * as M from "./model.js";
-import { archiveRangeInput } from "./archive.js";
+import { archiveInput, archiveRangeInput } from "./archive.js";
 import { singleTurn } from "./tasks.js";
 import { auditHiddenRange, verifyScopeFingerprint } from "./external-hidden.js";
 
@@ -281,7 +281,21 @@ async function extractRedo(j, start, end, ranges) {
   }
 }
 
-export function stalePeriods(db, src) {
+export function pendingBuckets(db, period) {
+  const branch = M.activeBranchId(db);
+  const existing = db.archives.filter(a => !a.imported && (a.branchId ?? M.DEFAULT_BRANCH_ID) === branch && a.period === period);
+  if (!db.records.some(r => M.contextEligible(db, r, { allowRetired: true }) &&
+      !r.date?.conflict && r.date?.value?.startsWith(period))) return [];
+  return archiveInput(db, period, { isGroup: true }).buckets.flatMap(input => {
+    const old = existing.find(a => a.scopeKey === input.scopeKey);
+    if (old?.manual || old?.protected || old?.manualLock) return [];
+    if (old?.valid && !old.needsUpdate && !old.dirty && old.sources?.length === input.sources.length &&
+        old.sources.every((s,i) => s.id === input.sources[i].id && s.revision === input.sources[i].revision)) return [];
+    return [{ ...input, id: old?.id }];
+  });
+}
+
+export function stalePeriods(db, src, isGroup = false) {
   const now = M.currentStoryDate(db, src);
   const number = (v) => Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7) || 1);
   const branchId = M.activeBranchId(db);
@@ -290,6 +304,7 @@ export function stalePeriods(db, src) {
     .map((r) => r.date.value.length === 4 || (now && number(now) - number(r.date.value) >= db.settings.yearAge)
       ? r.date.value.slice(0, 4) : r.date.value.slice(0, 7)))].sort();
   return periods.filter((period) => {
+    if (isGroup) return pendingBuckets(db, period).length > 0;
     const old = db.archives.find((a) => !a.imported && (a.branchId ?? M.DEFAULT_BRANCH_ID) === branchId && a.period === period);
     return !old?.manual && !old?.protected && (!old?.valid || old.needsUpdate);
   });
@@ -307,16 +322,29 @@ export async function consolidate(j) {
   try {
     await j.refresh();
     if (epoch !== j.epoch || token !== j.runToken) return;
-    const periods = stalePeriods(j.db, j.src);
+    const ctx = j.context?.() ?? {};
+    const isGroup = !!(ctx.isGroup || j.db.isGroup || (ctx.groupId != null && ctx.groupId !== ""));
+    const periods = stalePeriods(j.db, j.src, isGroup);
+    const jobs = periods.flatMap(period => isGroup
+      ? pendingBuckets(j.db, period).map(({ scopeKey }) => ({ period, scopeKey }))
+      : [{ period }]);
     if (!periods.length) {
       j.setTaskState?.({ running: false, kind: "consolidate", outcome: "empty", phase: "", message: "没有待更新的可靠剧情阶段；已有最新总结、受保护或日期待确认。" });
       return;
     }
-    j.setTaskState?.({ running: true, kind: "consolidate", outcome: "running", done: 0, total: periods.length, failed: 0 });
-    for (const period of periods) {
+    j.setTaskState?.({ running: true, kind: "consolidate", outcome: "running", done: 0, total: jobs.length, failed: 0 });
+    for (const { period, scopeKey } of jobs) {
       if (j.stopped || token !== j.runToken || epoch !== j.epoch) break;
       j.setTaskState?.({ phase: "正在整理 " + period, message: "正在生成阶段总结草稿…" });
-      const draft = await j.archive(period, { parentToken: token });
+      const metadata = { period };
+      const draft = !isGroup ? await j.archive(period, { parentToken: token })
+        : await j._archiveDraft(() => {
+          const input = pendingBuckets(j.db, period).find(b => b.scopeKey === scopeKey);
+          if (!input) throw Error("Archive scope changed");
+          Object.assign(metadata, { scopeKey, scopeKind: input.scopeKind, knownBy: input.knownBy,
+            dirty: false, dirtyReason: null, dirtyFloors: [], dirtyRecordIds: [], needsUpdate: false, errata: [] });
+          return input;
+        }, metadata, { parentToken: token });
       if (j.stopped || token !== j.runToken || epoch !== j.epoch) break;
       j.db.archiveDrafts ??= [];
       j.db.archiveDrafts = j.db.archiveDrafts.filter((x) => x.id !== draft.id);

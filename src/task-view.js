@@ -1,3 +1,4 @@
+import { adoptReviewedBatch } from "./tasks.js";
 import { activeBranchId, DEFAULT_BRANCH_ID, pendingTurns } from "./model.js";
 import { formatDateLabel } from "./time.js";
 import * as Organize from "./organize.js";
@@ -46,6 +47,20 @@ function renderDrafts(ui, parent, action) {
   }
   for (const task of db.tasks ?? []) {
     if (!local(task)) continue;
+    const uncertain = task.uncertainBatches?.length;
+    if (uncertain || task.quarantinedDrafts?.length) {
+      const row = E("div", undefined, "sj-inline-row");
+      for (const item of [...(task.quarantinedDrafts ?? []), ...(task.uncertainBatches ?? [])]) {
+        row.append(E("span", [...new Set(item.floorRange)].join("–") + " 楼"));
+        if (item.review && !task.regenerate) action(row, "采用", () => adoptReviewedBatch(j, task, item));
+        if (item.raw) row.append(E("p", item.raw.replace(/\bunknown\b/gi, ""), "sj-narrative"));
+      }
+      action(row, "重试", () => {
+        if (uncertain && !globalThis.confirm?.("请求可能已扣费，确认重新发送？")) return;
+        return j.resumeTask(task.id);
+      });
+      parent.append(row);
+    }
     for (const draft of task.drafts ?? []) {
       if (draft.accepted || (draft.branchId && draft.branchId !== branch)) continue;
       const floors = [...new Set(draft.floorRange ?? [])].join("–");

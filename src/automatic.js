@@ -1,3 +1,4 @@
+import { classifyBatchError, parseRetryAfterMs } from "./batch-resilience.js";
 import {
   activeBranchId,
   isTurnArchived,
@@ -55,7 +56,7 @@ function isTurnFailure(e) {
 }
 
 function connectionKey(j) {
-  return JSON.stringify([j.epoch, j.owner, j.db.settings.apiMode ?? "", j.db.settings.profile ?? ""]);
+  return JSON.stringify([j.epoch, j.owner, j.db.settings.connectionId, j.db.settings.apiMode ?? "", j.db.settings.profile ?? ""]);
 }
 
 function markConnectionBlocked(j, conn) {
@@ -70,16 +71,16 @@ function markConnectionBlocked(j, conn) {
 export function retryDelay(e, count, now = Date.now()) {
   if (!e) return null;
   const status = errorStatus(e);
-  const safe = status === 429 || (status >= 500 && status < 600 && e.executed === false)
+  const info = classifyBatchError(e, { wasDispatched: true, nowMs: now });
+  if (info.kind === "uncertain_in_flight") return null;
+  const safe = info.kind === "rate_limit" || (status >= 500 && status < 600 && e.executed === false)
     || (!status && e.code === "ETIMEDOUT" && e.phase === "connect");
   if (!safe || count >= 3 || e.executed === true || e.invalidConfig || e.configInvalid || isContentBlock(e) || e.pendingSave) return null;
   const after = e.retryAfter
     ?? e.response?.headers?.get?.("Retry-After")
     ?? e.response?.headers?.["Retry-After"]
     ?? e.response?.headers?.["retry-after"];
-  const rawAfter = after === "" || after == null ? NaN : Number(after);
-  const wait = Number.isFinite(rawAfter) ? rawAfter * 1000 : Date.parse(after) - now;
-  return Math.max(count === 1 ? 2000 : 8000, wait || 0);
+  return Math.max(parseRetryAfterMs(after, now) ?? 0, count === 1 ? 2000 : 8000);
 }
 
 export function clearAutomatic(j) {
@@ -89,7 +90,7 @@ export function clearAutomatic(j) {
 }
 
 function scope(j) {
-  return JSON.stringify([j.epoch,j.owner,j.db.bookId,activeBranchId(j.db),j.db.settings.apiMode,j.db.settings.profile]);
+  return JSON.stringify([j.epoch,j.owner,j.db.bookId,activeBranchId(j.db),j.db.settings.connectionId,j.db.settings.apiMode,j.db.settings.profile]);
 }
 
 export async function summarizeCompleted(j, ids) {
@@ -126,7 +127,10 @@ async function drain(j,q) {
     q.timer.unref?.();
   };
   if (!current() || q.running || q.blocked) return;
-  if (busy()) return wake(500);
+  const uncertain = () => j.db.tasks?.some(t => !t.imported && t.owner === j.owner &&
+    t.branchId === activeBranchId(j.db) && t.uncertainBatches?.length);
+  if (uncertain()) return;
+  if (busy() || globalThis.document?.hidden || globalThis.navigator?.onLine === false) return wake(500);
   q.running = true;
   try {
     await j.refresh();
@@ -149,7 +153,7 @@ async function drain(j,q) {
     for (const k of q.retries.keys()) if (!live.has(k)) q.retries.delete(k);
     for (const k of Object.keys(attempts)) if (!live.has(k) && attempts[k]?.state === "done") delete attempts[k];
     for (const turn of turns) {
-      if (!current() || busy()) break;
+      if (!current() || busy() || uncertain()) break;
       const key = keyOf(turn);
       const retry = q.retries.get(key);
       if (retry) {
@@ -193,7 +197,7 @@ async function drain(j,q) {
     }
   } finally {
     q.running = false;
-    if (current() && !q.blocked) {
+    if (current() && !q.blocked && !uncertain()) {
       if (q.events.size) wake(100);
       else if (q.retries.size) wake(Math.min(...Array.from(q.retries.values(),r=>r.at))-Date.now());
     }

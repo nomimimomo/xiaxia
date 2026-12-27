@@ -1,3 +1,4 @@
+import { exportDiagnosticText } from "./env-compat.js";
 import { Journal } from "./journal.js";
 import { listBooks, readBook, openBookChat, isSameBook } from "./library.js";
 import { FloorSelection } from "./selection.js";
@@ -127,7 +128,10 @@ export class JournalUI {
         timeOut: 7000,
         onclick: () =>
           this.run(async () => {
-            if (!this.root.open) this.root.showModal();
+            if (!this.root.open) {
+              this.root.showModal();
+              this.viewport.update();
+            }
             if (this.view === "shelf" && this.liveJournal.hasActiveChat()) {
               await this.openCurrent();
             }
@@ -213,7 +217,10 @@ export class JournalUI {
   }
 
   async open() {
-    if (!this.root.open) this.root.showModal();
+    if (!this.root.open) {
+      this.root.showModal();
+      this.viewport.update();
+    }
     const currentOwner = this.liveJournal.identity();
     const hasChat = this.liveJournal.hasActiveChat();
     if (!this.liveJournal.db || this.liveJournal.owner !== currentOwner) {
@@ -759,11 +766,7 @@ export class JournalUI {
       );
       if (!res.ok) throw Error(`诊断报告已阻断（${res.blockedReason}）`);
       if (!assertNoSensitiveLeak(res.json)) throw Error("诊断报告未通过敏感信息检查");
-      try {
-        await this.copyText(res.json, p);
-      } catch {
-        this.download("sj-diag.json", res.report);
-      }
+      await exportDiagnosticText(res.json);
     });
     p.append(bar);
 

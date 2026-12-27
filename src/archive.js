@@ -1,8 +1,10 @@
 import { sortTimeline } from "./reading.js";
 import { contextEligible, activeBranchId, DEFAULT_BRANCH_ID, buildRpTurns, findTurnRecord, stripThinkAndReasoning } from "./model.js";
 
+import { blockedArchive, partitionSourcesByEpistemic } from "./epistemic-partition.js";
+
 function usableArchive(a, records) {
-  return !a.displayOnly && a.sources?.length && a.sources.every(s =>
+  return !blockedArchive(a) && !a.displayOnly && a.sources?.length && a.sources.every(s =>
     records.some(r => r.id === s.id && r.revision === s.revision));
 }
 
@@ -13,11 +15,26 @@ function orderedUnits(records, units) {
   return units.sort((a,b) => first(a)-first(b)).map(({date,text}) => ({date,text}));
 }
 
-export function archiveInput(db, period) {
+export function archiveInput(db, period, options = {}) {
   const records = sortTimeline(db.records.filter(
     (r) => contextEligible(db, r, { allowRetired: true }) && !r.date?.conflict && r.date?.value?.startsWith(period),
   ));
   if (!records.length) throw Error("该年月没有可整理的有效来源");
+  if (options.isGroup) {
+    const { buckets, deferredUnmerged } = partitionSourcesByEpistemic(records, options);
+    return {
+      deferredUnmerged,
+      buckets: buckets.map(({ records: subset, scopeKind, scopeKey, knownBy }) => ({
+        ...periodInput(db, period, subset),
+        scopeKind, knownBy,
+        scopeKey: (period.length === 4 ? "year:" : "month:") + period + ":" + scopeKey,
+      })),
+    };
+  }
+  return periodInput(db, period, records);
+}
+
+function periodInput(db, period, records) {
   const ids = new Set(records.map((r) => r.id)),
     covered = new Set(),
     units = [];

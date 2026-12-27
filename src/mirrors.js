@@ -3,6 +3,7 @@ import { fetchServerWorldInfo } from "./cross-tab-world-sync.js";
 import { activeBranchId, fingerprint, clone, exportBook, KEY } from "./model.js";
 import { validateBook } from "./transfer.js";
 import { setFloatingPromptDom, canonicalJson } from "./host-bridge.js";
+import { blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
 import { canSpeakerKnow } from "./epistemic.js";
 import { planWorldInfoDelta, hashProjContent } from "./world-delta.js";
 export { planWorldInfoDelta, hashProjContent };
@@ -375,12 +376,19 @@ export function buildWorldProjectionItems(db, plan) {
   const speaker = db.settings?.activeSpeaker ?? plan?.scope?.activeSpeaker ?? plan?.activeSpeaker;
   if (plan?.scope?.activeSpeaker && plan.scope.activeSpeaker !== speaker) return [];
   const records = new Map((db.records ?? []).map(r => [r.id, r]));
+  const archives = new Set(db.archives ?? []);
+  const groupId = plan?.scope?.groupId ?? db.groupId;
+  const isGroup = !!(db.isGroup || db.failClosedOnMissingSpeaker || plan?.scope?.isGroupChat || plan?.scope?.isGroup || (groupId != null && groupId !== ""));
   const entries = new Map(records);
   for (const list of [db.archives, db.events, db.anniversaries])
     for (const entry of list ?? []) entries.set(entry.id, entry);
   const items = new Map();
   for (const seg of plan?.segments ?? []) {
     const entry = entries.get(seg.id) ?? seg;
+    if (blockedArchive(entry)) continue;
+    if (archives.has(entry) && (isGroup || entry.scopeKind || speaker) &&
+        !filterConsolidatedForSpeaker([entry], { speaker, isGroup: isGroup || !!entry.scopeKind, recordsById: records }).length) continue;
+    if (isGroup && records.has(seg.id) && !visibleFloor(entry, speaker)) continue;
     if (!seg.id || entry.valid === false || entry.retired || entry.displayOnly ||
         (entry.branchId && entry.branchId !== activeBranchId(db)) ||
         !canSpeakerKnow(entry, speaker) || !canSpeakerKnow(seg, speaker)) continue;

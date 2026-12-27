@@ -20,7 +20,10 @@
   left: var(--sj-panel-left, 2vw) !important;
   top: var(--sj-panel-top, 2dvh) !important;
   width: var(--sj-panel-width, 96vw) !important;
-  height: var(--sj-panel-height, 96dvh) !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  height: var(--sj-vv-height, 100dvh) !important;
+  height: var(--sj-panel-height, var(--sj-vv-height, 100dvh)) !important;
   max-width: none !important;
   max-height: none !important;
   min-width: 0 !important;
@@ -1316,7 +1319,7 @@
 }
 #sj-journal .sj-bar--sticky {
   position: sticky;
-  bottom: 0;
+  bottom: var(--sj-kb-inset, 0px);
   padding-top: var(--sj-sp-2);
   padding-bottom: max(var(--sj-sp-3), env(safe-area-inset-bottom));
   background: var(--sj-paper);
@@ -1617,3 +1620,45 @@
   border-radius: var(--sj-sp-1);
   padding-inline: var(--sj-sp-1);
 }
+
+html.sj-modal-open,
+html.sj-modal-open body,
+#sj-journal,
+#sj-journal .sj-scroll {
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+}
+#sj-journal :is(input, textarea, [contenteditable="true"]) {
+  scroll-margin-bottom: calc(3 * var(--sj-sp-6) + var(--sj-sp-2));
+}
+/* panelRect already fits the visual viewport. Avoid lifting the footer twice. */
+#sj-journal.sj-viewport-bound .sj-sheet {
+  --sj-kb-inset: 0px;
+}
+@media (max-width: 480px) {
+  #sj-journal :is(.sj-icon-btn, .sj-rail button, .sj-track button) {
+    min-height: 40px;
+    min-width: 40px;
+  }
+  #sj-journal :is(.sj-chip, .sj-crumb-btn) {
+    position: relative;
+    min-height: 32px;
+    z-index: 1;
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #sj-journal :is(.sj-chip, .sj-crumb-btn)::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 100%;
+    min-height: 40px;
+    background: transparent;
+  }
+}
+
+#sj-journal.sj-compact-keyboard > :is(nav, footer) { display: none; }

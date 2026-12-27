@@ -1,3 +1,38 @@
+import { evaluateCommitGate } from "./commit-gate.js";
+import { classifyBatchError, createBatchControllerState, stepBatchController } from "./batch-resilience.js";
+import { parseStructuredSummaryV2, stripReasoningAndFences } from "./summary-parser-v2.js";
+
+function batchPaused() {
+  return globalThis.document?.hidden || globalThis.document?.visibilityState === "hidden" ||
+    globalThis.navigator?.onLine === false;
+}
+
+function inspectResponse(raw, result, expectedFloorIds, finishReason) {
+  const clean = stripReasoningAndFences(raw);
+  let flags = {};
+  if (/^(?:\{|\[\s*(?:\{|\]|$))/.test(clean)) {
+    try {
+      const json = JSON.parse(clean);
+      const rows = Array.isArray(json) ? json : [json];
+      for (const row of rows) {
+        const parsed = parseStructuredSummaryV2(row);
+        if (typeof (row?.summary ?? row?.text ?? row?.content) !== "string" || parsed.parseTier !== "json_strict" || row.parseTier === "invalid_json_structure" ||
+            (!Array.isArray(json) && row.id && !expectedFloorIds.includes(row.id)))
+          flags.parseTier = "invalid_json_structure";
+        flags.truncated ||= row?.truncated === true || /^(length|max_tokens)$/i.test(row?.finishReason);
+        flags.needsReview ||= row?.needsReview === true;
+      }
+    } catch {
+      flags = { parseTier: "invalid_json_structure", truncated: !/[}\]]$/.test(clean) ||
+        clean.startsWith("[") && !clean.endsWith("]") };
+    }
+  } else {
+    flags = parseStructuredSummaryV2(clean);
+    if (!flags.summary) flags.parseTier = "invalid_json_structure";
+  }
+  return evaluateCommitGate({ ...flags, good: result.good }, { expectedFloorIds, finishReason });
+}
+
 import {
   KEY,
   DEFAULT_BRANCH_ID,
@@ -873,6 +908,9 @@ async function runSummaryTaskInner(
       throw Error("该任务属于其他记忆分支，请切换到对应分支或重新发起整理");
     if (!task.prompt || !task.settings)
       throw Error("旧任务没有完整执行快照，请重新选择范围");
+    task.requeueFloorIds = [];
+    task.quarantinedDrafts = [];
+    task.uncertainBatches = [];
     task.failed = [];
     task.paused = false;
     for (const b of task.batches ?? []) {
@@ -1135,6 +1173,7 @@ async function runSummaryTaskInner(
 
     const beforeTask = clone(j.db);
     const initialDoneCount = task.done.length;
+    let limit = 50;
     const processedKeys = new Set();
     const createdRecordIds = new Set();
     j.onUpdate?.();
@@ -1168,10 +1207,17 @@ async function runSummaryTaskInner(
         let input = "";
         const maxPerCall = task.single
           ? 1
-          : Math.max(1, Math.min(50, pendingInBatch.length));
+          : Math.max(1, Math.min(limit, pendingInBatch.length));
 
         while (pendingInBatch.length && group.length < maxPerCall) {
           const target = pendingInBatch[0];
+          if (j.db.tasks.some(other => other !== task && !other.imported && other.owner === owner &&
+              other.uncertainBatches?.some(b => b.keys.includes(target.compositeKey)))) {
+            fail(target, "请先确认在途请求");
+            pendingInBatch.shift();
+            batchHadError = true;
+            continue;
+          }
           const taskSrc = buildTaskSrc(
             j,
             task.includeExternalHidden,
@@ -1262,17 +1308,54 @@ async function runSummaryTaskInner(
         });
 
         let lastRaw = "";
+        let dispatched = false;
+        const keys = group.map(x => x.target.compositeKey);
+        const isolate = (reason, uncertain = false) => {
+          const list = uncertain ? (task.uncertainBatches ??= []) : (task.quarantinedDrafts ??= []);
+          list.push({ keys, floorRange: [firstFloor, lastFloor], reason, raw: lastRaw });
+          for (const x of group) fail(x.target, reason, lastRaw);
+          batchHadError = true;
+        };
+        const shrink = () => {
+          const next = stepBatchController(createBatchControllerState({ batchSize: group.length }),
+            { type: "BATCH_TRUNCATED_OR_OVERFLOW" });
+          limit = next.batchSize;
+          if (next.quarantine) isolate("单回合超限");
+          else pendingInBatch.unshift(...group.map(x => x.target));
+        };
         try {
           const systemPrompt = input.slice(0, input.lastIndexOf("\n"));
           assert();
-          const raw = j.raceCancel
+          const suspended = batchPaused();
+          while (batchPaused() && !j.stopped && !j.paused && j.runToken === runToken) {
+            await new Promise(resolve => setTimeout(resolve, 250));
+            if (j.stopped || j.runToken !== runToken) break;
+            assert();
+          }
+          if (j.stopped || j.paused || j.runToken !== runToken) break;
+          if (suspended) {
+            pendingInBatch.unshift(...group.map(x => x.target));
+            continue;
+          }
+          const previousResponse = j.lastResponse;
+          dispatched = true;
+          const response = j.raceCancel
             ? await j.raceCancel(j.request(input, s, systemPrompt))
             : await j.request(input, s, systemPrompt);
           assert();
+          dispatched = false;
+          const raw = typeof response === "string" ? response : response?.text;
+          const finishReason = response?.finishReason ??
+            (previousResponse !== j.lastResponse ? j.lastResponse?.finishReason : undefined);
+          if (/^(length|max_tokens)$/i.test(finishReason)) {
+            lastRaw = String(raw ?? "").slice(0, 12000);
+            shrink();
+            continue;
+          }
           if (typeof raw !== "string" || !raw.trim()) throw Error("模型返回为空");
           lastRaw = raw.slice(0, 12000);
           task.raw = raw.slice(0, 30000);
-          const result = task.single
+          const result = task.single && !/^\[\s*\{/.test(stripReasoningAndFences(raw))
             ? (() => {
                 const parsed = parseStructuredSummary(raw.trim());
                 return {
@@ -1309,6 +1392,23 @@ async function runSummaryTaskInner(
           await j.refresh();
           assert();
 
+          const gate = inspectResponse(raw, result, group.map(x => x.primary.id), finishReason);
+          if (gate.shouldHalveBatch) {
+            shrink();
+            continue;
+          }
+          if (gate.decision === "partial_requeue" && result.good.length &&
+              evaluateCommitGate(result, {expectedFloorIds: result.good.map(x => x.id)}).canWriteRecords) {
+            // The normal failed-target queue resumes only missing turns on explicit retry.
+            task.requeueFloorIds ??= [];
+            task.requeueFloorIds.push(...gate.missingFloorIds);
+          } else if (!gate.canWriteRecords) {
+            isolate(gate.decision === "quarantine_review" ? "待审阅" : "摘要不完整");
+            if (gate.decision === "quarantine_review" && !gate.missingFloorIds.length) {
+              task.quarantinedDrafts.at(-1).review = result.good.map(({id, text}) => ({id, text}));
+            }
+            continue;
+          }
           const postTaskSrc = buildTaskSrc(
             j,
             task.includeExternalHidden,
@@ -1448,7 +1548,7 @@ async function runSummaryTaskInner(
           if (epoch !== j.epoch || j.owner !== owner) {
             throw Error("存档已切换，取消旧任务");
           }
-          if (isCancelError(e, j, runToken)) {
+          if (isCancelError(e, j, runToken) && !(dispatched && e?.name === "TypeError" && !j.stopped)) {
             // Clean user cancellation (including SillyTavern "Clicked stop button"):
             // DO NOT pollute task.failed with stop-button errors; unwind cleanly!
             j.stopped = true;
@@ -1458,12 +1558,24 @@ async function runSummaryTaskInner(
           }
           assert();
           batchHadError = true;
+          const info = classifyBatchError(e, { wasDispatched: dispatched });
+          if (dispatched && info.kind === "uncertain_in_flight") {
+            isolate("请求结果待确认", true);
+            requestError = e;
+            j.paused = true;
+            break;
+          }
+          if (dispatched && (info.shouldHalveBatch || /^(length|max_tokens)$/i.test(e.finishReason))) {
+            shrink();
+            continue;
+          }
+          if (info.kind === "auth_fatal" && resolvedTrigger !== "auto") j.paused = true;
           requestError = e;
           batch.error = e.message;
           for (const x of group) fail(x.target, e.message, lastRaw);
           log(j.db, modeLabel, `第 ${bIdx + 1}/${totalBatches} 项失败：${e.message}`);
         }
-        if (j.stopped || j.runToken !== runToken) break;
+        if (j.stopped || j.paused || j.runToken !== runToken) break;
         assert();
         if (!batchHadError || task.done.length > prevDoneCount) {
           for (const g of group) processedKeys.add(g.target.compositeKey);
@@ -1617,7 +1729,7 @@ async function runSummaryTaskInner(
     }
     assert();
     clearPendingTaskSaves(j, task.id);
-    await j.hide();
+    if (!task.failed.length && !task.uncertainBatches?.length && !task.quarantinedDrafts?.length) await j.hide();
     assert();
     await j.inject();
 
@@ -1691,4 +1803,27 @@ async function runSummaryTaskInner(
       pruneTasks(j.db);
     }
   }
+}
+
+export async function adoptReviewedBatch(j, task, item) {
+  j.assertEnabled?.();
+  await j.refresh();
+  return j.change(db => {
+    const branchId = activeBranchId(db);
+    if (!db.tasks.includes(task) || task.imported || task.owner !== j.owner ||
+        task.branchId !== branchId || !task.quarantinedDrafts.includes(item) ||
+        !item.review?.length || item.review.length !== item.keys.length) throw Error("草稿已变化");
+    for (const output of item.review) {
+      const target = task.targets.find(t => item.keys.includes(t.compositeKey) &&
+        (t.sourceId ?? t.id) === output.id);
+      const turn = target && resolveTurnForTarget(db, j.src, target);
+      if (!turn || !output.text?.trim() || findTurnRecord(db, turn, branchId) ||
+          !upsert(db, turn, output.text, { branchId, method: "manual", manual: true }))
+        throw Error("原文或摘要已变化");
+      markTargetDone(task, target);
+      task.failed = task.failed.filter(f => f.id !== output.id);
+    }
+    task.quarantinedDrafts = task.quarantinedDrafts.filter(x => x !== item);
+    if (task.done.length === task.targets.length) task.status = "done";
+  }, "采用摘要");
 }

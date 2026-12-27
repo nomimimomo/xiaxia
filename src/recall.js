@@ -1,3 +1,4 @@
+import { blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
 import { getOrBuildDerived } from "./derived-cache.js";
 import { buildRecallIndex, queryRecallIndex } from "./recall-index.js";
 import { sha256Fallback } from "./crypto.js";
@@ -257,6 +258,13 @@ function collectRecallItems(db) {
 
 function respectsEpistemicVisibility(item, activeSpeakers, recordsById, options = {}) {
   const target = item?.raw ?? item;
+  if (blockedArchive(target)) return false;
+  if (options.failClosedOnMissingSpeaker) {
+    if (!activeSpeakers?.length) return false;
+    return activeSpeakers.every(speaker => item.tier === "floor" && !target.sources?.length
+      ? visibleFloor(target, speaker)
+      : filterConsolidatedForSpeaker([target], { speaker, isGroup: true, recordsById }).length);
+  }
   if (Array.isArray(activeSpeakers) && activeSpeakers.length > 0) {
     return activeSpeakers.every((who) =>
       canSpeakerKnowWithSources(target, who, recordsById, options),
@@ -304,7 +312,7 @@ export function recallNaturalMemories({
   for (const r of store.records ?? []) {
     if (r?.id && !r.displayOnly && r.valid !== false) recordsById.set(r.id, r);
   }
-  const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker || context?.groupId) };
+  const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker || store.isGroup || store.failClosedOnMissingSpeaker || context?.isGroupChat || (store.groupId != null && store.groupId !== "") || (context?.groupId != null && context.groupId !== "")) };
   const currentFloor = chat.length - 1;
   const delivered = alreadyDeliveredFloors instanceof Set
     ? alreadyDeliveredFloors
@@ -327,14 +335,18 @@ export function recallNaturalMemories({
   // 6. 候选集内部跨层级贪心去重（overlap >= 0.5 跳过）
   candidates.sort((a, b) => b.score - a.score);
   const picked = [];
-  const covered = new Set();
+  const covered = new Set(), coveredIds = new Set();
   for (const cand of candidates) {
+    const refs = cand.item.sources ?? cand.item.raw?.sources;
+    const ids = refs?.length ? refs.map(ref => ref?.id ?? ref) : [cand.item.id];
+    if (ids.some(id => id && coveredIds.has(id))) continue;
     const floors = Array.isArray(cand.item.coveredFloors) ? cand.item.coveredFloors : [];
     if (floors.length > 0) {
       const hit = floors.filter((f) => covered.has(f)).length;
       if (hit / floors.length >= 0.5) continue;
     }
     picked.push(cand);
+    for (const id of ids) if (id) coveredIds.add(id);
     for (const f of floors) covered.add(f);
     if (picked.length >= maxResults) break;
   }

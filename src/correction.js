@@ -1,3 +1,4 @@
+import { blockedArchive, floorScope, propagateFloorCorrectionToBuckets } from "./epistemic-partition.js";
 import { sha256Fallback } from "./crypto.js";
 
 const DEFAULT_SENTINEL = ["<!-- SJ:BEGIN -->", "<!-- SJ:END -->"];
@@ -32,7 +33,7 @@ function getArchiveSourceFloors(archive, recordsById) {
 function archiveMatchesTarget(archive, { recordId, floor }, recordsById) {
   if (recordId) {
     const ids = getArchiveSourceIds(archive);
-    if (ids.includes(recordId)) return true;
+    if (ids.length) return ids.includes(recordId);
   }
   if (Number.isInteger(floor) && floor >= 0) {
     const floors = getArchiveSourceFloors(archive, recordsById);
@@ -151,6 +152,7 @@ export function compileDeliveryBundle(
 
   for (const a of archives) {
     if (!a || a.valid === false) continue;
+    if (blockedArchive(a)) continue;
     const isDirty =
       (Array.isArray(a.dirtyFloors) && a.dirtyFloors.length > 0) ||
       (Array.isArray(a.dirtyRecordIds) && a.dirtyRecordIds.length > 0);
@@ -240,6 +242,7 @@ export function propagateFloorCorrection(db, target, newRecord, options = {}) {
   const { recordId, floor, sourceId, oldRecord } = resolveTarget(db, target, newRecord);
   const key = getErrataKey({ recordId, floor });
   const prevErr = db.errata[key];
+  const prior = oldRecord && oldRecord !== newRecord ? floorScope(oldRecord).scopeKey : undefined;
   const oldText = String(oldRecord?.text ?? oldRecord?.summary ?? "").trim();
   const correctedSummary = String(
     newRecord?.text ?? newRecord?.summary ?? (typeof newRecord === "string" ? newRecord : ""),
@@ -247,7 +250,13 @@ export function propagateFloorCorrection(db, target, newRecord, options = {}) {
 
   if (oldRecord && newRecord && typeof newRecord === "object") {
     if (correctedSummary) oldRecord.text = correctedSummary;
-    if (newRecord.epistemic !== undefined) oldRecord.epistemic = newRecord.epistemic;
+    if (newRecord.epistemic !== undefined) oldRecord.epistemic = { ...oldRecord.epistemic, ...newRecord.epistemic };
+    for (const field of ["knownBy", "restricted"]) {
+      if (newRecord[field] === undefined) continue;
+      oldRecord[field] = newRecord[field];
+      if (oldRecord.epistemic && newRecord.epistemic?.[field] === undefined)
+        oldRecord.epistemic = { ...oldRecord.epistemic, [field]: newRecord[field] };
+    }
     oldRecord.revision = Number(oldRecord.revision ?? 1) + (oldRecord === newRecord ? 0 : 1);
   } else if (newRecord && typeof newRecord === "object" && !oldRecord && newRecord.id) {
     db.records.push(newRecord);
@@ -272,13 +281,13 @@ export function propagateFloorCorrection(db, target, newRecord, options = {}) {
   for (const a of db.archives) {
     if (!a || a.valid === false) continue;
     if (!archiveMatchesTarget(a, { recordId, floor }, recordsById)) continue;
-    if (Number.isInteger(floor) && floor >= 0) {
-      a.dirtyFloors = [...new Set([...(a.dirtyFloors ?? []), floor])];
-    }
-    if (recordId) {
-      a.dirtyRecordIds = [...new Set([...(a.dirtyRecordIds ?? []), recordId])];
-    }
-    affectedArchives.push(a.period ?? a.id ?? "");
+    const [updated] = propagateFloorCorrectionToBuckets([a], {
+      recordId, floorId: floor, patchText: correctedSummary, now: db.errata[key].updatedAt,
+      oldScopeKey: options.oldScopeKey ?? a.scopeKey ?? prior,
+      newScopeKey: options.newScopeKey ?? floorScope(oldRecord ?? newRecord).scopeKey,
+    });
+    Object.assign(a, updated);
+    affectedArchives.push(a.scopeKey ?? a.period ?? a.id ?? "");
     if (typeof a.period === "string" && a.period.length === 4) {
       affectedYears.push(a.period);
     } else if (typeof a.period === "string" && /^\d{4}-\d{2}$/.test(a.period)) {
@@ -314,9 +323,10 @@ export function assertRebuildAllowed(archive, { force = false } = {}) {
 export function clearArchiveDirtyAfterRebuild(db, periodKey, newArchive = null) {
   if (!db || !Array.isArray(db.archives)) return { cleared: false, removedErrataKeys: [] };
   const target = db.archives.find(
-    (a) => a && a.valid !== false && (a.period === periodKey || a.id === periodKey),
+    (a) => a && a.valid !== false && (a.scopeKey === periodKey || (!a.scopeKey && a.period === periodKey) || a.id === periodKey),
   );
-  if (!target) return { cleared: false, removedErrataKeys: [] };
+  if (!target || (blockedArchive(target) && (!newArchive?.text || !Array.isArray(newArchive.sources))))
+    return { cleared: false, removedErrataKeys: [] };
 
   const dirtyFloors = new Set(target.dirtyFloors ?? []);
   const dirtyRecordIds = new Set(target.dirtyRecordIds ?? []);
@@ -326,6 +336,8 @@ export function clearArchiveDirtyAfterRebuild(db, periodKey, newArchive = null) 
     if (Array.isArray(newArchive.sources)) target.sources = newArchive.sources;
     if (Array.isArray(newArchive.sourceFloors)) target.sourceFloors = newArchive.sourceFloors;
   }
+  target.dirty = false;
+  target.dirtyReason = null;
   target.dirtyFloors = [];
   target.dirtyRecordIds = [];
   target.revision = Number(target.revision ?? 0) + 1;

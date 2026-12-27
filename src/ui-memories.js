@@ -5,6 +5,8 @@ import { memoryRows, sortTimeline } from "./reading.js";
 import { captureAnchor, restoreAnchor } from "./reading-nav.js";
 import { clearArchiveDirtyAfterRebuild } from "./correction.js";
 import { filterSummariesForView, applyPromiseResolution, PROMISE_ACTIONS_BY_KIND, getPromiseFactKind } from "./pov-promises.js";
+import { filterAuthorizedEntries, extractQuickFilterFacets, applyMemoryQuickFilter } from "./memory-filter.js";
+import { resolveEntryToFloor } from "./jump-resolver.js";
 import { ReadingNavHost, SLIDING_THRESHOLD, buildReadingNavIndex, resolveReaderPresentation } from "./reading-nav-host.js";
 import { bindLongPress } from "./ui-gestures.js";
 import { E, disclosure, inlineConfirmButton } from "./ui-dom.js";
@@ -251,17 +253,43 @@ export function renderMemories(ui, parent) {
     if (fState.tab === "pov") {
       const povBar = E("div", undefined, "sj-chip-bar sj-chip-bar--sub");
       povBar.dataset.sjPovBar = "true";
-      const chars = (db.entityRegistry?.items ?? [])
+      const currentName = String(ui.j.context?.()?.name2 ?? "").trim().toLowerCase();
+      const recent = Array.isArray(ui.recentPovIds) ? ui.recentPovIds : (ui.recentPovIds = []);
+      const personRank = (e) => {
+        const nm = String(e?.name ?? "").trim().toLowerCase();
+        const isCurrent = currentName && (nm === currentName || (e?.aliases ?? []).some((a) => String(a).trim().toLowerCase() === currentName));
+        if (isCurrent) return 0;
+        const ri = recent.indexOf(e?.id);
+        if (ri !== -1) return 1 + ri;
+        if (e?.avatarKey) return 1000;
+        return 2000;
+      };
+      const allChars = (db.entityRegistry?.items ?? [])
         .filter((e) => e?.kind === "person")
-        .sort((a, b) => (b.avatarKey ? 1 : 0) - (a.avatarKey ? 1 : 0))
-        .slice(0, 12);
-      for (const ch of chars) {
+        .sort((a, b) => personRank(a) - personRank(b));
+      const selectChar = (ch) => {
+        fState.entityId = ch.id;
+        ui.recentPovIds = [ch.id, ...(ui.recentPovIds ?? []).filter((id) => id !== ch.id)].slice(0, 20);
+        ui.render();
+      };
+      for (const ch of allChars.slice(0, 8)) {
         const b = E("button", ch.name, "sj-chip");
         b.type = "button";
         b.dataset.entityId = ch.id;
         b.setAttribute("aria-pressed", String(fState.entityId === ch.id));
-        b.onclick = () => { fState.entityId = ch.id; ui.render(); };
+        b.onclick = () => selectChar(ch);
         povBar.append(b);
+      }
+      if (allChars.length > 8) {
+        const moreBtn = E("button", ui.povMoreOpen ? "收起人物" : "更多人物", "sj-chip sj-chip--muted");
+        moreBtn.type = "button";
+        moreBtn.dataset.sjPovMore = "true";
+        moreBtn.setAttribute("aria-expanded", String(Boolean(ui.povMoreOpen)));
+        moreBtn.onclick = () => {
+          ui.povMoreOpen = !ui.povMoreOpen;
+          ui.render();
+        };
+        povBar.append(moreBtn);
       }
       const legacyBtn = E(
         "button",
@@ -276,6 +304,77 @@ export function renderMemories(ui, parent) {
       };
       povBar.append(legacyBtn);
       parent.append(povBar);
+
+      if (ui.povMoreOpen && allChars.length > 8) {
+        const searchBox = E("div", undefined, "sj-pov-search");
+        const input = E("input");
+        input.type = "search";
+        input.dataset.sjPovSearch = "true";
+        input.placeholder = "搜姓名或别名";
+        input.value = ui.povSearchQuery ?? "";
+        const listEl = E("div", undefined, "sj-chip-bar sj-chip-bar--sub");
+        const renderFilteredChars = () => {
+          listEl.replaceChildren();
+          const q = String(input.value ?? "").trim().toLowerCase();
+          const matched = q
+            ? allChars.filter((ch) =>
+                String(ch.name ?? "").toLowerCase().includes(q) ||
+                (ch.aliases ?? []).some((a) => String(a ?? "").toLowerCase().includes(q)),
+              )
+            : allChars;
+          for (const ch of matched) {
+            const b = E("button", ch.name, "sj-chip");
+            b.type = "button";
+            b.dataset.entityId = ch.id;
+            b.setAttribute("aria-pressed", String(fState.entityId === ch.id));
+            b.onclick = () => selectChar(ch);
+            listEl.append(b);
+          }
+        };
+        input.oninput = () => {
+          ui.povSearchQuery = input.value;
+          renderFilteredChars();
+        };
+        renderFilteredChars();
+        searchBox.append(input, listEl);
+        parent.append(searchBox);
+      }
+    }
+
+    if (fState.tab === "all") {
+      const ctx = ui.j.context?.() ?? {};
+      const isGroup = ctx.groupId === 0 || Boolean(ctx.groupId);
+      const speaker = ui.j.db?.settings?.activeSpeaker ?? ctx.name2 ?? null;
+      const byId = new Map((db.records ?? []).map((rec) => [rec.id, rec]));
+      const authorized = filterAuthorizedEntries(rawItems, { speaker, isGroup, recordsById: byId });
+      const facets = extractQuickFilterFacets(authorized, { topN: 4 });
+      const qf = (ui.memQuickFilter ??= { actor: null, location: null, onlyImportant: false, onlyOpenLoop: false });
+      const hasFacets = facets.actors.length > 0 || facets.locations.length > 0 || facets.importantCount > 0;
+      if (hasFacets) {
+        const fBar = E("div", undefined, "sj-chip-bar sj-quick-facets");
+        const addChip = (label, active, onClick) => {
+          const btn = E("button", label, "sj-chip sj-chip--muted");
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", String(Boolean(active)));
+          btn.onclick = () => { onClick(); ui.render(); };
+          fBar.append(btn);
+        };
+        if (facets.importantCount > 0 || qf.onlyImportant) {
+          addChip("重要", qf.onlyImportant, () => { qf.onlyImportant = !qf.onlyImportant; });
+        }
+        for (const actor of facets.actors) {
+          addChip(actor, qf.actor === actor, () => { qf.actor = qf.actor === actor ? null : actor; });
+        }
+        for (const loc of facets.locations) {
+          addChip(loc, qf.location === loc, () => { qf.location = qf.location === loc ? null : loc; });
+        }
+        parent.append(fBar);
+      }
+      if (qf.actor || qf.location || qf.onlyImportant || qf.onlyOpenLoop) {
+        const filtered = applyMemoryQuickFilter(authorized, qf);
+        const keep = new Set(filtered.map((x) => x.id));
+        visibleRows = visibleRows.filter((x) => keep.has(x.value.id));
+      }
     }
   }
 
@@ -340,77 +439,6 @@ export function renderMemories(ui, parent) {
       }
     }
     renderMemoryRows(ui, parent, rowsToRender);
-    if (ui.memFilterState?.tab === "open_promises" && !ui.isReadonly()) {
-      const chatFloors = Array.isArray(ui.j.context?.().chat) ? ui.j.context().chat : [];
-      const promiseList = E("div", undefined, "sj-detail-list");
-      for (const row of visibleRows.slice(0, 20)) {
-        const r = row.value;
-        const kind = getPromiseFactKind(r) || "promise";
-        const actionDefs = PROMISE_ACTIONS_BY_KIND[kind] ?? PROMISE_ACTIONS_BY_KIND.promise;
-        const wrap = E("div", undefined, "sj-sub-panel");
-        const headRow = E("div", undefined, "sj-bar");
-        const targetText = r.epistemic?.targetDateText ?? r.targetDateText ?? "";
-        headRow.append(E("span", [targetText === "unknown" ? "" : targetText, `#${r.index ?? r.floor ?? 0}`].filter(Boolean).join(" · "), "sj-mono"));
-        const actRow = E("div", undefined, "sj-inline-row");
-        const pickerBox = E("div", undefined, "sj-promise-picker");
-        const resolve = async (opts) => {
-          if (typeof ui.j.resolvePromise === "function") return await ui.j.resolvePromise(r.id, opts);
-          return ui.j.change(
-            (nextDb) => applyPromiseResolution(nextDb, r.id, { chatFloors, ...opts }),
-            "跟进待处理条目",
-          );
-        };
-        pickerBox.hidden = true;
-        let pendingAction = null;
-        const floorInput = E("input");
-        floorInput.type = "number";
-        floorInput.min = "0";
-        floorInput.max = String(Math.max(0, chatFloors.length - 1));
-        floorInput.placeholder = "依据楼层号";
-        const previewEl = E("small", "输入楼层号后查看原文确认", "sj-help");
-        const updatePreview = () => {
-          const idx = Number(floorInput.value);
-          if (floorInput.value.trim() === "" || !Number.isInteger(idx) || idx < 0 || idx >= chatFloors.length) {
-            previewEl.textContent = "请输入有效楼层号";
-            return;
-          }
-          const rawMes = String(chatFloors[idx]?.mes ?? "").trim();
-          previewEl.textContent = rawMes ? `#${idx}：${rawMes.slice(0, 120)}` : `#${idx}：（空正文）`;
-        };
-        floorInput.oninput = updatePreview;
-        const confirmRow = E("div", undefined, "sj-inline-row");
-        const confirmBtn = ui.button(confirmRow, "确认", () => {
-          const idx = Number(floorInput.value);
-          if (floorInput.value.trim() === "" || !Number.isInteger(idx) || idx < 0 || idx >= chatFloors.length) {
-            previewEl.textContent = "楼层号无效";
-            return;
-          }
-          return resolve({ action: pendingAction, resolvedFloor: idx });
-        });
-        confirmBtn.className = "sj-mini-btn sj-btn-accent";
-        const cancelBtn = ui.button(confirmRow, "取消", () => {
-          pickerBox.hidden = true;
-          pendingAction = null;
-        });
-        cancelBtn.className = "sj-mini-btn";
-        pickerBox.append(floorInput, previewEl, confirmRow);
-        for (const def of actionDefs) {
-          const btn = ui.button(actRow, def.label, () => {
-            if (!def.needsFloor) {
-              return resolve({ action: def.action });
-            }
-            pendingAction = def.action;
-            pickerBox.hidden = false;
-            updatePreview();
-          });
-          btn.className = "sj-mini-btn";
-        }
-        headRow.append(actRow);
-        wrap.append(headRow, pickerBox);
-        promiseList.append(wrap);
-      }
-      parent.append(promiseList);
-    }
   } else if (activeRows.length) {
     parent.append(E("p", "暂无匹配记录", "sj-empty"));
   } else {
@@ -641,6 +669,31 @@ export function renderRecordCard(ui, parent, r) {
   const meta = card.querySelector(".sj-entry-meta");
   meta.textContent = metaParts.join(" · ");
   meta.title = meta.textContent;
+  if (!r.imported) {
+    if (meta.style) meta.style.cursor = "pointer";
+    meta.onclick = () => {
+      const chatNodes = globalThis.document?.querySelectorAll?.("#chat .mes[mesid]") ?? [];
+      const ids = [...chatNodes].map((el) => Number(el.getAttribute("mesid"))).filter(Number.isInteger);
+      const externalHiddenSet = new Set(
+        (ui.j.src ?? []).filter((s) => s.system && !s.owned).map((s) => s.index),
+      );
+      const target = resolveEntryToFloor(r, {
+        loadedMinMesId: ids.length ? Math.min(...ids) : undefined,
+        loadedMaxMesId: ids.length ? Math.max(...ids) : undefined,
+        externalHiddenSet,
+      });
+      if (target.status === "READY_TO_SCROLL") {
+        globalThis.document?.querySelector?.(`#chat .mes[mesid="${target.mesId}"]`)?.scrollIntoView?.({
+          behavior: "smooth",
+          block: "center",
+        });
+      } else if (target.status === "EXTERNALLY_HIDDEN") {
+        meta.textContent = `${metaParts.join(" · ")} · 外部隐藏`;
+      } else if (target.status === "NOT_LOADED_IN_DOM") {
+        meta.textContent = `${metaParts.join(" · ")} · 未加载`;
+      }
+    };
+  }
 
   let narrativeEl = null;
   if (r.retired) {
@@ -653,6 +706,89 @@ export function renderRecordCard(ui, parent, r) {
     );
   } else {
     narrativeEl = renderEditable(ui, card, r);
+  }
+
+  const promiseKind = getPromiseFactKind(r);
+  const isOpenPromise = Boolean(promiseKind && promiseKind !== "fact" && !r.resolution?.status);
+  if (r.resolution?.evidenceInvalid === true) {
+    const warnRow = E("div", undefined, "sj-inline-row sj-evidence-warn");
+    warnRow.append(E("span", "依据已失效", "sj-pill sj-pill--dirty"));
+    if (!ui.isReadonly()) {
+      const reopenBtn = ui.button(warnRow, "重选", async () => {
+        if (typeof ui.j.resolvePromise === "function") {
+          await ui.j.resolvePromise(r.id, { action: "reopen" });
+        } else {
+          await ui.j.change(
+            (nextDb) => applyPromiseResolution(nextDb, r.id, { action: "reopen" }),
+            "重选依据楼层",
+          );
+        }
+      });
+      reopenBtn.className = "sj-mini-btn";
+    }
+    card.append(warnRow);
+  } else if (isOpenPromise && !ui.isReadonly()) {
+    const chatFloors = Array.isArray(ui.j.context?.().chat) ? ui.j.context().chat : [];
+    const actionDefs = PROMISE_ACTIONS_BY_KIND[promiseKind] ?? PROMISE_ACTIONS_BY_KIND.promise;
+    const actRow = E("div", undefined, "sj-inline-row sj-promise-actions");
+    const pickerBox = E("div", undefined, "sj-promise-picker");
+    pickerBox.hidden = true;
+    let pendingAction = null;
+    const resolve = async (opts) => {
+      if (typeof ui.j.resolvePromise === "function") return await ui.j.resolvePromise(r.id, opts);
+      return ui.j.change(
+        (nextDb) => applyPromiseResolution(nextDb, r.id, { chatFloors, ...opts }),
+        "跟进待处理条目",
+      );
+    };
+    const floorInput = E("input");
+    floorInput.type = "number";
+    floorInput.min = "0";
+    floorInput.max = String(Math.max(0, chatFloors.length - 1));
+    floorInput.placeholder = "楼层号";
+    const previewEl = E("small", "", "sj-help");
+    const updatePreview = () => {
+      const rawVal = floorInput.value.trim();
+      if (!rawVal) {
+        previewEl.textContent = "";
+        return;
+      }
+      const idx = Number(rawVal);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= chatFloors.length) {
+        previewEl.textContent = "楼层号无效";
+        return;
+      }
+      const rawMes = String(chatFloors[idx]?.mes ?? "").trim();
+      previewEl.textContent = rawMes ? `#${idx}：${rawMes.slice(0, 120)}` : `#${idx}：（空）`;
+    };
+    floorInput.oninput = updatePreview;
+    const confirmRow = E("div", undefined, "sj-inline-row");
+    const confirmBtn = ui.button(confirmRow, "确认", () => {
+      const rawVal = floorInput.value.trim();
+      const idx = Number(rawVal);
+      if (!rawVal || !Number.isInteger(idx) || idx < 0 || idx >= chatFloors.length) {
+        previewEl.textContent = "楼层号无效";
+        return;
+      }
+      return resolve({ action: pendingAction, resolvedFloor: idx });
+    });
+    confirmBtn.className = "sj-mini-btn sj-btn-accent";
+    const cancelBtn = ui.button(confirmRow, "取消", () => {
+      pickerBox.hidden = true;
+      pendingAction = null;
+    });
+    cancelBtn.className = "sj-mini-btn";
+    pickerBox.append(floorInput, previewEl, confirmRow);
+    for (const def of actionDefs) {
+      const btn = ui.button(actRow, def.label, () => {
+        if (!def.needsFloor) return resolve({ action: def.action });
+        pendingAction = def.action;
+        pickerBox.hidden = false;
+        updatePreview();
+      });
+      btn.className = "sj-mini-btn";
+    }
+    card.append(actRow, pickerBox);
   }
 
   if (!ui.isReadonly()) {

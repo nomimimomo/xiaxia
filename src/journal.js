@@ -41,7 +41,7 @@ import {
 import * as M from "./model.js";
 import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
-import { applyPromiseResolution } from "./pov-promises.js";
+import { applyPromiseResolution, verifyPromiseEvidence } from "./pov-promises.js";
 import {propagateFloorCorrection} from "./correction.js";
 import { blockedArchive, floorScope } from "./epistemic-partition.js";
 import { bumpDerivedCacheEpoch, getDerivedCacheEpoch } from "./derived-cache.js";
@@ -345,7 +345,10 @@ export class Journal {
     let result;
     await this.change(db => {
       result = applyPromiseResolution(db, entryId, {
-        chatFloors: this.context().chat, ...resolutionOpts,
+        chatFloors: this.context().chat,
+        src: this.src,
+        activeBranchId: M.activeBranchId(db),
+        ...resolutionOpts,
       });
       memory.skip = !result.changed;
     }, "跟进承诺", memory);
@@ -1090,6 +1093,7 @@ export class Journal {
     }
     this.hydratePreset();
     M.reconcile(this.db, this.src);
+    verifyPromiseEvidence(this.db, c.chat, this.src, M.activeBranchId(this.db));
     M.pruneRecovery(this.db);
     this.saved = false;
     if (!c.readOnly && this.db.records.some(r=>r.sourceState === "pending")) {
@@ -1151,6 +1155,7 @@ export class Journal {
       }
     }
     M.reconcile(this.db, this.src);
+    verifyPromiseEvidence(this.db, c.chat, this.src, M.activeBranchId(this.db));
     // Automatic memory branch isolation when rollback followed by new divergent story turns is detected:
     // creates a new branch version while preserving all old-branch summaries intact.
     if (!c.readOnly && this.db.branchAlert?.kind === "diverged") {

@@ -650,7 +650,7 @@
   background: transparent;
   border: 0;
   font-size: 12px;
-  padding: 2px var(--sj-sp-1);
+  padding: var(--sj-sp-1);
   min-height: 28px;
   margin: 0;
   flex-shrink: 0;
@@ -1213,7 +1213,7 @@
 }
 @container (max-width: 284px) {
   #sj-journal .sj-task-actions { grid-template-columns: 1fr; }
-  #sj-journal .sj-week-strip { gap: 2px; }
+  #sj-journal .sj-week-strip { gap: var(--sj-sp-1); }
 }
 #sj-journal .sj-reading-window > article.sj-entry {
   margin: 0;
@@ -1679,4 +1679,24 @@ html.sj-modal-open body,
   margin-top: var(--sj-sp-2);
   overflow: auto;
   max-height: 220px;
+}
+
+#sj-journal .sj-promise-actions,
+#sj-journal .sj-evidence-warn {
+  gap: var(--sj-sp-2);
+  margin-top: var(--sj-sp-2);
+  flex-wrap: wrap;
+}
+
+#sj-journal .sj-pov-search {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sj-sp-2);
+  margin-bottom: var(--sj-sp-2);
+}
+
+#sj-journal .sj-quick-facets {
+  overflow-x: auto;
+  flex-wrap: nowrap;
+  gap: var(--sj-sp-1);
 }

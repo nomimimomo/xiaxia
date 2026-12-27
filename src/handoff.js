@@ -4,6 +4,13 @@ import { KEY } from "./model.js";
 
 export async function handoff(j, chat, contextSize, type) {
   const c = j.context(), s = j.db?.settings;
+  const seq = (j._handoffSeq = (j._handoffSeq ?? 0) + 1);
+  const enqueuePromptWrite = (fn) => {
+    const prev = j._promptWriteChain ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    j._promptWriteChain = next;
+    return next;
+  };
   j.registration = null;
   const epoch = j.epoch;
   if (
@@ -11,46 +18,64 @@ export async function handoff(j, chat, contextSize, type) {
     s?.summaryMode === "disabled" || !s?.inject || !hasActiveChat(c) ||
     j.busy || j._summarizing || ["quiet", "impersonate"].includes(type)
   ) {
-    c.setExtensionPrompt(KEY, "", 1, 0);
-    j.preview = null;
+    await enqueuePromptWrite(async () => {
+      if (j._handoffSeq !== seq) return;
+      try { await c.setExtensionPrompt(KEY, "", 1, 0); } catch {}
+    });
+    if (j._handoffSeq === seq) j.preview = null;
     return;
   }
   const t0 = typeof performance?.now === "function" ? performance.now() : Date.now();
   try {
     await j.refresh();
+    if (j._handoffSeq !== seq || j.epoch !== epoch || j.identity() !== j.owner) return;
     const key = planKey(j);
     // Delivery is independent of which sources the host kept in its request
     // copies. Do not mutate messages or require the optional symbols.ignore API.
     const plan = await contextPlan(j);
-    if (key !== planKey(j) || j.epoch !== epoch || j.identity() !== j.owner) return;
-    const result = await c.setExtensionPrompt(
-      KEY, plan.channel === "extensionPrompt" ? plan.text : "",
-      plan.position, plan.depth, false, plan.role,
-    );
-    if (epoch !== j.epoch || j.identity() !== j.owner || key !== planKey(j)) return;
-    plan.registered = result !== false && plan.channel === "extensionPrompt" && !!plan.text;
-    const covered = new Set(plan.coveredSourceIds);
-    const gapSourceIds = [];
-    const src = j.src;
-    for (let i = 0; i < src.length; i++) {
-      const x = src[i];
-      if (x.system && x.owned && (!plan.registered || !covered.has(x.id))) {
-        gapSourceIds.push(x.id);
+    if (j._handoffSeq !== seq || key !== planKey(j) || j.epoch !== epoch || j.identity() !== j.owner) return;
+    await enqueuePromptWrite(async () => {
+      if (j._handoffSeq !== seq || key !== planKey(j) || j.epoch !== epoch || j.identity() !== j.owner) return;
+      const result = await c.setExtensionPrompt(
+        KEY, plan.channel === "extensionPrompt" ? plan.text : "",
+        plan.position, plan.depth, false, plan.role,
+      );
+      if (epoch !== j.epoch || j.identity() !== j.owner || key !== planKey(j)) {
+        if (j._handoffSeq === seq) {
+          try { await c.setExtensionPrompt(KEY, "", 1, 0); } catch {}
+          j.registration = null;
+          j.preview = null;
+        }
+        return;
       }
-    }
-    plan.gapSourceIds = gapSourceIds;
-    j.registration = {key,plan};
-    const elapsedMs = (typeof performance?.now === "function" ? performance.now() : Date.now()) - t0;
-    j.preview = {
-      ...plan,
-      elapsedMs,
-      label: !plan.registered ? "未登记扩展槽，实发未核实" : "已登记记忆注入通道（仍不等同网络发送成功）",
-      replacedSources: [], contextSize, mode: s.injectMode,
-    };
+      if (j._handoffSeq !== seq) return;
+      plan.registered = result !== false && plan.channel === "extensionPrompt" && !!plan.text;
+      const covered = new Set(plan.coveredSourceIds);
+      const gapSourceIds = [];
+      const src = j.src;
+      for (let i = 0; i < src.length; i++) {
+        const x = src[i];
+        if (x.system && x.owned && (!plan.registered || !covered.has(x.id))) {
+          gapSourceIds.push(x.id);
+        }
+      }
+      plan.gapSourceIds = gapSourceIds;
+      j.registration = { key, plan };
+      const elapsedMs = (typeof performance?.now === "function" ? performance.now() : Date.now()) - t0;
+      j.preview = {
+        ...plan,
+        elapsedMs,
+        label: !plan.registered ? "未登记扩展槽，实发未核实" : "已登记记忆注入通道（仍不等同网络发送成功）",
+        replacedSources: [], contextSize, mode: s.injectMode,
+      };
+    });
   } catch (e) {
     if (epoch !== j.epoch) return;
-    c.setExtensionPrompt(KEY, "", 1, 0);
-    j.preview = null;
+    await enqueuePromptWrite(async () => {
+      if (j._handoffSeq !== seq) return;
+      try { await c.setExtensionPrompt(KEY, "", 1, 0); } catch {}
+    });
+    if (j._handoffSeq === seq) j.preview = null;
     console.error("[Story Journal handoff]", e);
   }
 }

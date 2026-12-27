@@ -1,4 +1,5 @@
 import { buildPrequelPromptSection, prequelWarmup } from "./context-prequel.js";
+import { buildCompactHandoff } from "./handoff-format.js";
 import { chooseLayers, defaults, KEY, activeBranchId } from "./model.js";
 import { estimateTokensConservative } from "./entity-registry.js";
 import { canSpeakerKnowWithSources } from "./epistemic.js";
@@ -22,6 +23,17 @@ function fnvMixInt(h, n) {
   return Math.imul(h, 0x01000193);
 }
 
+function fnvMixList(h, list) {
+  if (!Array.isArray(list)) return fnvMixInt(h, 0);
+  h = fnvMixInt(h, 1);
+  h = fnvMixInt(h, list.length);
+  for (let i = 0; i < list.length; i++) {
+    const v = list[i];
+    h = typeof v === "number" ? fnvMixInt(h, v) : fnvMixStr(h, v);
+  }
+  return h;
+}
+
 function digestCollection(h, list) {
   if (!Array.isArray(list)) return fnvMixInt(h, 0);
   h = fnvMixInt(h, list.length);
@@ -31,12 +43,37 @@ function digestCollection(h, list) {
     h = fnvMixStr(h, x.id);
     h = fnvMixInt(h, x.revision ?? 0);
     h = fnvMixInt(h, x.updatedAt ?? 0);
-    h = fnvMixInt(h, (x.valid === false ? 0 : 1) | (x.retired ? 2 : 0) | (x.displayOnly ? 4 : 0));
+    h = fnvMixInt(
+      h,
+      (x.valid === false ? 0 : 1) |
+        (x.retired ? 2 : 0) |
+        (x.displayOnly ? 4 : 0) |
+        (x.epistemic?.legacyUnverifiedEpistemic ? 0x10 : 0) |
+        (x.epistemic?.restricted ? 0x20 : 0) |
+        (x.restricted ? 0x40 : 0) |
+        (x.dirty ? 0x80 : 0) |
+        (x.resolution?.evidenceInvalid ? 0x100 : 0),
+    );
     h = fnvMixStr(h, x.date?.value);
     h = fnvMixStr(h, x.occurredDate);
     h = fnvMixStr(h, x.factKind);
-    h = fnvMixInt(h, (x.epistemic?.knownBy?.length ?? 0) | (x.epistemic?.legacyUnverifiedEpistemic ? 0x1000 : 0) | (x.epistemic?.restricted ? 0x2000 : 0));
-    h = fnvMixInt(h, x.dirtyFloors?.length ?? 0);
+    h = fnvMixStr(h, x.epistemic?.factKind);
+    h = fnvMixStr(h, x.sourceState);
+    h = fnvMixStr(h, x.scopeKind);
+    h = fnvMixStr(h, x.scopeKey);
+    h = fnvMixStr(h, x.dirtyReason);
+    h = x.epistemic && Object.hasOwn(x.epistemic, "knownBy")
+      ? fnvMixList(h, x.epistemic.knownBy)
+      : fnvMixInt(h, -1);
+    h = Object.hasOwn(x, "knownBy")
+      ? fnvMixList(h, x.knownBy)
+      : fnvMixInt(h, -1);
+    h = fnvMixList(h, x.epistemic?.participants);
+    h = fnvMixList(h, x.participants);
+    h = fnvMixList(h, x.dirtyFloors);
+    h = fnvMixList(h, x.dirtyRecordIds);
+    h = fnvMixStr(h, x.resolution?.status);
+    h = fnvMixInt(h, x.resolution?.resolvedFloor ?? -1);
     if (typeof x.text === "string" && x.text.length) {
       const len = x.text.length;
       h = fnvMixInt(h, len);
@@ -111,13 +148,25 @@ function digestSources(seed, src) {
 }
 
 export function planKey(j) {
-  const { settings, records, archives, events, anniversaries } = j.db;
+  const { settings, records, archives, events, anniversaries, errata } = j.db;
   const scope = planScope(j);
   let h = 0x811c9dc5;
   h = digestCollection(h, records);
   h = digestCollection(h, archives);
   h = digestCollection(h, events);
   h = digestCollection(h, anniversaries);
+  if (errata && typeof errata === "object") {
+    const keys = Object.keys(errata).sort();
+    h = fnvMixInt(h, keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const e = errata[k];
+      h = fnvMixStr(h, k);
+      h = fnvMixInt(h, e?.revision ?? 0);
+      h = fnvMixInt(h, e?.updatedAt ?? 0);
+    }
+  }
+  h = fnvMixInt(h, settings?.compactHandoff ? 1 : 0);
   const src = Array.isArray(j.src) ? j.src : [];
   h = digestSources(h, src);
   const digestHex = (h >>> 0).toString(16).padStart(8, "0");
@@ -181,6 +230,27 @@ export async function contextPlan(j, available = null) {
   let recallTokens = 0;
   let finalText = plan.text;
   let finalTokens = plan.tokens;
+  if (s.compactHandoff === true && finalText) {
+    const byId = new Map();
+    for (const col of [j.db.records, j.db.archives, j.db.events, j.db.anniversaries]) {
+      for (const item of col ?? []) if (item?.id) byId.set(item.id, item);
+    }
+    const chosenItems = (plan.chosen ?? []).map((id) => byId.get(id)).filter(Boolean);
+    if (chosenItems.length) {
+      const compact = buildCompactHandoff({
+        journal: chosenItems,
+        isGroupChat,
+        ...(activeSpeaker ? { activeSpeakerId: activeSpeaker } : {}),
+      });
+      if (compact) {
+        const measured = await c.getTokenCountAsync(compact);
+        if (Number.isFinite(measured) && measured <= allowance) {
+          finalText = compact;
+          finalTokens = measured;
+        }
+      }
+    }
+  }
   const persistedRegistry = Array.isArray(j.db.entityRegistry?.items)
     ? j.db.entityRegistry.items
     : [];

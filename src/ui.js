@@ -9,10 +9,18 @@ import { taskView } from "./task-view.js";
 import { configuration } from "./configuration.js";
 import { E, copyTextWithFallback, downloadJson, disclosure } from "./ui-dom.js";
 import { exportPrecheck, completeExport, importConflicts } from "./transfer.js";
-import { previewImportDiff } from "./recovery-v2.js";
-import { collectThirdPartyDomDescriptors, assertNoSensitiveLeak } from "./dom-probe-adapter.js";
-import { classifyThirdPartyMounts } from "./third-party-probe.js";
-import { buildSanitizedDiagnosticReport } from "./diagnostics-export.js";
+import { createLazyLoader } from "./lazy-loader.js";
+import { resolveFloorToEntries } from "./jump-resolver.js";
+
+const loadLazyModule = (spec) => {
+  switch (spec) {
+    case "./diagnostics-export.js": return import("./diagnostics-export.js");
+    case "./dom-probe-adapter.js": return import("./dom-probe-adapter.js");
+    case "./third-party-probe.js": return import("./third-party-probe.js");
+    case "./recovery-v2.js": return import("./recovery-v2.js");
+    default: return Promise.reject(Error("Unknown lazy module: " + spec));
+  }
+};
 import { renderShelf } from "./ui-shelf.js";
 import {
   renderMemories,
@@ -29,6 +37,29 @@ import * as M from "./model.js";
 export class JournalUI {
   constructor(j) {
     this.j = j;
+    this.lazy = createLazyLoader({
+      importer: loadLazyModule,
+      getChatEpoch: () => this.j.epoch,
+    });
+    this.recentPovIds = [];
+    this.povMoreOpen = false;
+    this.povSearchQuery = "";
+    this.memQuickFilter = { actor: null, location: null, onlyImportant: false, onlyOpenLoop: false };
+    this.j.onAnnotationJump = ({ recordId, floor }) => {
+      if (this.destroyed) return;
+      this.view = "memories";
+      let targetId = recordId;
+      if (!targetId && Number.isInteger(floor) && this.j.db) {
+        const hits = resolveFloorToEntries(this.j.db.records ?? [], floor);
+        targetId = hits[0]?.id ?? null;
+      }
+      if (!this.root.open && this.root.showModal) this.root.showModal();
+      this.render();
+      if (targetId) {
+        const el = this.root.querySelector(`[data-record-id="${targetId}"], [data-sj-record-id="${targetId}"]`);
+        el?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      }
+    };
     this.liveJournal = j;
     this.selection = new FloorSelection(this);
     this.books = [];
@@ -539,7 +570,10 @@ export class JournalUI {
         pack?.sourceFormat === "wi_projection" ||
         (pack?.format !== "story-journal" && Array.isArray(pack?.summaries));
       if (isV2Import) {
-        const preview = previewImportDiff(j.db, pack, j.context().chat ?? []);
+        this.lazy ??= createLazyLoader({ importer: loadLazyModule, getChatEpoch: () => this.j.epoch });
+        const recMod = await this.lazy.load("./recovery-v2.js");
+        if (!recMod.ok || recMod.stale) return;
+        const preview = recMod.mod.previewImportDiff(j.db, pack, j.context().chat ?? []);
         if (preview.blocked) {
           this.v2ImportPreview = null;
           this.v2ImportDecisions = new Map();
@@ -745,9 +779,15 @@ export class JournalUI {
       const visualViewport = vv
         ? { offsetLeft: vv.offsetLeft ?? 0, offsetTop: vv.offsetTop ?? 0, width: vv.width, height: vv.height }
         : null;
-      const domDescriptors = collectThirdPartyDomDescriptors(globalThis.document, globalThis.window)
+      this.lazy ??= createLazyLoader({ importer: loadLazyModule, getChatEpoch: () => this.j.epoch });
+      const [probeMod, thirdMod] = await Promise.all([
+        this.lazy.load("./dom-probe-adapter.js"),
+        this.lazy.load("./third-party-probe.js"),
+      ]);
+      if (!probeMod.ok || probeMod.stale || !thirdMod.ok || thirdMod.stale) return;
+      const domDescriptors = probeMod.mod.collectThirdPartyDomDescriptors(globalThis.document, globalThis.window)
         .map((row) => ({ ...row, id: row.idSignature ?? row.classSignatures[0] }));
-      const widgetOverlap = classifyThirdPartyMounts(domDescriptors, panelRect).some(
+      const widgetOverlap = thirdMod.mod.classifyThirdPartyMounts(domDescriptors, panelRect).some(
         (m) => m.owner !== "story-journal" && m.overlaps,
       );
       const report = await this.j.collectRuntimeSelfCheck({
@@ -769,9 +809,15 @@ export class JournalUI {
         visibleFloors: ownRows.filter((x) => x.owner === "visible").length,
       };
       const persistedBytes = new TextEncoder().encode(JSON.stringify(this.j.db ?? {})).byteLength;
-      const domDescriptors = collectThirdPartyDomDescriptors(globalThis.document, globalThis.window)
+      this.lazy ??= createLazyLoader({ importer: loadLazyModule, getChatEpoch: () => this.j.epoch });
+      const [probeMod, diagMod] = await Promise.all([
+        this.lazy.load("./dom-probe-adapter.js"),
+        this.lazy.load("./diagnostics-export.js"),
+      ]);
+      if (!probeMod.ok || probeMod.stale || !diagMod.ok || diagMod.stale) return;
+      const domDescriptors = probeMod.mod.collectThirdPartyDomDescriptors(globalThis.document, globalThis.window)
         .map(row => ({ ...row, id: row.idSignature ?? row.classSignatures[0] }));
-      const res = buildSanitizedDiagnosticReport(
+      const res = diagMod.mod.buildSanitizedDiagnosticReport(
         this.j.db,
         {
           pluginVersion: APP_VERSION,
@@ -792,7 +838,7 @@ export class JournalUI {
         },
       );
       if (!res.ok) throw Error(`诊断报告已阻断（${res.blockedReason}）`);
-      if (!assertNoSensitiveLeak(res.json)) throw Error("诊断报告未通过敏感信息检查");
+      if (!probeMod.mod.assertNoSensitiveLeak(res.json)) throw Error("诊断报告未通过敏感信息检查");
       await exportDiagnosticText(res.json);
     });
     p.append(bar, selfCheckOut);

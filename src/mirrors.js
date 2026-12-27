@@ -140,11 +140,16 @@ export function beginNative(j) {
 
 // Host adapter: module refresh when available, with the native input event as
 // the fallback. No DOM or native module is required in backend-only tests.
-export async function refreshAuthorsNote(j, urls = [], load = (url) => import(url), tx = nativeScope(j)) {
+export async function refreshAuthorsNote(j, urls = [], load = null, tx = nativeScope(j)) {
   let moduleSynced = false;
   for (const url of urls) {
     try {
-      const native = await load(url);
+      const native = typeof url === "function"
+        ? await url()
+        : typeof load === "function"
+          ? await load(url)
+          : null;
+      if (!native) continue;
       tx.check();
       if (typeof native.setFloatingPrompt !== "function") continue;
       await native.setFloatingPrompt();

@@ -134,19 +134,40 @@ export async function mountAnnotations(j, chat = globalThis.document?.querySelec
     if (!entries) return;
     const floor = chat.querySelector('.mes[mesid="' + index + '"]');
     const body = floor?.querySelector(".mes_text");
-    for (const {row:a} of entries) {
+    for (const entry of entries) {
+      const {row:a} = entry;
       if (!body || body.closest(".mes") !== floor) {
         remove(a.id);
         continue;
       }
       let node = nodes.get(a.id);
+      const canJump = typeof j.onAnnotationJump === "function";
+      const expectedText = canJump ? "定位摘要 " + a.text : a.text;
+      if (node && (node.dataset.sjEntryId !== a.recordId || node.dataset.sjFloor !== String(a.index) ||
+          node.dataset.sjText !== expectedText)) {
+        remove(a.id);
+        node = undefined;
+      }
       if (!node) {
         node = E("aside", undefined, "sj-body-annotation");
         node.dataset.sjAnnotation = a.id;
+        node.dataset.sjEntryId = a.recordId;
+        node.dataset.sjFloor = String(a.index);
+        node.dataset.sjText = expectedText;
         node.setAttribute("aria-label", "今日说法附注");
+        if (canJump) {
+          const jump = E("button", "定位摘要", "sj-annotation-jump");
+          jump.type = "button";
+          jump.onclick = event => {
+            event.stopPropagation();
+            if (!valid() || nodes.get(a.id) !== node || messages !== j.context().chat ||
+                !unchanged(j, entry, messages)) return;
+            j.onAnnotationJump?.({recordId:a.recordId, floor:a.index});
+          };
+          node.append(jump, " ", a.text);
+        } else node.textContent = a.text;
         nodes.set(a.id, node);
       }
-      if (node.textContent !== a.text) node.textContent = a.text;
       if (node.parentNode !== body.parentNode || ("nextSibling" in body && body.nextSibling !== node && entries.length === 1))
         body.after(node);
     }

@@ -1,3 +1,4 @@
+import { extractAndRepairModelJson, splitModelEnvelope } from "./model-json-repair.js";
 import { isIsoDate } from "./epistemic.js";
 
 export const SUMMARY_JSON_PROMPT_V2 = [
@@ -24,11 +25,7 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
  * 剥离 <think>/<thinking>/<milktea>/<reasoning>/<analysis>（含未闭合截断尾块）与 Markdown 代码围栏。
  */
 export function stripReasoningAndFences(raw) {
-  let s = String(raw ?? "");
-  s = s.replace(/<(think|thinking|milktea|reasoning|analysis)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
-  s = s.replace(/<(think|thinking|milktea|reasoning|analysis)\b[^>]*>[\s\S]*$/gi, "");
-  s = s.replace(/```(?:json|markdown|md|xml|text)?\s*([\s\S]*?)```/gi, "$1");
-  return s.trim();
+  return splitModelEnvelope(raw).text;
 }
 
 function cleanScalar(val) {
@@ -78,19 +75,6 @@ function salvageTruncatedJson(text) {
   const start = text.indexOf("{");
   if (start === -1) return null;
   const slice = text.slice(start);
-  const trimmed = slice.replace(/,\s*$/, "");
-
-  for (const suffix of ["", "}", '"}', "]}", '"]}', '""}']) {
-    try {
-      const parsed = JSON.parse(trimmed + suffix);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-      /* 继续逐字段抢救 */
-    }
-  }
-
   const obj = {};
   for (const key of [
     "summary",
@@ -167,16 +151,22 @@ function parseLegacyLabeledText(text) {
 export function parseStructuredSummaryV2(raw, fallback = {}) {
   let parsed = null;
   let parseTier = "plain_fallback";
-  let cleaned = "";
-  let truncated = false;
-  let needsReview = false;
   let invalidJsonStructure = false;
 
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    parsed = raw;
-    cleaned = stripReasoningAndFences(raw.summary ?? raw.text ?? raw.content ?? "");
-    const directSummary = cleanScalar(raw.summary ?? raw.text ?? raw.content);
-    if (directSummary) {
+  const direct = raw && typeof raw === "object" && !Array.isArray(raw);
+  const source = direct ? raw.summary ?? raw.text ?? raw.content : raw;
+  const envelope = splitModelEnvelope(source);
+  const cleaned = envelope.text;
+  // Legacy prose and balanced [label] lines have no JSON envelope.
+  const prose = !/[{}\[\]]/.test(cleaned.replace(/\[[^\[\]{}\r\n]*\]/g, ""));
+  const result = direct || (prose && !envelope.unclosed) ? null : extractAndRepairModelJson(raw);
+  // Preview a complete prefix, but never commit through an open reasoning tail.
+  const prefix = !direct && envelope.unclosed ? extractAndRepairModelJson(cleaned) : result;
+  let truncated = envelope.unclosed || Boolean(result?.truncated);
+  let needsReview = truncated;
+  if (direct || prefix?.ok) {
+    parsed = direct ? { ...raw, summary: cleaned } : prefix.data;
+    if (cleanScalar(parsed.summary ?? parsed.text ?? parsed.content)) {
       parseTier = "json_strict";
     } else {
       parseTier = "invalid_json_structure";
@@ -184,40 +174,13 @@ export function parseStructuredSummaryV2(raw, fallback = {}) {
       needsReview = true;
     }
   } else {
-    cleaned = stripReasoningAndFences(raw);
-
-    // Tier 1: 标准 JSON
-    const firstBrace = cleaned.indexOf("{");
-    const lastBrace = cleaned.lastIndexOf("}");
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      try {
-        const candidate = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
-        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
-          parsed = candidate;
-          const directSummary = cleanScalar(
-            candidate.summary ?? candidate.text ?? candidate.content,
-          );
-          if (directSummary) {
-            parseTier = "json_strict";
-          } else {
-            parseTier = "invalid_json_structure";
-            invalidJsonStructure = true;
-            needsReview = true;
-          }
-        }
-      } catch {
-        /* fall through */
-      }
-    }
-
+    if (result?.reason === "UNRECOVERABLE_SYNTAX") needsReview = true;
     // Tier 2: 截断 JSON 抢救
-    if (!parsed) {
-      parsed = salvageTruncatedJson(cleaned);
-      if (parsed) {
-        parseTier = "json_salvaged";
-        truncated = true;
-        needsReview = true;
-      }
+    parsed = salvageTruncatedJson(cleaned);
+    if (parsed) {
+      parseTier = "json_salvaged";
+      truncated = true;
+      needsReview = true;
     }
 
     // Tier 3: 旧版标签兼容
@@ -235,8 +198,9 @@ export function parseStructuredSummaryV2(raw, fallback = {}) {
       cleanScalar(fallback.summary) ||
       "";
 
-  const rawKind = cleanScalar(parsed?.factKind)?.toLowerCase();
-  const factKind = rawKind && VALID_FACT_KINDS.has(rawKind) ? rawKind : "fact";
+  const kinds = [parsed?.factKind, parsed?.kind].map(k => cleanScalar(k)?.toLowerCase());
+  const factKind = kinds.find(k => k !== "fact" && VALID_FACT_KINDS.has(k))
+    ?? inferClaim(summary, parsed?.targetDateText);
 
   const rawOccurred = parsed?.occurredDate ?? null;
   const occurredIso = cleanDate(rawOccurred) ?? cleanDate(fallback.occurredDate);
@@ -246,10 +210,11 @@ export function parseStructuredSummaryV2(raw, fallback = {}) {
 
   const participants = cleanList(parsed?.participants ?? parsed?.people);
   const knownBy = cleanList(parsed?.knownBy);
-  const hasEpistemic = participants.length > 0 || knownBy.length > 0;
+  const hasEpistemic = Array.isArray(parsed?.knownBy) || participants.length > 0 || knownBy.length > 0;
 
   return {
     parseTier,
+    ...(prefix?.repaired ? { repaired: true } : {}),
     truncated,
     needsReview,
     summary,
@@ -263,7 +228,7 @@ export function parseStructuredSummaryV2(raw, fallback = {}) {
     epistemic: hasEpistemic
       ? {
           participants,
-          knownBy: knownBy.length ? knownBy : participants,
+          knownBy: Array.isArray(parsed?.knownBy) || knownBy.length ? knownBy : participants,
           legacyUnverifiedEpistemic: false,
         }
       : {
@@ -272,4 +237,13 @@ export function parseStructuredSummaryV2(raw, fallback = {}) {
           legacyUnverifiedEpistemic: true,
         },
   };
+}
+
+function inferClaim(summary, target) {
+  if (/听说|据说|传闻|据传|听人说|\brumou?r\b/i.test(summary)) return "rumor";
+  if (/希望|但愿|盼着|要是能|\b(?:wish|hope)\b/i.test(summary)) return "wish";
+  if (/预言|预测|预计|\bpredicts?\b/i.test(summary)) return "prediction";
+  if (/答应|承诺|约定|^([^，。；]*约好)|说好|一言为定|到时候我|我保证|\b(?:promise[ds]?|I'll)\b/i.test(summary)) return "promise";
+  if (cleanScalar(target) || /计划|打算|准备去|明天|下周再|改天|有空再|等.+再|以后一定|\b(?:tomorrow|next week|plans? to)\b/i.test(summary)) return "plan";
+  return "fact";
 }

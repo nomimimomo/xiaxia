@@ -106,9 +106,9 @@ async function initialize() {
   });
   const ui = new JournalUI(journal);
   journal.refreshAuthorsNote = tx => refreshAuthorsNote(journal, [
-    new URL("../../floating-prompt/index.js", import.meta.url),
-    new URL("../../floating-prompt.js", import.meta.url),
-    new URL("../floating-prompt/index.js", import.meta.url),
+    () => import(new URL("../../floating-prompt/index.js", import.meta.url).href),
+    () => import(new URL("../../floating-prompt.js", import.meta.url).href),
+    () => import(new URL("../floating-prompt/index.js", import.meta.url).href),
   ], undefined, tx);
 
   // Mount native SillyTavern inline-drawer aligned with neighboring extensions

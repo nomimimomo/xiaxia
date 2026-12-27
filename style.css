@@ -1662,3 +1662,21 @@ html.sj-modal-open body,
 }
 
 #sj-journal.sj-compact-keyboard > :is(nav, footer) { display: none; }
+
+#sj-journal .sj-env-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--sj-sp-2);
+  min-height: 24px;
+  border: 1px solid var(--SmartThemeBorderColor);
+  border-radius: 999px;
+  color: var(--SmartThemeQuoteColor);
+  font-size: 12px;
+  margin-bottom: var(--sj-sp-2);
+}
+
+#sj-journal .sj-self-check-out {
+  margin-top: var(--sj-sp-2);
+  overflow: auto;
+  max-height: 220px;
+}

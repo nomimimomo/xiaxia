@@ -1,6 +1,7 @@
 import { digest } from "./crypto.js";
 import { claimKind } from "./prequel.js";
-import { cleanPlaceholder } from "./epistemic.js";
+import { cleanPlaceholder, normalizeText } from "./epistemic.js";
+import { blockedArchive, floorScope, buildScopeKey } from "./epistemic-partition.js";
 
 export function stableStringify(value) {
   if (Array.isArray(value)) return "[" + value.map(v => stableStringify(v) ?? "null").join(",") + "]";
@@ -20,14 +21,47 @@ function freeze(v) {
 const str = v => typeof v === "string" ? cleanPlaceholder(v) : null;
 const list = v => Array.isArray(v) ? v : [];
 const names = v => list(v).map(str).filter(Boolean);
-const eligible = r => r && r.valid !== false && !r.retired && !r.displayOnly && !r.needsUpdate;
+const eligible = r => r && r.valid !== false && !r.retired && !r.displayOnly && !r.needsUpdate && !blockedArchive(r);
+
+function acl(r) {
+  const ep = r.epistemic;
+  const nested = ep && Object.hasOwn(ep, "knownBy") ? ep.knownBy : undefined;
+  const direct = Object.hasOwn(r, "knownBy") ? r.knownBy : undefined;
+  // An explicit denial at either level must survive flattening.
+  for (const value of [nested, direct])
+    if (value !== undefined && (!Array.isArray(value) || !value.length)) return [];
+  const raw = nested ?? direct;
+  if (raw === undefined) return undefined;
+  // floorScope treats zero as a missing name. Here it can be a member index.
+  const members = values => values.map(v => typeof v === "number" ? str(String(v)) : str(v)).filter(Boolean);
+  const known = members(raw);
+  if (nested === undefined || direct === undefined) return known;
+  const outer = new Set(members(direct).map(normalizeText));
+  return known.filter(n => outer.has(normalizeText(n)));
+}
+
+export function scopedAccessAllowed(r, speaker) {
+  if (!r || blockedArchive(r)) return false;
+  const known = acl(r);
+  const key = String(r.scopeKey ?? "").replace(/^(month|year):[^:]+:/, "");
+  if (known === undefined)
+    return !r.restricted && !r.epistemic?.restricted && r.scopeKind !== "restricted" && (!key || key === "public");
+  const who = normalizeText(cleanPlaceholder(speaker));
+  if (!who || !known.some(n => normalizeText(n) === who)) return false;
+  if (key.startsWith("restricted:"))
+    return key === buildScopeKey("restricted", [...new Set(known.map(normalizeText))].sort());
+  return !key || key === "public" || normalizeText(key) === who;
+}
+
 function access(r) {
   const ep = r.epistemic;
-  const knownBy = names(ep?.knownBy?.length ? ep.knownBy : r.knownBy);
+  const knownBy = acl(r);
+  const scope = floorScope(r);
+  const restricted = knownBy !== undefined || scope.scopeKind === "restricted";
   return {
     id: str(r.id), revision: Number.isInteger(r.revision) ? r.revision : null,
-    restricted: !!(ep?.restricted || r.restricted || ep?.knownBy?.length || r.knownBy?.length),
-    knownBy, participants: names(ep ? ep.participants : r.participants),
+    restricted, ...(restricted ? { knownBy: knownBy ?? [] } : {}),
+    participants: names(ep ? ep.participants : r.participants),
     prequelFloor: [r.index, r.floor, r.floorEnd].find(Number.isInteger) ?? null,
     sources: [...list(r.sources), ...list(r.sourceRevisions)].map(s => ({
       id: str(s?.id ?? s), ...(Number.isInteger(s?.revision) ? { revision: s.revision } : {}),
@@ -45,7 +79,13 @@ export async function buildPrequelBundle(db, meta = {}, sha256Async = digest) {
     const factKind = claimKind(r);
     const occurredDate = factKind === "fact" && !r.date?.conflict && !r.date?.anchorInvalid
       ? str(r.occurredDate ?? r.epistemic?.occurredDate ?? r.date?.value ?? r.date) : null;
-    records.push({ ...access(r), text, layer, period, factKind, occurredDate, factHash: str(r.factHash) });
+    const row = access(r);
+    if (period) {
+      row.scopeKind = str(r.scopeKind) ?? (row.restricted ? "restricted" : "public");
+      row.scopeKey = cleanPlaceholder(r.scopeKey) ?? buildScopeKey(row.scopeKind,
+        [...new Set((row.knownBy ?? []).map(normalizeText))].sort());
+    }
+    records.push({ ...row, text, layer, period, factKind, occurredDate, factHash: str(r.factHash) });
   }
   for (const r of [...entries, ...list(db.events).filter(eligible)]) {
     if (claimKind(r) === "fact") {

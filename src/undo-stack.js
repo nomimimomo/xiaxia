@@ -35,9 +35,14 @@ export class BoundedUndoStack {
   }
 
   push(frame) {
+    const payload = frame && Object.hasOwn(frame, "patch")
+      ? frame.patch
+      : frame && Object.hasOwn(frame, "previous")
+        ? frame.previous
+        : frame;
     const approxBytes = Number.isFinite(frame?.approxBytes)
       ? frame.approxBytes
-      : estimateBytes(frame?.patch);
+      : estimateBytes(payload);
     if (approxBytes > MAX_UNDO_PATCH_BYTES) {
       return { pushed: false, reason: "PATCH_TOO_LARGE" };
     }

@@ -103,6 +103,13 @@ export function createCrossTabCoordinator(options = {}) {
       : (id) => globalThis.clearTimeout(id);
 
   const tabId = options.tabId || createToken();
+  let fencingToken = 0;
+
+  function getRuntimeMode() {
+    const lockMode = typeof locks?.request === "function" ? "web_locks"
+      : storage ? "storage_lease" : "memory_only";
+    return { lockMode, fencingToken };
+  }
 
   const defaultAcquireTimeoutMs =
     options.acquireTimeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
@@ -303,7 +310,7 @@ export function createCrossTabCoordinator(options = {}) {
     return next;
   }
 
-  async function runCriticalSection(lockName, expectedGen, fn, holdTimeoutMs, onSkipped) {
+  async function runCriticalSection(lockName, expectedGen, fn, holdTimeoutMs, onSkipped, extra = null) {
     if (destroyed || (chatGenerations.get(lockName) ?? 0) !== expectedGen) {
       onSkipped?.({ chatKey: lockName, expectedGen, currentGen: chatGenerations.get(lockName) ?? 0 });
       return undefined;
@@ -318,13 +325,35 @@ export function createCrossTabCoordinator(options = {}) {
     const holdController = new AbortController();
     let holdTimer = null;
 
+    const ensureAlive = () => {
+      if (!holdController.signal.aborted && extra?.isLeaseAlive && !extra.isLeaseAlive()) {
+        holdController.abort(
+          makeError("LOCK_LEASE_LOST", "租约已过期或已被其他页签接管", {
+            chatKey: lockName,
+            fencingToken: extra.fencingToken,
+          }),
+        );
+      }
+    };
+    const liveSignal = extra?.isLeaseAlive
+      ? new Proxy(holdController.signal, {
+          get(target, prop) {
+            if (prop === "aborted" || prop === "reason" || prop === "throwIfAborted") ensureAlive();
+            const val = Reflect.get(target, prop, target);
+            return typeof val === "function" ? val.bind(target) : val;
+          },
+        })
+      : holdController.signal;
+
     try {
       const fnPromise = Promise.resolve().then(() =>
         fn({
           chatKey: lockName,
           tabId,
           generation: expectedGen,
-          signal: holdController.signal,
+          signal: liveSignal,
+          ...(extra?.fencingToken !== undefined ? { fencingToken: extra.fencingToken } : {}),
+          ...(extra?.isLeaseAlive ? { isOwned: extra.isLeaseAlive } : {}),
         }),
       );
       // 防止看门狗提前 reject 后，原任务迟到的异常变成未处理 rejection
@@ -403,6 +432,10 @@ export function createCrossTabCoordinator(options = {}) {
     const op = lockOptions.op || "commit";
 
     let acquiredToken = null;
+    let acquiredFence;
+    let leaseExpiresAt = 0;
+    // Release removes the lease. Keep the high-water mark separately for the next tab.
+    const fenceKey = "sj:v1:fence:" + lockName.slice(LOCK_PREFIX.length);
 
     while (!acquiredToken) {
       if (destroyed) {
@@ -424,8 +457,15 @@ export function createCrossTabCoordinator(options = {}) {
 
       if (canClaim) {
         const token = createToken();
-        const lease = { tabId, token, expiresAt: ts + ttlMs, op };
+        let previous = 0;
+        try { previous = Number(storage.getItem(fenceKey)); } catch { /* best effort */ }
+        const valid = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+        const next = Math.max(fencingToken, valid(previous), valid(current?.fencingToken)) + 1;
+        if (!Number.isSafeInteger(next)) throw makeError("LOCK_FENCE_OVERFLOW", "租约序号超限");
+        const lease = { tabId, token, expiresAt: ts + ttlMs, op, fencingToken: next };
         if (writeLease(leaseKey, lease)) {
+          fencingToken = next;
+          try { storage.setItem(fenceKey, String(next)); } catch { /* lease still usable */ }
           try {
             await sleepAbortable(verifyDelayMs, acquireController.signal);
           } catch (abortErr) {
@@ -441,6 +481,8 @@ export function createCrossTabCoordinator(options = {}) {
             verified.expiresAt > now()
           ) {
             acquiredToken = token;
+            acquiredFence = next;
+            leaseExpiresAt = verified.expiresAt;
             break;
           }
         }
@@ -460,12 +502,16 @@ export function createCrossTabCoordinator(options = {}) {
         if (destroyed) return;
         const current = readLease(leaseKey);
         if (current && current.tabId === tabId && current.token === acquiredToken) {
-          writeLease(leaseKey, {
+          const renewedExpiresAt = now() + ttlMs;
+          if (writeLease(leaseKey, {
             tabId,
             token: acquiredToken,
-            expiresAt: now() + ttlMs,
+            fencingToken: acquiredFence,
+            expiresAt: renewedExpiresAt,
             op,
-          });
+          })) {
+            leaseExpiresAt = renewedExpiresAt;
+          }
           scheduleRenew();
         }
       }, renewIntervalMs);
@@ -475,6 +521,13 @@ export function createCrossTabCoordinator(options = {}) {
       scheduleRenew();
     }
 
+    const isLeaseAlive = () => {
+      const currentTs = now();
+      if (destroyed || currentTs >= leaseExpiresAt) return false;
+      const cur = readLease(leaseKey);
+      return !!(cur && cur.tabId === tabId && cur.token === acquiredToken && cur.expiresAt > currentTs);
+    };
+
     try {
       return await runCriticalSection(
         lockName,
@@ -482,6 +535,7 @@ export function createCrossTabCoordinator(options = {}) {
         fn,
         holdTimeoutMs,
         lockOptions.onSkipped,
+        { isLeaseAlive, fencingToken: acquiredFence },
       );
     } finally {
       releaseLeaseIfOwned(leaseKey, acquiredToken);
@@ -837,6 +891,7 @@ export function createCrossTabCoordinator(options = {}) {
 
   return {
     tabId,
+    getRuntimeMode,
     get mode() {
       if (typeof locks?.request === "function") return "web-locks";
       if (storage) return "storage-lease";

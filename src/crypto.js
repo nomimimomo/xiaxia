@@ -1,3 +1,5 @@
+import { sha256Hex } from "./env-compat.js";
+
 // crypto.subtle / randomUUID require a secure context. A phone's LAN HTTP
 // address is not one, so use getRandomValues and a standard SHA-256 fallback.
 export function randomId() {
@@ -76,12 +78,5 @@ export function sha256Fallback(text) {
   return hash.map((n) => n.toString(16).padStart(8, "0")).join("");
 }
 export async function digest(text) {
-  if (!globalThis.crypto?.subtle) return sha256Fallback(text);
-  const bytes = await globalThis.crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(text),
-  );
-  return Array.from(new Uint8Array(bytes), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
+  return sha256Hex(text);
 }

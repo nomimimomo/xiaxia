@@ -52,9 +52,15 @@ export function freezePrequelRecord(raw, ref = {}) {
   });
 }
 
+const validSpeaker = (v) => {
+  const s = cleanPlaceholder(v);
+  return !s || s === "0" ? null : s;
+};
+
 // 不能借用当前聊或另一卷的同名来源。缺失的楼层也按不可见处理。
 export function visiblePrequels(records, speaker, recordsById, failClosedOnMissingSpeaker) {
-  if (failClosedOnMissingSpeaker && !cleanPlaceholder(speaker)) return [];
+  const who = validSpeaker(speaker);
+  if (failClosedOnMissingSpeaker && !who) return [];
   const volumes = new Map();
   function index(r) {
     if (!r || r.enabled === false || r.valid === false) return;
@@ -79,7 +85,7 @@ export function visiblePrequels(records, speaker, recordsById, failClosedOnMissi
     if (allowed.has(r)) return allowed.get(r);
     allowed.set(r, false);
     const volume = volumes.get(r.refId);
-    if (!volume || !canSpeakerKnowWithSources(r, speaker, volume.ids, options)) return false;
+    if (!volume || !canSpeakerKnowWithSources(r, who, volume.ids, options)) return false;
     for (const source of r.sources ?? []) {
       if (!check(volume.ids.get(source?.id ?? source))) return false;
     }

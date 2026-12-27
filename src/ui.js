@@ -11,6 +11,7 @@ import { E, copyTextWithFallback, downloadJson, disclosure } from "./ui-dom.js";
 import { exportPrecheck, completeExport, importConflicts } from "./transfer.js";
 import { previewImportDiff } from "./recovery-v2.js";
 import { collectThirdPartyDomDescriptors, assertNoSensitiveLeak } from "./dom-probe-adapter.js";
+import { classifyThirdPartyMounts } from "./third-party-probe.js";
 import { buildSanitizedDiagnosticReport } from "./diagnostics-export.js";
 import { renderShelf } from "./ui-shelf.js";
 import {
@@ -732,6 +733,32 @@ export class JournalUI {
     this.button(bar, "重新核验", () => this.j.refresh());
     this.button(bar, "核验保存", () => this.j.save());
     this.button(bar, "更新注入预览", () => this.j.inject());
+    const selfCheckOut = E("pre", "", "sj-self-check-out");
+    selfCheckOut.hidden = true;
+    const copyCheckBtn = this.button(bar, "复制自检", () =>
+      selfCheckOut.textContent ? exportDiagnosticText(selfCheckOut.textContent) : undefined,
+    );
+    copyCheckBtn.hidden = true;
+    this.button(bar, "运行自检", async () => {
+      const panelRect = p.closest?.("dialog, .sj-panel")?.getBoundingClientRect?.() ?? p.getBoundingClientRect?.();
+      const vv = globalThis.visualViewport;
+      const visualViewport = vv
+        ? { offsetLeft: vv.offsetLeft ?? 0, offsetTop: vv.offsetTop ?? 0, width: vv.width, height: vv.height }
+        : null;
+      const domDescriptors = collectThirdPartyDomDescriptors(globalThis.document, globalThis.window)
+        .map((row) => ({ ...row, id: row.idSignature ?? row.classSignatures[0] }));
+      const widgetOverlap = classifyThirdPartyMounts(domDescriptors, panelRect).some(
+        (m) => m.owner !== "story-journal" && m.overlaps,
+      );
+      const report = await this.j.collectRuntimeSelfCheck({
+        panelRect,
+        visualViewport,
+        widgetOverlap,
+      });
+      selfCheckOut.textContent = JSON.stringify(report, null, 2);
+      selfCheckOut.hidden = false;
+      copyCheckBtn.hidden = false;
+    });
     this.button(bar, "导出脱敏诊断", async () => {
       const ctx = this.j.context?.() ?? {};
       const ownRows = this.j.hiddenOwnership?.() ?? [];
@@ -768,7 +795,7 @@ export class JournalUI {
       if (!assertNoSensitiveLeak(res.json)) throw Error("诊断报告未通过敏感信息检查");
       await exportDiagnosticText(res.json);
     });
-    p.append(bar);
+    p.append(bar, selfCheckOut);
 
     // Read-only hidden floor ownership inspection (#1)
     if (typeof this.j.hiddenOwnership === "function") {

@@ -43,7 +43,10 @@ import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
 import { applyPromiseResolution } from "./pov-promises.js";
 import {propagateFloorCorrection} from "./correction.js";
-import { floorScope } from "./epistemic-partition.js";
+import { blockedArchive, floorScope } from "./epistemic-partition.js";
+import { bumpDerivedCacheEpoch, getDerivedCacheEpoch } from "./derived-cache.js";
+import { runRuntimeSelfCheck } from "./runtime-self-check.js";
+import { detectEnvCapabilities, sha256Hex } from "./env-compat.js";
 import {extractHostCharacters, syncEntityRegistry} from "./entity-registry.js";
 import {commitImportAtomic} from "./recovery-v2.js";
 import { HealthUndoStack, applySafeHealthRepairs, readPrequelHealthStatus, runJournalHealthCheck } from "./health-check.js";
@@ -1017,6 +1020,8 @@ export class Journal {
       this.db = M.fresh(this.owner);
       this.src = [];
       this.saved = false;
+      this._baselineExternalHiddenCount = 0;
+      this._baselineMesSha256 = null;
       return;
     }
     this.db = M.clone(c.chatMetadata?.[M.KEY] ?? M.fresh(this.owner));
@@ -1103,6 +1108,16 @@ export class Journal {
     if (loadedHash !== undefined) {
       this.tabCoord?.setLocalSha256?.(nextChatKey, loadedHash);
     }
+    const chatArr = Array.isArray(c.chat) ? c.chat : [];
+    this._baselineExternalHiddenCount = chatArr.filter(
+      (m) => m?.is_system && !m?.extra?.storyJournalHidden,
+    ).length;
+    this._baselineMesSha256 =
+      chatArr.length <= 5000
+        ? await sha256Hex(JSON.stringify(chatArr.map((m) => String(m?.mes ?? ""))))
+        : null;
+    if (epoch !== this.epoch || this.identity() !== this.owner) return;
+    bumpDerivedCacheEpoch(this.db, "load");
     M.log(this.db, "读取", "读取当前存档，校验来源、分支与派生记录");
     if (!this.isReadOnly() && this.isPluginDisabled()) {
       try {
@@ -1152,6 +1167,7 @@ export class Journal {
         at: Date.now(),
       };
     }
+    bumpDerivedCacheEpoch(this.db, "refresh");
     return this.src;
   }
 
@@ -1310,12 +1326,14 @@ export class Journal {
         await this.save(null, { [healthOnly]:true });
         committed = true;
         memory.committed();
+        bumpDerivedCacheEpoch(this.db, "health");
         this.preview = this.registration = null;
         return;
       }
       M.log(this.db, "操作", reason);
       const patch = memory?.kind && memoryPatch(before, this.db, memory.kind, memory.entryId);
       if (!memory) recordUndo(this.db, before, reason);
+      bumpDerivedCacheEpoch(this.db, "change");
       await this.refresh();
       const expanded = this.db.settings.window > before.settings.window;
       if (this.db.settings.window !== before.settings.window) {
@@ -2555,6 +2573,7 @@ export class Journal {
             !matchesVisibility(source,m) || !!m.is_system !== hidden || ownedNow(m) !== hidden))
           throw Error("可见性来源已变化");
         sync();
+        bumpDerivedCacheEpoch(this.db, hidden ? "hide" : "restore");
       }
       return undo.length;
     } catch (e) {
@@ -2638,6 +2657,64 @@ export class Journal {
         owner: s.owned ? "storyJournalHidden" : s.system ? "external" : "visible",
         userinput: !!s.user || !!turn?.userSources.some((u) => u.id === s.id),
         turnId: turn?.id ?? null, archived: !!(turn && M.findTurnRecord(this.db, turn)) };
+    });
+  }
+
+  async collectRuntimeSelfCheck(options = {}) {
+    const ctx = this.context?.() ?? {};
+    const chatArr = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const currentSha256 = await sha256Hex(
+      JSON.stringify(chatArr.map((m) => String(m?.mes ?? ""))),
+    );
+    const baselineSha256 = this._baselineMesSha256 ?? currentSha256;
+    const externalHiddenAfter = chatArr.filter(
+      (m) => m?.is_system && !m?.extra?.storyJournalHidden,
+    ).length;
+    const externalHiddenBefore =
+      typeof this._baselineExternalHiddenCount === "number"
+        ? this._baselineExternalHiddenCount
+        : externalHiddenAfter;
+    const rt = this.tabCoord?.getRuntimeMode?.() ?? null;
+    const caps = detectEnvCapabilities({
+      isSecureContext: globalThis.isSecureContext !== false,
+      hasSubtle: Boolean(globalThis.crypto?.subtle),
+      hasWebLocks: Boolean(globalThis.navigator?.locks?.request),
+      hasStorage: Boolean(this.tabCoord?.mode !== "memory"),
+    });
+    const lockMode = rt?.lockMode ?? caps.lockMode;
+    const hashMode = caps.hashMode;
+    const fencingToken = Number.isSafeInteger(rt?.fencingToken) ? rt.fencingToken : 0;
+    const branchId = this.db ? M.activeBranchId(this.db) : M.DEFAULT_BRANCH_ID;
+    const tasks = Array.isArray(this.db?.tasks)
+      ? this.db.tasks.filter((t) => (t?.branchId ?? M.DEFAULT_BRANCH_ID) === branchId)
+      : [];
+    const quarantinedDrafts = tasks.reduce(
+      (sum, t) => sum + (Array.isArray(t?.quarantinedDrafts) ? t.quarantinedDrafts.length : 0),
+      0,
+    );
+    const uncertainBatches = tasks.reduce(
+      (sum, t) => sum + (Array.isArray(t?.uncertainBatches) ? t.uncertainBatches.length : 0),
+      0,
+    );
+    const blockedBuckets = Array.isArray(this.db?.archives)
+      ? this.db.archives.filter((a) => blockedArchive(a)).length
+      : 0;
+    return runRuntimeSelfCheck({
+      hydrated: Boolean(this.hasChat && this.db),
+      lockMode,
+      hashMode,
+      fencingToken,
+      baselineSha256,
+      currentSha256,
+      externalHiddenBefore,
+      externalHiddenAfter,
+      widgetOverlap: Boolean(options.widgetOverlap),
+      visualViewport: options.visualViewport ?? null,
+      panelRect: options.panelRect ?? null,
+      cacheEpoch: this.db ? getDerivedCacheEpoch(this.db) : 0,
+      quarantinedDrafts,
+      uncertainBatches,
+      blockedBuckets,
     });
   }
 

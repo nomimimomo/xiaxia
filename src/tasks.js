@@ -1,5 +1,21 @@
 import { evaluateCommitGate } from "./commit-gate.js";
-import { classifyBatchError, createBatchControllerState, stepBatchController } from "./batch-resilience.js";
+import { canAutoDispatch, classifyBatchError, createBatchControllerState, isSkippedTarget,
+  stepBatchController, transitionQueueState } from "./batch-resilience.js";
+import { resumeAutomatic } from "./automatic.js";
+
+const retrySelections = new WeakMap();
+
+export async function retryQuarantinedBatch(j, task, item) {
+  if (retrySelections.has(j)) throw Error("ALREADY_RETRYING");
+  const next = transitionQueueState(task, { type: "RETRY_CONFIRMED", item });
+  if (next.error || !j.db.tasks.includes(task) || task.imported) throw Error("任务已变化");
+  retrySelections.set(j, item);
+  try { return await j.resumeTask(task.id); }
+  finally {
+    retrySelections.delete(j);
+    void resumeAutomatic(j).catch(() => {});
+  }
+}
 import { parseStructuredSummaryV2, stripReasoningAndFences } from "./summary-parser-v2.js";
 
 function batchPaused() {
@@ -515,9 +531,9 @@ export function computeBatchChunks(db, src = [], batchSize = null, latestTask = 
     1,
     Math.min(50, Number(batchSize ?? 1) || 1),
   );
-  const turns = summaryTurns(db, src);
-  if (!turns.length) return [];
   const branchId = activeBranchId(db);
+  const turns = summaryTurns(db, src).filter(t => !isSkippedTarget(db, branchId, t));
+  if (!turns.length) return [];
   const activeTask =
     latestTask && (latestTask.branchId ?? DEFAULT_BRANCH_ID) === branchId
       ? latestTask
@@ -893,25 +909,35 @@ async function runSummaryTaskInner(
   }
   let requestError;
   const resolvedTrigger = trigger === "auto" ? "auto" : "manual";
+  if (resolvedTrigger === "auto" && j.db.tasks.some(t => !t.imported && t.owner === owner &&
+      t.branchId === branchId && !canAutoDispatch(t))) return { status: "blocked" };
+  const retryItem = resumeId && retrySelections.get(j);
+  const reselected = !resumeId && resolvedTrigger === "manual" &&
+    (ranges?.length || start !== 0 || end !== j.src.length - 1 || regenerate);
+  const eligible = t => (!retryItem || retryItem.keys.includes(t.compositeKey)) &&
+    (reselected || !isSkippedTarget(j.db, branchId, t));
   const resolvedPromptKind = promptKind ?? "floor";
   const modeLabel = resolvedTrigger === "auto" ? "摘要" : "总结";
   const preMeta = j.context().chatMetadata?.[KEY];
   const beforeMeta = preMeta === undefined ? undefined : clone(preMeta);
   const baseline = canonicalJson(beforeMeta);
   let task;
+  let isolated = [];
 
   if (resumeId) {
     task = j.db.tasks.find((t) => t.id === resumeId);
-    if (!task || task.owner !== owner)
+    if (!task || task.imported || task.owner !== owner)
       throw Error("任务不属于当前存档，不能继续");
     if ((task.branchId ?? DEFAULT_BRANCH_ID) !== branchId)
       throw Error("该任务属于其他记忆分支，请切换到对应分支或重新发起整理");
     if (!task.prompt || !task.settings)
       throw Error("旧任务没有完整执行快照，请重新选择范围");
+    isolated = [...(task.uncertainBatches ?? []), ...(task.quarantinedDrafts ?? [])];
+    if (retryItem && !isolated.includes(retryItem)) throw Error("任务已变化");
+    if (!retryItem && task.uncertainBatches?.length) throw Error("请先确认在途请求");
+    if (!task.targets.some(t => eligible(t) && !isTargetDone(task, t))) return { status: "done" };
     task.requeueFloorIds = [];
-    task.quarantinedDrafts = [];
-    task.uncertainBatches = [];
-    task.failed = [];
+    task.failed = (task.failed ?? []).filter(f => retryItem && !retryItem.keys.includes(f.compositeKey));
     task.paused = false;
     for (const b of task.batches ?? []) {
       if (b.status !== "done") {
@@ -990,6 +1016,7 @@ async function runSummaryTaskInner(
       for (const turn of rangeTargets) {
         if (targetSnapshot && !targetSnapshot.some((t) => t.id === turn.id && t.contentVersion === turn.contentVersion)) continue;
         const t = buildTargetRecord(turn, branchId);
+        if (!eligible(t)) continue;
         if (seenKeys.has(t.compositeKey)) continue;
         seenKeys.add(t.compositeKey);
         deduped.push(t);
@@ -1014,7 +1041,7 @@ async function runSummaryTaskInner(
     if (targetSnapshot) {
       // Retain missing/changed snapshot targets as failures rather than silently dropping them.
       for (const frozen of targetSnapshot) {
-        if (seenKeys.has(frozen.compositeKey)) continue;
+        if (!eligible(frozen) || seenKeys.has(frozen.compositeKey)) continue;
         const existing = allTurns.find((t) => t.id === frozen.id && t.contentVersion === frozen.contentVersion);
         if (existing && isTurnArchived(j.db, existing, branchId)) continue;
         const target = { ...clone(frozen), hash: frozen.contentVersion, branchId, index: frozen.endIndex };
@@ -1096,7 +1123,7 @@ async function runSummaryTaskInner(
 
     if (!Array.isArray(task.batches) || !task.batches.length) {
       const bSize = task.single ? 1 : Math.max(1, Math.min(50, Number(s.batch) || 1));
-      const remaining = task.targets.filter((t) => !isTargetDone(task, t));
+      const remaining = task.targets.filter((t) => eligible(t) && !isTargetDone(task, t));
       task.batches = [];
       for (let i = 0; i < remaining.length; i += bSize) {
         const slice = remaining.slice(i, i + bSize);
@@ -1189,10 +1216,10 @@ async function runSummaryTaskInner(
 
       const batchTargets = batch.targetKeys
         .map((k) => targetByKey.get(k))
-        .filter((t) => t && !isTargetDone(task, t));
+        .filter((t) => t && eligible(t) && !isTargetDone(task, t));
 
       if (!batchTargets.length) {
-        batch.status = "done";
+        batch.status = retryItem ? "pending" : "done";
         continue;
       }
 
@@ -1312,7 +1339,8 @@ async function runSummaryTaskInner(
         const keys = group.map(x => x.target.compositeKey);
         const isolate = (reason, uncertain = false) => {
           const list = uncertain ? (task.uncertainBatches ??= []) : (task.quarantinedDrafts ??= []);
-          list.push({ keys, floorRange: [firstFloor, lastFloor], reason, raw: lastRaw });
+          list.push({ keys, floorRange: [firstFloor, lastFloor],
+            floorIds: group.flatMap(g => g.sources.map(s => s.index)), reason, raw: lastRaw });
           for (const x of group) fail(x.target, reason, lastRaw);
           batchHadError = true;
         };
@@ -1621,12 +1649,25 @@ async function runSummaryTaskInner(
 
     if (j.runToken !== runToken) return;
 
+    // A cancelled or rejected retry must not erase an earlier uncertain request.
+    if (isolated.length && !j.stopped) {
+      const replaced = new Set(task.doneKeys);
+      for (const item of [...(task.uncertainBatches ?? []), ...(task.quarantinedDrafts ?? [])]) {
+        if (!isolated.includes(item)) for (const key of item.keys) replaced.add(key);
+      }
+      for (const name of ["uncertainBatches", "quarantinedDrafts"]) {
+        if (!task[name]?.length) continue;
+        task[name] = task[name].filter(item => !isolated.includes(item) ||
+          (retryItem && item !== retryItem) || !item.keys.every(key => replaced.has(key)));
+      }
+    }
     const completedBatches = task.batches.filter((b) => b.status === "done").length;
     task.status = j.stopped
       ? "stopped"
       : j.paused
         ? "paused"
-        : task.failed.length
+        : task.failed.length || task.uncertainBatches?.length || task.quarantinedDrafts?.length ||
+          task.targets.some(t => !isTargetDone(task, t) && !isSkippedTarget(j.db, branchId, t))
           ? "partial"
           : "done";
 
@@ -1729,7 +1770,7 @@ async function runSummaryTaskInner(
     }
     assert();
     clearPendingTaskSaves(j, task.id);
-    if (!task.failed.length && !task.uncertainBatches?.length && !task.quarantinedDrafts?.length) await j.hide();
+    if (task.status === "done" && !task.targets.some(t => isSkippedTarget(j.db, branchId, t))) await j.hide();
     assert();
     await j.inject();
 
@@ -1803,6 +1844,66 @@ async function runSummaryTaskInner(
       pruneTasks(j.db);
     }
   }
+}
+
+export function isolationFloors(j, task, item) {
+  if (item.floorIds?.length) return item.floorIds;
+  // v2.7 stored target source IDs but no explicit floor list.
+  const ids = new Set(task.targets.filter(t => item.keys.includes(t.compositeKey))
+    .flatMap(t => t.sourceIds ?? [t.id]));
+  return j.src.filter(s => ids.has(s.id) && s.index >= item.floorRange[0] &&
+    s.index <= item.floorRange[1]).map(s => s.index);
+}
+
+export function skipQuarantinedBatch(j, task, item, reason = "user_skipped") {
+  return resolveIsolation(j, task, item, { type: "SKIP_AND_UNLOCK", reason, at: Date.now() });
+}
+
+export function patchQuarantinedFloor(j, task, item, floorIdx, summaryText) {
+  return resolveIsolation(j, task, item, { type: "MANUAL_PATCH_FLOOR", floorIdx, summaryText });
+}
+
+async function resolveIsolation(j, task, item, action) {
+  j.assertEnabled?.();
+  await j.refresh();
+  await j.change(db => {
+    const branchId = activeBranchId(db);
+    if (!db.tasks.includes(task) || task.imported || task.owner !== j.owner ||
+        task.branchId !== branchId || retrySelections.has(j)) throw Error("任务已变化");
+    const targets = task.targets.filter(t => item.keys.includes(t.compositeKey));
+    if (!targets.length || targets.length !== item.keys.length) throw Error("目标已变化");
+    const patch = action.type === "MANUAL_PATCH_FLOOR";
+    const state = { ...task, skippedRanges: db.skippedRanges };
+    const next = transitionQueueState(state, { ...action, item,
+      floorIds: patch ? isolationFloors(j, task, item) : undefined });
+    if (next.error) throw Error(next.error);
+    if (patch) {
+      const src = buildTaskSrc(j, task.includeExternalHidden, task.excludedExternalFloors,
+        task.includedExternalFloors);
+      const source = src.find(s => s.index === action.floorIdx);
+      const target = targets.find(t => t.sourceIds.includes(source?.id));
+      const turn = target && resolveTurnForTarget(db, src, target);
+      if (!turn || !turn.sources.includes(source) || source.ambiguous || source.isTrueSystem ||
+          turn.startIndex !== target.startIndex || turn.endIndex !== target.endIndex ||
+          findTurnRecord(db, turn, branchId) || db.records.some(r => !r.imported && r.valid &&
+            r.branchId === branchId && r.sourceId === source.id) ||
+          !upsert(db, source, action.summaryText.trim(), {
+            branchId, method: "manual", manual: true, protected: true,
+          })) throw Error("原文或摘要已变化");
+    } else db.skippedRanges = next.skippedRanges;
+    task.quarantinedDrafts = next.quarantinedDrafts ?? [];
+    task.uncertainBatches = next.uncertainBatches ?? [];
+    if (next.autoCursor !== undefined) task.autoCursor = next.autoCursor;
+    if (next.resolved) {
+      if (patch) for (const target of targets) markTargetDone(task, target);
+      task.failed = task.failed.filter(f => !item.keys.includes(f.compositeKey));
+      if (task.targets.every(t => isTargetDone(task, t) || isSkippedTarget(db, branchId, t))) {
+        task.status = "done";
+        task.paused = false;
+      }
+    }
+  }, action.type === "SKIP_AND_UNLOCK" ? "跳过摘要" : "补录摘要");
+  void resumeAutomatic(j).catch(() => {});
 }
 
 export async function adoptReviewedBatch(j, task, item) {

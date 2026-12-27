@@ -72,3 +72,53 @@ export function stepBatchController(state, event) {
     || next.uncertainBatches.length > 0;
   return next;
 }
+
+export function canAutoDispatch(state) {
+  return state.status !== "RETRYING" && !state.uncertainBatches?.length &&
+    !state.quarantinedDrafts?.some(item => !item.review || Array.isArray(item.review) && !item.review.length);
+}
+
+export function isSkippedTarget(db, branchId, target) {
+  return db.skippedRanges?.some(r => r.branchId === branchId && (r.keys?.length
+    ? r.keys.includes(target.compositeKey)
+    : r.floorRange?.[0] <= target.endIndex && r.floorRange[1] >= target.startIndex)) ?? false;
+}
+
+// Actions address a queue entry by reference or batchId. Cursor denotes the next floor.
+export function transitionQueueState(state, action) {
+  const reject = error => ({ ...state, error, resolved: false });
+  if (state.status === "RETRYING") return reject("ALREADY_RETRYING");
+  const list = ["uncertainBatches", "quarantinedDrafts"].find(name =>
+    state[name]?.some(x => action.item ? x === action.item : action.batchId != null && x.id === action.batchId));
+  if (!list) return reject("BATCH_NOT_FOUND");
+  const item = action.item ?? state[list].find(x => x.id === action.batchId);
+  const next = { ...state, error: null, resolved: false };
+  if (action.type === "RETRY_CONFIRMED") return { ...next, status: "RETRYING", unlocked: false };
+  const [start, end] = item.floorRange ?? [];
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start)
+    return reject("INVALID_RANGE");
+  if (action.type === "SKIP_AND_UNLOCK") {
+    next.skippedRanges = [...(state.skippedRanges ?? []), {
+      branchId: state.branchId, taskId: state.id, keys: [...item.keys], floorRange: [start, end],
+      reason: action.reason ?? "user_skipped", at: action.at,
+    }];
+  } else if (action.type === "MANUAL_PATCH_FLOOR") {
+    const { floorIdx, summaryText } = action;
+    const floorIds = item.floorIds ?? action.floorIds;
+    if (!Number.isSafeInteger(floorIdx) || floorIdx < start || floorIdx > end ||
+        floorIds && !floorIds.includes(floorIdx)) return reject("INVALID_FLOOR");
+    if (typeof summaryText !== "string" || !summaryText.trim()) return reject("EMPTY_SUMMARY");
+    const patchedFloors = [...new Set([...(item.patchedFloors ?? []), floorIdx])];
+    const complete = floorIds ? floorIds.every(i => patchedFloors.includes(i))
+      : patchedFloors.filter(i => Number.isInteger(i) && start <= i && i <= end).length === end - start + 1;
+    if (!complete) {
+      next[list] = state[list].map(x => x === item ? { ...item, floorIds, patchedFloors, review: undefined } : x);
+      return { ...next, unlocked: false };
+    }
+  } else return reject("INVALID_ACTION");
+  next[list] = state[list].filter(x => x !== item);
+  next.resolved = true;
+  next.autoCursor = Math.max(state.autoCursor ?? 0, end + 1);
+  next.unlocked = canAutoDispatch(next);
+  return next;
+}

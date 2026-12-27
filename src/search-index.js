@@ -1,5 +1,7 @@
 import { canSpeakerKnowWithSources, cleanPlaceholder, isIsoDate } from "./epistemic.js";
 import { claimKind } from "./prequel.js";
+import { blockedArchive } from "./epistemic-partition.js";
+import { scopedAccessAllowed } from "./prequel-bundle.js";
 
 const words = input => [...new Set((Array.isArray(input) ? input : [input])
   .flatMap(s => String(s ?? "").toLowerCase().split(/\s+/)).filter(Boolean))];
@@ -55,6 +57,13 @@ function indexTokens(text) {
 export function buildReadingSearchIndex(db, sort = rows => rows) {
   const records = (db.records ?? db.entries ?? []).filter(r => r.valid !== false && !r.retired);
   const recordsById = new Map(records.map(r => [r.id,r]));
+  const floors = new Map();
+  for (const r of records) {
+    const floor = r.index ?? r.floor;
+    if (!Number.isInteger(floor)) continue;
+    if (!floors.has(floor)) floors.set(floor, []);
+    floors.get(floor).push(r);
+  }
   const events = new Map();
   for (const e of db.events ?? []) if (e.valid) {
     for (const ref of e.sources ?? []) {
@@ -63,7 +72,7 @@ export function buildReadingSearchIndex(db, sort = rows => rows) {
       events.get(id).push({ item:e, text:[e.title,e.text,e.keywords].join(" ").toLowerCase() });
     }
   }
-  const rows = sort([...records, ...(db.archives ?? []).filter(a => a.valid !== false)].map((r,i) => {
+  const rows = sort([...records, ...(db.archives ?? []).filter(a => a.valid !== false && !blockedArchive(a))].map((r,i) => {
     const archive = i >= records.length;
     const date = archive ? r.period : r.date?.conflict || r.date?.anchorInvalid ? "" :
       r.date?.value ?? r.occurredDate ?? r.epistemic?.occurredDate ?? (typeof r.date === "string" ? r.date : "");
@@ -84,7 +93,7 @@ export function buildReadingSearchIndex(db, sort = rows => rows) {
     }
   });
   for (const [token,list] of postings) postings.set(token,Int32Array.from(list));
-  return {rows,recordsById,events,postings,texts,ymCodes,kindBits,permissions:new Map(),intersections:new Map()};
+  return {rows,recordsById,floors,events,postings,texts,ymCodes,kindBits,permissions:new Map(),intersections:new Map()};
 }
 
 function candidates(index, terms) {
@@ -121,11 +130,16 @@ function candidates(index, terms) {
   return result;
 }
 
+const validSpeaker = (v) => {
+  const s = cleanPlaceholder(v);
+  return !s || s === "0" ? null : s;
+};
+
 export function searchMemoriesFast(index, opts = {}, ctx = {}) {
   const terms = words(opts.keywords ?? opts.query);
   const group = ctx.isGroupChat || ctx.isGroup || ctx.failClosedOnMissingSpeaker || (ctx.groupId != null && ctx.groupId !== "");
-  const speaker = cleanPlaceholder(ctx.activeSpeakerId ?? ctx.activeSpeaker ?? ctx.speakerId ?? ctx.speaker);
-  const filter = opts.speakerFilter === "all" ? null : cleanPlaceholder(opts.speakerFilter);
+  const speaker = validSpeaker(ctx.activeSpeakerId ?? ctx.activeSpeaker ?? ctx.speakerId ?? ctx.speaker);
+  const filter = opts.speakerFilter === "all" ? null : validSpeaker(opts.speakerFilter);
   const items = [];
   if (group && !speaker) return {total:0,items};
   const policy = {failClosedOnMissingSpeaker:true};
@@ -137,6 +151,15 @@ export function searchMemoriesFast(index, opts = {}, ctx = {}) {
     }
     const memo = index.permissions.get(id);
     return item => {
+      // A downgrade may arrive before the revision's index is replaced.
+      if (!scopedAccessAllowed(item,id)) return false;
+      if (item.sources?.length) {
+        for (const ref of item.sources)
+          if (!scopedAccessAllowed(index.recordsById.get(ref?.id ?? ref),id)) return false;
+      } else for (const floor of item.sourceFloors ?? []) {
+        const sources = index.floors.get(floor);
+        if (!sources?.length || !sources.every(r => scopedAccessAllowed(r,id))) return false;
+      }
       if (!memo.has(item)) memo.set(item,canSpeakerKnowWithSources(item,id,index.recordsById,policy));
       return memo.get(item);
     };
@@ -149,7 +172,7 @@ export function searchMemoriesFast(index, opts = {}, ctx = {}) {
   const ids = candidates(index,terms);
   const count = ids?.length ?? index.rows.length;
   const offset = Math.max(0,opts.offset ?? 0), limit = opts.limit ?? opts.pageSize ?? 50;
-  let total = 0;
+  let total = 0, blockedHits = 0;
   for (let k = 0; k < count; k++) {
     const pos = opts.direction === "asc" ? k : count-1-k;
     const i = ids ? ids[pos] : pos;
@@ -159,9 +182,9 @@ export function searchMemoriesFast(index, opts = {}, ctx = {}) {
     if (row.value.valid === false || row.value.retired) continue;
     if (!terms.every(term => index.texts[i].includes(term) ||
         index.events.get(row.value.id)?.some(e => e.text.includes(term) && visible(e.item)))) continue;
-    if (!visible(row.value)) continue;
+    if (!visible(row.value)) { blockedHits++; continue; }
     if (total++ >= offset && items.length < limit)
       items.push({...row,matchRanges:computeHighlightRanges(row.value.text,terms)});
   }
-  return {total,items};
+  return blockedHits ? {total,items,blockedHits} : {total,items};
 }

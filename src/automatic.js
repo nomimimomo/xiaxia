@@ -1,4 +1,4 @@
-import { classifyBatchError, parseRetryAfterMs } from "./batch-resilience.js";
+import { canAutoDispatch, isSkippedTarget, classifyBatchError, parseRetryAfterMs } from "./batch-resilience.js";
 import {
   activeBranchId,
   isTurnArchived,
@@ -115,6 +115,11 @@ export async function summarizeCompleted(j, ids) {
   return drain(j,q);
 }
 
+export async function resumeAutomatic(j) {
+  const q = queues.get(j);
+  if (q && !q.running && (q.events.size || q.retries.size || q.remaining)) await drain(j, q);
+}
+
 async function drain(j,q) {
   const current = () => queues.get(j) === q && j.db && scope(j) === q.scope &&
     !j.isPluginDisabled?.() && !j.db.settings.pluginDisabled && j.db.settings.summaryMode === "auto";
@@ -127,16 +132,17 @@ async function drain(j,q) {
     q.timer.unref?.();
   };
   if (!current() || q.running || q.blocked) return;
-  const uncertain = () => j.db.tasks?.some(t => !t.imported && t.owner === j.owner &&
-    t.branchId === activeBranchId(j.db) && t.uncertainBatches?.length);
-  if (uncertain()) return;
+  const blockedQueue = () => j.db.tasks?.some(t => !t.imported && t.owner === j.owner &&
+    t.branchId === activeBranchId(j.db) && !canAutoDispatch(t));
+  if (blockedQueue()) return;
   if (busy() || globalThis.document?.hidden || globalThis.navigator?.onLine === false) return wake(500);
   q.running = true;
   try {
     await j.refresh();
-    if (!current() || busy()) return;
+    if (!current() || busy() || blockedQueue()) return;
     const win = slidingWindowState(j.db,j.src);
-    let slots = 0;
+    let slots = q.remaining ?? 0;
+    q.remaining = 0;
     for (const s of j.src) {
       if (!q.events.has(s.id) || s.isTrueSystem || s.user || s.manualSummary) continue;
       const event = JSON.stringify([s.id,s.hash,win.windowSize]);
@@ -146,14 +152,19 @@ async function drain(j,q) {
     q.events.clear();
     if (slots && !win.windowSize) slots = Infinity;
     const attempts = j.db.settings.autoAttempts ??= {};
-    const turns = win.slidOutPendingTurns ?? [];
     const branch = activeBranchId(j.db);
     const keyOf = t => t.compositeKey ?? makeCompositeKey(t.primary.id,t.contentVersion,branch);
+    const turns = (win.slidOutPendingTurns ?? []).filter(t => !isSkippedTarget(j.db, branch,
+      t.compositeKey ? t : { ...t, compositeKey: keyOf(t) }));
     const live = new Set(turns.map(keyOf));
     for (const k of q.retries.keys()) if (!live.has(k)) q.retries.delete(k);
     for (const k of Object.keys(attempts)) if (!live.has(k) && attempts[k]?.state === "done") delete attempts[k];
     for (const turn of turns) {
-      if (!current() || busy() || uncertain()) break;
+      if (!current() || busy()) break;
+      if (blockedQueue()) {
+        q.remaining = slots;
+        break;
+      }
       const key = keyOf(turn);
       const retry = q.retries.get(key);
       if (retry) {
@@ -197,7 +208,7 @@ async function drain(j,q) {
     }
   } finally {
     q.running = false;
-    if (current() && !q.blocked && !uncertain()) {
+    if (current() && !q.blocked && !blockedQueue()) {
       if (q.events.size) wake(100);
       else if (q.retries.size) wake(Math.min(...Array.from(q.retries.values(),r=>r.at))-Date.now());
     }

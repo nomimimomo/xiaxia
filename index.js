@@ -1,4 +1,5 @@
-import { assessHostHydration, createChatSwitchGuard } from "./src/host-guards.js";
+import { assessHostHydration, bindHostCacheInvalidation, createChatSwitchGuard } from "./src/host-guards.js";
+import { bumpDerivedCacheEpoch } from "./src/derived-cache.js";
 import { summarizeCompleted } from "./src/automatic.js";
 import { filterWorldEntries } from "./src/native-delivery.js";
 import { guardNote, refreshAuthorsNote } from "./src/mirrors.js";
@@ -196,6 +197,9 @@ async function initialize() {
   let disposed = false;
   let loadId = 0;
   const removers = [];
+  removers.push(bindHostCacheInvalidation(ctx, (name) => {
+    if (journal.db) bumpDerivedCacheEpoch(journal.db, name);
+  }));
   ui.syncHost = () => {
     syncDrawerControls();
     annotations.update();
@@ -277,6 +281,7 @@ async function initialize() {
     ++loadId;
     switching = true;
     ++journal.epoch;
+    if (journal.db) bumpDerivedCacheEpoch(journal.db, "CHAT_CHANGED");
     journal.hasChat = false;
     journal.preview = null;
     journal.registration = journal.verifiedKey = null;

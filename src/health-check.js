@@ -1,8 +1,9 @@
-import { BoundedUndoStack } from "./undo-stack.js";
+import { BoundedUndoStack, MAX_UNDO_PATCH_BYTES } from "./undo-stack.js";
+import { blockedArchive } from "./epistemic-partition.js";
 
 const locked = r => r.manual || r.protected || r.manualLock || r.locked;
 const rowsKey = db => Array.isArray(db.records) ? "records" : "entries";
-const branchKey = r => JSON.stringify([r.branchId ?? "main",r.compositeKey]);
+const branchKey = r => JSON.stringify([r.branchId ?? "main",r.compositeKey,String(r.scopeKey ?? "public")]);
 const sourceKey = r => JSON.stringify([r.branchId ?? "main",r.sourceId,r.hash]);
 const refId = ref => typeof ref === "string" ? ref : ref?.id;
 const badFloor = (n,len) => !Number.isInteger(n) || n < 0 || n >= len;
@@ -60,9 +61,15 @@ export function runJournalHealthCheck(db, srcLen, prequelStatusMap) {
   const key = rowsKey(db), rows = db[key] ?? [];
   const byId = new Map(rows.map(r => [r.id,r]));
   const sources = new Set(rows.filter(r => r.sourceId).map(sourceKey));
+  const protectedIds = new Set(), protectedFloors = new Set();
+  for (const name of archiveKeys) for (const a of db[name] ?? []) {
+    if (!blockedArchive(a)) continue;
+    for (const ref of [...(a.sources ?? []), ...(a.sourceIds ?? [])]) protectedIds.add(refId(ref));
+    for (const floor of a.sourceFloors ?? []) protectedFloors.add(floor);
+  }
   const groups = new Map();
   for (const [i,r] of rows.entries()) {
-    if (!r.compositeKey) continue;
+    if (!r.compositeKey || blockedArchive(r)) continue;
     const k = branchKey(r);
     if (!groups.has(k)) groups.set(k,[]);
     groups.get(k).push(i);
@@ -71,7 +78,10 @@ export function runJournalHealthCheck(db, srcLen, prequelStatusMap) {
     if (indices.length < 2) continue;
     const keep = indices.find(i => locked(rows[i])) ??
       indices.find(i => rows[i].valid !== false && !rows[i].retired) ?? indices[0];
-    for (const i of indices) if (i !== keep) add("DUPLICATE_COMPOSITE_KEY",key,i);
+    for (const i of indices) {
+      if (i === keep || protectedIds.has(rows[i].id) || protectedFloors.has(rows[i].index ?? rows[i].floor)) continue;
+      add("DUPLICATE_COMPOSITE_KEY",key,i);
+    }
   }
   function dirty(item,collection,i) {
     if (Array.isArray(item.dirtyFloors) && item.dirtyFloors.some(f => badFloor(f,srcLen)))
@@ -80,6 +90,7 @@ export function runJournalHealthCheck(db, srcLen, prequelStatusMap) {
   dirty(db,"root",0);
   for (const name of archiveKeys) {
     for (const [i,a] of (db[name] ?? []).entries()) {
+      if (blockedArchive(a)) continue;
       if ((a.sources ?? a.sourceIds ?? []).some(ref => {
         const row = byId.get(refId(ref));
         return !row || (ref?.revision != null && ref.revision !== row.revision);
@@ -169,6 +180,7 @@ export function applySafeHealthRepairs(db,srcLen,issues,undoStack = new HealthUn
     if (issue.code !== "BROKEN_ARCHIVE_SOURCE" ||
         (!selected.has(identity(issue)) && original.has(identity(issue)))) continue;
     const a = nextDb[issue.collection][issue.index];
+    if (blockedArchive(a)) continue;
     for (const field of ["sources","sourceIds"]) if (a[field]?.length) {
       (a.brokenSources ??= []).push(...a[field]);
       a[field] = [];
@@ -184,8 +196,14 @@ export function applySafeHealthRepairs(db,srcLen,issues,undoStack = new HealthUn
   if (previous.length) {
     nextDb.revision = (db.revision ?? 0)+1;
     const frame = {kind:"health",beforeVersion:db.revision ?? 0,afterStateVersion:nextDb.revision,previous};
-    undoStack.push(frame);
-    if (undoStack.length > 10) undoStack.shift();
+    if (Array.isArray(undoStack)) {
+      if (JSON.stringify(previous).length * 2 <= MAX_UNDO_PATCH_BYTES) {
+        undoStack.push(frame);
+        if (undoStack.length > 10) undoStack.shift();
+      }
+    } else {
+      undoStack.push(frame);
+    }
   }
   return {nextDb,undoStack,changed:previous.length > 0};
 }

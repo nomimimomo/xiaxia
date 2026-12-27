@@ -3,6 +3,32 @@ import { normalizeCharacterId, normalizeGroupId, resolveChatId } from "./host-br
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const pending = reason => ({ ready: false, reason });
 
+export function bindHostCacheInvalidation(ctx, onInvalidate) {
+  const source = ctx?.eventSource, subscriptions = new Map();
+  let disposed = false;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const [event, fn] of subscriptions)
+      (source.off ?? source.removeListener)?.call(source, event, fn);
+    subscriptions.clear();
+  }
+  if (typeof source?.on !== "function" || typeof onInvalidate !== "function") return dispose;
+  try {
+    for (const name of ["MESSAGE_SWIPED", "MESSAGE_EDITED", "MESSAGE_DELETED", "MESSAGE_UPDATED", "CHAT_CHANGED"]) {
+      const event = ctx.eventTypes?.[name];
+      if (event == null || subscriptions.has(event)) continue;
+      const handler = () => { if (!disposed) onInvalidate(name); };
+      source.on(event, handler);
+      subscriptions.set(event, handler);
+    }
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  return dispose;
+}
+
 export function assessHostHydration(ctx, expectedChatId) {
   if (!record(ctx)) return pending("chat_or_metadata_unready");
   const id = resolveChatId(ctx);

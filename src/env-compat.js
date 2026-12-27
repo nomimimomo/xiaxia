@@ -4,6 +4,12 @@ function optional(read) {
   try { return read(); } catch { return undefined; }
 }
 
+export function detectEnvCapabilities({ isSecureContext, hasSubtle, hasWebLocks, hasStorage }) {
+  const hashMode = isSecureContext && hasSubtle ? "subtle" : "js_fallback";
+  const lockMode = isSecureContext && hasWebLocks ? "web_locks" : hasStorage ? "storage_lease" : "memory_only";
+  return { hashMode, lockMode, degraded: hashMode !== "subtle" || lockMode !== "web_locks" };
+}
+
 export async function sha256Hex(text, { cryptoObj = globalThis.crypto, pureSha256 = sha256Fallback } = {}) {
   try {
     if (cryptoObj?.subtle) {
@@ -29,14 +35,20 @@ export function createMutexAdapter({
       if (!storage || !Number.isFinite(ttlMs) || ttlMs <= 0) return;
       const key = "sj:mutex:" + name;
       const now = nowFn();
-      const token = JSON.stringify({ expires: now + ttlMs, owner: Math.random().toString(36) + now });
+      const counter = "sj:fence:" + name;
+      let token, fencingToken;
       try {
         const raw = storage.getItem(key);
         if (raw && optional(() => JSON.parse(raw))?.expires > now) return;
+        fencingToken = Math.max(Number(storage.getItem(counter)) || 0,
+          optional(() => JSON.parse(raw)?.fencingToken) ?? 0) + 1;
+        if (!Number.isSafeInteger(fencingToken)) return;
+        storage.setItem(counter, String(fencingToken));
+        token = JSON.stringify({ expires: now + ttlMs, owner: Math.random().toString(36) + now, fencingToken });
         storage.setItem(key, token);
         if (storage.getItem(key) !== token) return;
       } catch { return; }
-      try { return await work(); }
+      try { return await work({ fencingToken }); }
       finally {
         optional(() => {
           if (storage.getItem(key) === token) storage.removeItem(key);

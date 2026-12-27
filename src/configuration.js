@@ -1,4 +1,5 @@
 import { buildPrequelBundle } from "./prequel-bundle.js";
+import { detectEnvCapabilities } from "./env-compat.js";
 import { prequelStore } from "./prequel-store.js";
 import { prequelWarmup } from "./context-prequel.js";
 import { validatePrequelRefs } from "./prequel.js";
@@ -1059,6 +1060,17 @@ export function configuration(ui, p) {
   ui.transfer(transferBox);
 
   const diagBox = disclosure(p, "诊断与运行日志", false, "", "settings:diagnostics");
+  const rtMode = j.tabCoord?.getRuntimeMode?.();
+  const envCaps = detectEnvCapabilities({
+    isSecureContext: globalThis.isSecureContext !== false,
+    hasSubtle: Boolean(globalThis.crypto?.subtle),
+    hasWebLocks: Boolean(globalThis.navigator?.locks?.request),
+    hasStorage: Boolean(j.tabCoord?.mode !== "memory"),
+  });
+  const lockMode = rtMode?.lockMode ?? envCaps.lockMode;
+  if (lockMode === "storage_lease" || lockMode === "memory_only") {
+    diagBox.append(E("span", lockMode === "storage_lease" ? "HTTP 租约" : "仅本页锁", "sj-env-badge"));
+  }
   if (!j.preview?.text) diagBox.append(E("p", j.preview?.emptyReason || "暂无上下文选材预览", "sj-help"));
   const stats = E("p", "", "sj-help");
   diagBox.append(stats);

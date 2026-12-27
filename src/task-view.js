@@ -1,5 +1,6 @@
-import { adoptReviewedBatch } from "./tasks.js";
+import { adoptReviewedBatch, isolationFloors, patchQuarantinedFloor, retryQuarantinedBatch, skipQuarantinedBatch } from "./tasks.js";
 import { activeBranchId, DEFAULT_BRANCH_ID, pendingTurns } from "./model.js";
+import { isSkippedTarget } from "./batch-resilience.js";
 import { formatDateLabel } from "./time.js";
 import * as Organize from "./organize.js";
 import { formatExternalHiddenNotice } from "./external-hidden.js";
@@ -47,17 +48,43 @@ function renderDrafts(ui, parent, action) {
   }
   for (const task of db.tasks ?? []) {
     if (!local(task)) continue;
-    const uncertain = task.uncertainBatches?.length;
-    if (uncertain || task.quarantinedDrafts?.length) {
+    for (const item of [...(task.quarantinedDrafts ?? []), ...(task.uncertainBatches ?? [])]) {
+      const uncertain = task.uncertainBatches?.includes(item);
       const row = E("div", undefined, "sj-inline-row");
-      for (const item of [...(task.quarantinedDrafts ?? []), ...(task.uncertainBatches ?? [])]) {
-        row.append(E("span", [...new Set(item.floorRange)].join("–") + " 楼"));
-        if (item.review && !task.regenerate) action(row, "采用", () => adoptReviewedBatch(j, task, item));
-        if (item.raw) row.append(E("p", item.raw.replace(/\bunknown\b/gi, ""), "sj-narrative"));
-      }
-      action(row, "重试", () => {
-        if (uncertain && !globalThis.confirm?.("请求可能已扣费，确认重新发送？")) return;
-        return j.resumeTask(task.id);
+      row.append(E("small", uncertain ? "在途未知" : item.review ? "待复核" : "缺复核", "sj-help"),
+        E("span", [...new Set(item.floorRange)].join("–") + " 楼"));
+      if (item.review && !task.regenerate) action(row, "采用", () => adoptReviewedBatch(j, task, item));
+      let timer, deadline = 0;
+      const retry = action(row, "重发", async () => {
+        clearTimeout(timer);
+        if (uncertain && Date.now() >= deadline) {
+          deadline = Date.now() + 3000;
+          retry.textContent = "确认重发";
+          timer = setTimeout(() => { deadline = 0; retry.textContent = "重发"; }, 3000);
+          timer.unref?.();
+          return;
+        }
+        deadline = 0;
+        retry.textContent = "重发";
+        retry.disabled = true;
+        try { await retryQuarantinedBatch(j, task, item); }
+        finally { retry.disabled = false; }
+      });
+      action(row, "跳过", () => skipQuarantinedBatch(j, task, item));
+      let editor;
+      action(row, "补录", () => {
+        if (editor) { editor.hidden = !editor.hidden; return; }
+        const floor = isolationFloors(j, task, item)
+          .find(i => !item.patchedFloors?.includes(i));
+        if (floor == null) return;
+        editor = E("div", undefined, "sj-inline-row");
+        const input = E("input");
+        input.placeholder = floor + " 楼摘要";
+        input.setAttribute?.("aria-label", input.placeholder);
+        editor.append(input);
+        action(editor, "保存", () => patchQuarantinedFloor(j, task, item, floor, input.value));
+        row.append(editor);
+        input.focus?.();
       });
       parent.append(row);
     }
@@ -102,7 +129,7 @@ export function taskView(ui, parent) {
     return button;
   }
 
-  const pending = pendingTurns(db, j.src).length;
+  const pending = pendingTurns(db, j.src).filter(t => !isSkippedTarget(db, branch, t)).length;
   const actions = E("div", undefined, "sj-inline-row sj-task-actions");
   const confirmHost = E("div");
   const clearAudit = () => {

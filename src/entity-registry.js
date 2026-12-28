@@ -1,40 +1,14 @@
 import { cleanPlaceholder, formatClaimPrefix, normalizeText, canSpeakerKnow } from "./epistemic.js";
+import { resolveGroupPresenceAndSpeaker } from "./group-presence.js";
 export { canSpeakerKnow };
 import { recallNaturalMemories } from "./recall.js";
 
 export const MAX_ENTITIES = 250;
-export const MAX_ALIASES = 6;
+import { MAX_ALIASES, mergeAliases, resolveCanonicalEntityId, stripHonorific, normalizeEntityName } from "./alias-merge.js";
+export { MAX_ALIASES, resolveCanonicalEntityId };
+export { proposeAliasMerges, applyAliasMerge, revertAliasMerge, canEntitySeeEntry } from "./alias-merge.js";
 
 const CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
-const HONORIFIC_SUFFIX_RE = /(?:先生|小姐|女士|大人|老师|师傅|阁下|殿下|陛下)$/;
-
-function normalizeEntityName(value) {
-  const cleaned = cleanPlaceholder(value);
-  if (!cleaned) return "";
-  return normalizeText(cleaned);
-}
-
-function stripHonorific(normName) {
-  if (!normName || normName.length <= 2) return normName;
-  const stripped = normName.replace(HONORIFIC_SUFFIX_RE, "").trim();
-  return stripped.length >= 2 ? stripped : normName;
-}
-
-function mergeAliases(existing = [], extras = []) {
-  const seen = new Set();
-  const out = [];
-  for (const raw of [...(existing ?? []), ...(extras ?? [])]) {
-    const cleaned = cleanPlaceholder(raw);
-    if (!cleaned) continue;
-    const key = normalizeText(cleaned);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(cleaned);
-    if (out.length >= MAX_ALIASES) break;
-  }
-  return out;
-}
-
 function mergeTags(existing = [], extras = []) {
   const seen = new Set();
   const out = [];
@@ -80,10 +54,10 @@ export function extractHostCharacters(context) {
     out.push({ name: cleanName, avatarKey: cleanAvatar, roleTags: [tag] });
   };
 
-  if (Array.isArray(context.groups) && context.groupId != null) {
-    const group = context.groups.find((g) => g?.id === context.groupId);
+  if (Array.isArray(context.groups) && (context.groupId === 0 || Boolean(context.groupId))) {
+    const { presentMembers } = resolveGroupPresenceAndSpeaker(context);
     const chars = Array.isArray(context.characters) ? context.characters : [];
-    for (const memberAvatar of group?.members ?? []) {
+    for (const memberAvatar of presentMembers) {
       const char = chars.find((c) => c?.avatar === memberAvatar);
       const name = char?.name ?? String(memberAvatar).replace(/\.[^.]+$/, "");
       pushChar(name, memberAvatar, "group_member");
@@ -224,7 +198,7 @@ export function syncEntityRegistry(
   { hostCharacters = [], summary = null, branchFp = "", cap = MAX_ENTITIES } = {},
 ) {
   const target = registry && typeof registry === "object" ? registry : { items: [] };
-  const items = Array.isArray(target.items) ? target.items : [];
+  const items = Array.isArray(target) ? target : Array.isArray(target.items) ? target.items : [];
   const byId = new Map(items.filter(Boolean).map((e) => [e.id, { ...e }]));
 
   // 1. 宿主角色卡/群成员优先锚定 avatarKey
@@ -253,7 +227,16 @@ export function syncEntityRegistry(
     upsertStructuredEntities(byId, summary, branchFp);
   }
 
-  target.items = pruneEntitiesToCap([...byId.values()], cap);
+  const retained = pruneEntitiesToCap([...byId.values()], cap);
+  if (Array.isArray(target)) target.splice(0, target.length, ...retained);
+  else target.items = retained;
+  // Never revive an old authorization if a pruned ID is later rediscovered.
+  if (target.aliasMap && retained.length < byId.size) {
+    const live = new Set(retained.map(e => e.id));
+    const map = { ...target.aliasMap };
+    const pairs = Object.keys(map).map(id => [id, resolveCanonicalEntityId(id, map)]);
+    target.aliasMap = Object.fromEntries(pairs.filter(([id, root]) => live.has(id) && live.has(root)));
+  }
   return target;
 }
 

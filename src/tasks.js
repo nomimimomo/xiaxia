@@ -1,7 +1,11 @@
 import { evaluateCommitGate } from "./commit-gate.js";
+import { extractCleanNarrative } from "./narrative-cleaner.js";
 import { canAutoDispatch, classifyBatchError, createBatchControllerState, isSkippedTarget,
   stepBatchController, transitionQueueState } from "./batch-resilience.js";
 import { resumeAutomatic } from "./automatic.js";
+import { planBackfillWaves, advanceBackfillBudget } from "./backfill-planner.js";
+import { journalPresence } from "./group-presence.js";
+import { floorScope, visibleFloor } from "./epistemic-partition.js";
 
 const retrySelections = new WeakMap();
 
@@ -495,12 +499,29 @@ function isCancelError(err, j, runToken) {
   return /clicked stop button|aborted|已取消/i.test(msg);
 }
 
+function cleanSingleSource(raw, settings) {
+  const text = String(raw ?? "");
+  if (settings?.tagFilterMode === "whitelist" || settings?.keepTag) {
+    const body = clean(raw, settings);
+    if (body && /<(?:div|section|aside|table|details|script|style|think|thinking|milktea)\b/i.test(body)) {
+      const cleaned = extractCleanNarrative(body).text;
+      if (cleaned) return cleaned;
+    }
+    return body;
+  }
+  if (/<(?:div|section|aside|table|details)\b/i.test(text)) {
+    const pre = extractCleanNarrative(text).text;
+    return clean(pre || raw, settings);
+  }
+  return clean(raw, settings);
+}
+
 export function cleanTurnText(turn, settings) {
   const list = Array.isArray(turn?.sources) && turn.sources.length
     ? turn.sources
     : [turn];
   if (list.length === 1) {
-    const body = clean(list[0].raw, settings);
+    const body = cleanSingleSource(list[0].raw, settings);
     if (!body) throw Error("清洗后的正文为空");
     return body;
   }
@@ -508,7 +529,7 @@ export function cleanTurnText(turn, settings) {
   let lastErr = null;
   for (const s of list) {
     try {
-      const cleaned = clean(s.raw, settings);
+      const cleaned = cleanSingleSource(s.raw, settings);
       if (cleaned) {
         parts.push(
           s.user ? `[用户行动]\n${cleaned}` : `[角色回应]\n${cleaned}`,
@@ -794,6 +815,7 @@ function buildTargetRecord(turn, branchId) {
 function isTargetDone(task, target) {
   const key = target.compositeKey ?? makeCompositeKey(target.id, target.hash, task.branchId);
   if (Array.isArray(task.doneKeys) && task.doneKeys.includes(key)) return true;
+  if (task.backfill) return false;
   return (task.done ?? []).includes(target.id);
 }
 
@@ -848,6 +870,65 @@ function resolveTurnForTarget(db, src, target) {
   };
 }
 
+export function usesBackfill(options) {
+  return options.backfill === true || ["backfillOrder", "tailOrder", "recentPriorityCount", "maxCallsPerRun"]
+    .some(key => options[key] !== undefined);
+}
+
+function backfillAccess(j) {
+  const ctx = j.context?.() ?? {};
+  const { activeSpeaker, failClosed } = journalPresence(j, ctx);
+  const external = s => {
+    const m = ctx.chat?.[s.index];
+    return m ? m.is_system && m.extra?.storyJournalHidden !== true : s.hidden && !s.owned;
+  };
+  const allowed = row => !row || (floorScope(row).scopeKind === "public" || visibleFloor(row, activeSpeaker));
+  const accepts = turn => !failClosed && allowed(turn) && turn.sources.every(s => {
+    const message = ctx.chat?.[s.index];
+    return !external(s) && allowed(s) && allowed(message) && allowed(message?.extra) &&
+      (!Array.isArray(ctx.chat) || (message && String(message.mes ?? "") === s.raw));
+  });
+  return { external, accepts, activeSpeaker };
+}
+
+export function previewBackfill(j, options = {}, accepts = () => true) {
+  const branch = activeBranchId(j.db);
+  const local = (j.db.tasks ?? []).filter(t => !t.imported && (!t.owner || t.owner === j.owner) &&
+    (t.branchId ?? DEFAULT_BRANCH_ID) === branch);
+  const access = backfillAccess(j);
+  const turns = summaryTurns(j.db, j.src).filter(t => accepts(t) && access.accepts(t) &&
+    !isTurnArchived(j.db, t, branch) && !isTurnTombstoned(j.db, t, branch));
+  return planBackfillWaves(turns, {
+    ...options, order: options.backfillOrder ?? options.order, activeSpeaker: access.activeSpeaker,
+    externalHiddenIds: j.src.filter(access.external).map(s => s.index),
+    skippedRanges: (j.db.skippedRanges ?? []).filter(r => !r.branchId || r.branchId === branch),
+    quarantinedDrafts: local.flatMap(t => t.quarantinedDrafts ?? []),
+    uncertainBatches: local.flatMap(t => t.uncertainBatches ?? []),
+  });
+}
+
+function scheduleBackfill(j, task, accepts) {
+  const { waves } = previewBackfill(j, task.backfill, accepts);
+  const held = new Set([...(task.quarantinedDrafts ?? []), ...(task.uncertainBatches ?? [])]
+    .flatMap(item => item.keys));
+  // Keep isolated targets addressable for explicit review, never auto-dispatch them.
+  task.targets = task.targets.filter(t => isTargetDone(task, t) || held.has(t.compositeKey));
+  task.batches = task.batches.filter(b => b.status === "done" && !b.targetKeys.some(k => held.has(k)));
+  task.batches.forEach((batch, index) => { batch.batchIndex = index; });
+  for (const target of task.targets.filter(t => held.has(t.compositeKey))) {
+    task.batches.push({ batchIndex: task.batches.length, targetKeys: [target.compositeKey],
+      startIndex: target.startIndex, endIndex: target.endIndex, status: "paused" });
+  }
+  for (const { turns, turnIds } of waves) {
+    const targets = turns.map(turn => buildTargetRecord(turn, task.branchId));
+    task.targets.push(...targets);
+    task.batches.push({ batchIndex: task.batches.length, turnIds,
+      startIndex: turnIds[0], endIndex: targets.at(-1).endIndex,
+      targetKeys: targets.map(t => t.compositeKey), status: "pending",
+      doneCount: 0, failedCount: 0, error: "" });
+  }
+}
+
 export async function runSummaryTask(j, options = {}) {
   j.assertEnabled?.();
   j.assertWritable?.();
@@ -890,11 +971,12 @@ async function runSummaryTaskInner(
     exportSnapshotId = null,
     includeExternalHidden = undefined,
     externalHiddenFingerprint = undefined,
+    ...scheduling
   } = {},
   executionToken,
 ) {
   j.assertEnabled?.();
-  if (!resumeId && externalHiddenFingerprint !== undefined) {
+  if (externalHiddenFingerprint !== undefined) {
     const preRanges = Array.isArray(ranges) && ranges.length ? ranges : [{ start, end }];
     verifyExternalScope(j, preRanges, externalHiddenFingerprint);
   }
@@ -912,9 +994,12 @@ async function runSummaryTaskInner(
   if (resolvedTrigger === "auto" && j.db.tasks.some(t => !t.imported && t.owner === owner &&
       t.branchId === branchId && !canAutoDispatch(t))) return { status: "blocked" };
   const retryItem = resumeId && retrySelections.get(j);
+  const backfill = usesBackfill(scheduling) && !regenerate && !targetSnapshot && resolvedTrigger === "manual";
+  if (backfill) includeExternalHidden = false;
   const reselected = !resumeId && resolvedTrigger === "manual" &&
     (ranges?.length || start !== 0 || end !== j.src.length - 1 || regenerate);
   const eligible = t => (!retryItem || retryItem.keys.includes(t.compositeKey)) &&
+    (!task?.backfill || retryItem || !isolated.some(item => item.keys.includes(t.compositeKey))) &&
     (reselected || !isSkippedTarget(j.db, branchId, t));
   const resolvedPromptKind = promptKind ?? "floor";
   const modeLabel = resolvedTrigger === "auto" ? "摘要" : "总结";
@@ -934,10 +1019,20 @@ async function runSummaryTaskInner(
       throw Error("旧任务没有完整执行快照，请重新选择范围");
     isolated = [...(task.uncertainBatches ?? []), ...(task.quarantinedDrafts ?? [])];
     if (retryItem && !isolated.includes(retryItem)) throw Error("任务已变化");
-    if (!retryItem && task.uncertainBatches?.length) throw Error("请先确认在途请求");
-    if (!task.targets.some(t => eligible(t) && !isTargetDone(task, t))) return { status: "done" };
+    if (!retryItem && task.backfill) {
+      verifyExternalScope(j, ranges?.length ? ranges : [{ start, end }], externalHiddenFingerprint);
+      for (const key of ["backfillOrder", "tailOrder", "recentPriorityCount", "maxCallsPerRun"]) {
+        if (scheduling[key] !== undefined) task.backfill[key] = scheduling[key];
+      }
+      const ids = new Set(task.targets.map(t => t.id));
+      scheduleBackfill(j, task, t => task.backfill.fullScope || ids.has(t.id));
+    } else {
+      if (!retryItem && task.uncertainBatches?.length) throw Error("请先确认在途请求");
+      if (!task.targets.some(t => eligible(t) && !isTargetDone(task, t))) return { status: "done" };
+    }
     task.requeueFloorIds = [];
-    task.failed = (task.failed ?? []).filter(f => retryItem && !retryItem.keys.includes(f.compositeKey));
+    task.failed = (task.failed ?? []).filter(f => retryItem ? !retryItem.keys.includes(f.compositeKey) :
+      task.backfill && isolated.some(item => item.keys.includes(f.compositeKey)));
     task.paused = false;
     for (const b of task.batches ?? []) {
       if (b.status !== "done") {
@@ -971,7 +1066,7 @@ async function runSummaryTaskInner(
 
     let excludedExternalFloors = [];
     let includedExternalFloors = [];
-    if (includeExternalHidden === false || includeExternalHidden === true) {
+    if (!backfill && (includeExternalHidden === false || includeExternalHidden === true)) {
       const ctx = j.context?.() ?? {};
       const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
       const scopeStart = Math.min(...resolvedRanges.map((r) => r.start));
@@ -992,12 +1087,12 @@ async function runSummaryTaskInner(
       excludedExternalFloors,
       includedExternalFloors,
     );
-    const allTurns = summaryTurns(j.db, planningSrc);
+    const allTurns = backfill ? [] : summaryTurns(j.db, planningSrc);
     const seenKeys = new Set();
     const allTargets = [];
     const plannedBatches = [];
 
-    for (const range of resolvedRanges) {
+    for (const range of backfill ? [] : resolvedRanges) {
       const inRangeTurns = allTurns.filter(
         (turn) => turn.endIndex >= range.start && turn.startIndex <= range.end,
       );
@@ -1050,7 +1145,7 @@ async function runSummaryTaskInner(
       }
     }
 
-    if (!allTargets.length) {
+    if (!backfill && !allTargets.length) {
       throw Error(
         regenerate
           ? "选定范围没有可重新摘的已有摘要"
@@ -1089,6 +1184,14 @@ async function runSummaryTaskInner(
           }
         : {}),
     };
+    if (backfill) {
+      const { backfillOrder, tailOrder, recentPriorityCount, maxCallsPerRun } = scheduling;
+      task.backfill = { backfillOrder, tailOrder, recentPriorityCount, maxCallsPerRun,
+        batchSize: single ? 1 : batchSize ?? 6,
+        fullScope: !ranges?.length && start === 0 && end === j.src.length - 1 };
+      scheduleBackfill(j, task, t => resolvedRanges.some(r => t.startIndex >= r.start && t.endIndex <= r.end));
+      if (!task.targets.length) return { status: "done" };
+    }
     j.db.tasks.push(task);
     if (exportSnapshotId) {
       const snapshot = j.db.exportSnapshots?.find((s) => s.id === exportSnapshotId);
@@ -1096,6 +1199,10 @@ async function runSummaryTaskInner(
     }
   }
 
+  const cap = scheduling.maxCallsPerRun ?? task.backfill?.maxCallsPerRun;
+  let budget = task.backfill && cap != null
+    ? { callsRemaining: Number.isSafeInteger(cap) && cap > 0 ? cap : 0 } : null;
+  if (task.backfill) delete task.pausedReason;
   const runToken = executionToken;
   const assert = () => {
     j.assert();
@@ -1219,7 +1326,8 @@ async function runSummaryTaskInner(
         .filter((t) => t && eligible(t) && !isTargetDone(task, t));
 
       if (!batchTargets.length) {
-        batch.status = retryItem ? "pending" : "done";
+        batch.status = retryItem || (task.backfill && batch.targetKeys.some(key =>
+          isolated.some(item => item.keys.includes(key)))) ? "pending" : "done";
         continue;
       }
 
@@ -1227,9 +1335,15 @@ async function runSummaryTaskInner(
       let batchHadError = false;
 
       while (pendingInBatch.length && !j.stopped && j.runToken === runToken) {
+        if (budget?.callsRemaining === 0) {
+          task.pausedReason = "budget_cap";
+          j.paused = true;
+          break;
+        }
         assert();
         await j.refresh();
         assert();
+        const liveTurns = task.backfill && new Map(summaryTurns(j.db, j.src).map(t => [t.compositeKey, t]));
         let group = [];
         let input = "";
         const maxPerCall = task.single
@@ -1245,14 +1359,14 @@ async function runSummaryTaskInner(
             batchHadError = true;
             continue;
           }
-          const taskSrc = buildTaskSrc(
+          const taskSrc = !liveTurns && buildTaskSrc(
             j,
             task.includeExternalHidden,
             task.excludedExternalFloors,
             task.includedExternalFloors,
           );
-          const turn = resolveTurnForTarget(j.db, taskSrc, target);
-          if (!turn) {
+          const turn = liveTurns ? liveTurns.get(target.compositeKey) : resolveTurnForTarget(j.db, taskSrc, target);
+          if (!turn || (task.backfill && !backfillAccess(j).accepts(turn))) {
             fail(target, "正文已变化或来源已删除；重新选择范围后处理新版本");
             batchHadError = true;
             pendingInBatch.shift();
@@ -1365,7 +1479,13 @@ async function runSummaryTaskInner(
             pendingInBatch.unshift(...group.map(x => x.target));
             continue;
           }
+          if (task.backfill && !group.every(backfillAccess(j).accepts)) {
+            j.paused = true;
+            task.pausedReason = "scope_drift";
+            break;
+          }
           const previousResponse = j.lastResponse;
+          if (budget) budget = advanceBackfillBudget(budget);
           dispatched = true;
           const response = j.raceCancel
             ? await j.raceCancel(j.request(input, s, systemPrompt))
@@ -1444,12 +1564,13 @@ async function runSummaryTaskInner(
             task.includedExternalFloors,
           );
 
+          const postTurns = task.backfill && new Map(summaryTurns(j.db, postTaskSrc).map(t => [t.compositeKey, t]));
           for (const output of result.good) {
             const original = group.find((x) => x.primary.id === output.id);
-            const currentTurn = original
-              ? resolveTurnForTarget(j.db, postTaskSrc, original.target)
-              : null;
-            if (!currentTurn) {
+            const currentTurn = original && (postTurns
+              ? postTurns.get(original.target.compositeKey)
+              : resolveTurnForTarget(j.db, postTaskSrc, original.target));
+            if (!currentTurn || (task.backfill && !backfillAccess(j).accepts(currentTurn))) {
               if (original) {
                 fail(original.target, "返回前正文发生变化，未提交", lastRaw);
                 batchHadError = true;
@@ -1631,7 +1752,10 @@ async function runSummaryTaskInner(
       }).length;
       batch.doneCount = batchDone;
       batch.failedCount = batch.targetKeys.length - batchDone;
-      if (batchDone === batch.targetKeys.length) {
+      if (task.pausedReason) {
+        batch.status = "paused";
+        batch.failedCount = batch.targetKeys.filter(k => task.failed.some(f => f.compositeKey === k)).length;
+      } else if (batchDone === batch.targetKeys.length) {
         batch.status = "done";
       } else if (j.stopped) {
         batch.status = "paused";
@@ -1770,7 +1894,8 @@ async function runSummaryTaskInner(
     }
     assert();
     clearPendingTaskSaves(j, task.id);
-    if (task.status === "done" && !task.targets.some(t => isSkippedTarget(j.db, branchId, t))) await j.hide();
+    if (task.status === "done" && (!task.backfill || createdRecordIds.size) &&
+        !task.targets.some(t => isSkippedTarget(j.db, branchId, t))) await j.hide();
     assert();
     await j.inject();
 
@@ -1808,7 +1933,7 @@ async function runSummaryTaskInner(
               ? `已取消/停止${modeLabel}：本次已完成 ${task.done.length}/${task.targets.length} 回合，任务锁已释放。`
               : `${modeLabel}结束：成功 ${task.done.length} 回合，失败 ${task.failed.length} 回合（${failSummary || "请查看处理详情"}），可直接从失败批次断点续跑。`,
     });
-    return {status:task.status,requestError};
+    return {status:task.status,requestError, ...(task.pausedReason ? { pausedReason: task.pausedReason } : {})};
   } catch (e) {
     if (epoch === j.epoch && owner === j.owner && j.runToken === runToken) {
       if (isCancelError(e, j, runToken)) {

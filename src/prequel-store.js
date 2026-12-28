@@ -1,5 +1,6 @@
 import { stableStringify } from "./prequel-bundle.js";
 import { digest } from "./crypto.js";
+import { planPrequelRecovery } from "./prequel-recovery.js";
 
 export function createPrequelStore(options = {}) {
   const { maxBundleBytes = 256 * 1024 } = options;
@@ -7,6 +8,7 @@ export function createPrequelStore(options = {}) {
   try { factory = options.idbFactory === undefined ? globalThis.indexedDB : options.idbFactory; }
   catch { factory = null; }
   const memory = new Map();
+  const read = id => run("readonly", s => s.get(id), () => memory.get(id));
   async function run(mode, operation, fallback) {
     if (!factory) return fallback();
     try {
@@ -44,8 +46,12 @@ export function createPrequelStore(options = {}) {
       return true;
     },
     async get(id) {
-      const b = await run("readonly", s => s.get(id), () => memory.get(id));
+      const b = await read(id);
       return await valid(b) ? structuredClone(b) : null;
+    },
+    async recover(ref, lookup = options.backupLookup ?? options.worldbookLoader) {
+      return planPrequelRecovery({ ref, idbBundle: read(ref.sourceKey),
+        worldbookEntries: lookup, maxBundleBytes });
     },
     async list() {
       const all = await run("readonly", s => s.getAll(), () => [...memory.values()]);

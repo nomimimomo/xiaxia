@@ -1,4 +1,5 @@
-import { adoptReviewedBatch, isolationFloors, patchQuarantinedFloor, retryQuarantinedBatch, skipQuarantinedBatch } from "./tasks.js";
+import { adoptReviewedBatch, isolationFloors, patchQuarantinedFloor, retryQuarantinedBatch, skipQuarantinedBatch, previewBackfill } from "./tasks.js";
+import { estimateBackfillCost } from "./backfill-planner.js";
 import { activeBranchId, DEFAULT_BRANCH_ID, pendingTurns } from "./model.js";
 import { isSkippedTarget } from "./batch-resilience.js";
 import { formatDateLabel } from "./time.js";
@@ -138,13 +139,13 @@ export function taskView(ui, parent) {
     }
     clearNode(confirmHost);
   };
-  const renderConfirm = (audit) => {
+  const renderConfirm = (audit, backfill) => {
     clearNode(confirmHost);
     if (!audit?.externalHiddenIds?.length) {
       clearAudit();
       return;
     }
-    ui._extHiddenAudit = { owner: j.owner, epoch, branch, audit };
+    ui._extHiddenAudit = { owner: j.owner, epoch, branch, audit, backfill };
     const extCount = audit.externalHiddenIds.length;
     const skipCount = Number.isInteger(audit.skipCount)
       ? audit.skipCount
@@ -161,6 +162,7 @@ export function taskView(ui, parent) {
       try {
         clearAudit();
         await Organize.organize(j, 0, j.src.length - 1, false, {
+          ...backfill,
           includeExternalHidden,
           externalHiddenFingerprint: audit.fingerprint,
         });
@@ -168,16 +170,16 @@ export function taskView(ui, parent) {
         if (err?.code === "SCOPE_DRIFT" && typeof Organize.auditOrganizeRange === "function") {
           const fresh = await Organize.auditOrganizeRange(j, 0, j.src.length - 1);
           if (current() && fresh?.externalHiddenIds?.length) {
-            renderConfirm(fresh);
+            renderConfirm(fresh, backfill);
             return;
           }
         }
         throw err;
       }
     };
-    const skipBtn = action(row, `跳过外部隐藏（整理 ${skipCount} 条）`, () => runWithChoice(false));
+    const skipBtn = action(row, backfill ? "跳过外部隐藏并补整理" : `跳过外部隐藏（整理 ${skipCount} 条）`, () => runWithChoice(false));
     skipBtn.className = "sj-btn-accent";
-    action(row, `包含外部隐藏（整理 ${allCount} 条）`, () => runWithChoice(true));
+    if (!backfill) action(row, `包含外部隐藏（整理 ${allCount} 条）`, () => runWithChoice(true));
     bar.append(row);
     confirmHost.append(bar);
     skipBtn.focus?.();
@@ -205,14 +207,44 @@ export function taskView(ui, parent) {
       `已恢复 ${count} 层，当前聊天的自动隐藏已关闭。`, "今日说法");
   }).className = "sj-task-restore";
   actions.append(pair);
-  parent.append(actions, E("small", `待整理 ${pending} 回合`, "sj-help"), confirmHost);
+  parent.append(actions);
+  const plan = previewBackfill(j);
+  if (plan.totalPendingTurns) {
+    const bar = E("div", undefined, "sj-inline-row sj-backfill-bar");
+    const cost = estimateBackfillCost(plan.waves);
+    const tok = n => n < 1000 ? n : Math.ceil(n / 1000) + "k";
+    bar.append(E("span", `待整理 ${cost.turns} · ${cost.waves} 波 · ~${tok(cost.minTokens)}–${tok(cost.maxTokens)} tok` +
+      (plan.externalHiddenCount ? ` · 外部隐藏 ${plan.externalHiddenCount}` : "")));
+    let recent = true, cap = 5;
+    const order = action(bar, "近期优先", () => {
+      clearAudit();
+      recent = !recent;
+      order.textContent = recent ? "近期优先" : "顺序";
+    });
+    const budget = action(bar, "5 次", () => {
+      clearAudit();
+      cap = cap === 20 ? 5 : cap * 2;
+      budget.textContent = cap + " 次";
+    });
+    action(bar, "补整理", async () => {
+      const options = { backfillOrder: recent ? "recent_first" : "chronological", maxCallsPerRun: cap,
+        resumeBackfill: true };
+      const audit = Organize.auditOrganizeRange(j, 0, j.src.length - 1);
+      if (audit.externalHiddenIds.length) return renderConfirm(audit, options);
+      clearAudit();
+      return Organize.organize(j, 0, j.src.length - 1, false,
+        { ...options, externalHiddenFingerprint: audit.fingerprint });
+    });
+    parent.append(bar);
+  }
+  parent.append(confirmHost);
   if (
     ui._extHiddenAudit?.owner === j.owner &&
     ui._extHiddenAudit?.epoch === epoch &&
     ui._extHiddenAudit?.branch === branch &&
     ui._extHiddenAudit?.audit?.externalHiddenIds?.length
   ) {
-    renderConfirm(ui._extHiddenAudit.audit);
+    renderConfirm(ui._extHiddenAudit.audit, ui._extHiddenAudit.backfill);
   }
 
   const gaps = currentGaps(j);

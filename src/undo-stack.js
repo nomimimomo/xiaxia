@@ -1,6 +1,18 @@
 export const MAX_UNDO_STEPS = 5;
 export const MAX_UNDO_PATCH_BYTES = 64 * 1024; // 单步补丁硬上限 64KB
 
+export function revertAliasMerge(entityRegistry, patch) {
+  const next = structuredClone(entityRegistry);
+  const items = Array.isArray(next) ? next : next.items;
+  const before = new Map(structuredClone(patch.previousItems).map(e => [e.id, e]));
+  for (const [i, item] of items.entries()) {
+    if (before.has(item.id)) items[i] = before.get(item.id);
+  }
+  if (patch.hadMap) next.aliasMap = structuredClone(patch.previousMap);
+  else delete next.aliasMap;
+  return next;
+}
+
 function estimateBytes(patch) {
   try {
     return JSON.stringify(patch ?? {}).length * 2;
@@ -72,7 +84,13 @@ export class BoundedUndoStack {
     const { kind, patch = {} } = top;
     const { list, key } = findCollectionAndKey(next);
 
-    if (kind === "promise_resolve" && list) {
+    if (kind === "alias_merge") {
+      const registry = next.entityRegistry;
+      const items = Array.isArray(registry) ? registry : registry?.items;
+      if (!Array.isArray(items) || !patch.previousItems?.every(e => items.some(i => i.id === e.id)))
+        return { ok: false, reason: "VERSION_DRIFT" };
+      next.entityRegistry = revertAliasMerge(registry, patch);
+    } else if (kind === "promise_resolve" && list) {
       const target = list.find((s) => s.id === patch.entryId);
       if (target) {
         if ("prevFactKind" in patch) target.factKind = patch.prevFactKind;

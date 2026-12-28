@@ -4,6 +4,7 @@ import { chooseLayers, defaults, KEY, activeBranchId } from "./model.js";
 import { estimateTokensConservative } from "./entity-registry.js";
 import { canSpeakerKnowWithSources } from "./epistemic.js";
 import { recallNaturalMemories } from "./recall.js";
+import { journalPresence } from "./group-presence.js";
 
 
 function fnvMixStr(h, value) {
@@ -103,9 +104,7 @@ function digestCollection(h, list) {
 export function planScope(j) {
   const c = j.context?.();
   const s = j.db?.settings;
-  const activeSpeaker = s?.activeSpeaker ?? c?.name2 ?? null;
-  // Group IDs can be numeric zero. Keep the cache scope and all selection paths aligned.
-  const isGroupChat = [c?.groupId, s?.groupId].some(id => id === 0 || Boolean(id));
+  const { activeSpeaker, isGroupChat, groupId } = journalPresence(j, c);
   return {
     owner: j.owner,
     epoch: j.epoch,
@@ -115,6 +114,7 @@ export function planScope(j) {
     revision: j.db.revision,
     activeSpeaker,
     isGroupChat,
+    groupId,
   };
 }
 
@@ -185,16 +185,19 @@ export async function contextPlan(j, available = null) {
   const scope = planScope(j);
   const status = {scope,registered:false,sent:null,selected:false,segments:[],
     coveredSourceIds:[],uncoveredSourceIds:[],reasons:[]};
-  if (j.isPluginDisabled?.()) {
+  const denied = scope.isGroupChat && !scope.activeSpeaker;
+  if (j.isPluginDisabled?.() || denied) {
+    if (denied) await prequelWarmup.warmup(j);
+    const reason = denied ? "群聊说话人不可用" : "插件已停用";
     const all = [];
     for (let i = 0; i < j.src.length; i++) {
       const x = j.src[i];
       if (!x.isTrueSystem) all.push(x.id);
     }
     return {
-      ...status,uncoveredSourceIds:all,reasons:["插件已停用"],
+      ...status,uncoveredSourceIds:all,reasons:[reason],
       text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], capacity: null,
-      emptyReason: s.inject ? "插件已停用" : "注入关闭", ...placement,
+      emptyReason: s.inject ? reason : "注入关闭", ...placement,
     };
   }
   const c = j.context(), max = Number(c.maxContext);

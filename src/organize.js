@@ -1,6 +1,6 @@
 import * as M from "./model.js";
 import { archiveInput, archiveRangeInput } from "./archive.js";
-import { singleTurn } from "./tasks.js";
+import { singleTurn, runSummaryTask, usesBackfill } from "./tasks.js";
 import { auditHiddenRange, verifyScopeFingerprint } from "./external-hidden.js";
 
 export function auditOrganizeRange(j, start, end) {
@@ -76,6 +76,7 @@ export async function organize(
   // straight to the atomic API, before any whole-chat refresh or batch planning.
   if (
     options.single === true &&
+    !usesBackfill(options) &&
     options.extractOnly !== true &&
     options.includeExternalHidden === undefined &&
     options.externalHiddenFingerprint === undefined
@@ -122,6 +123,24 @@ export async function organize(
       return j.extractRange(start, end);
     }
     return extractRedo(j, start, end, hasRanges ? options.ranges : null);
+  }
+
+  // Journal.batch forwards only legacy fields. Keep its pending-save guard here too.
+  if (!redo && usesBackfill(options)) {
+    if (j.pendingBatch?.start === start && j.pendingBatch.end === end) return j.retryBatchSave();
+    const { backfillOrder, tailOrder, recentPriorityCount, maxCallsPerRun } = options;
+    const resume = options.resumeBackfill && !hasRanges && start === 0 && end === j.src.length - 1
+      ? j.db.tasks.findLast(t => !t.imported && t.owner === j.owner && t.branchId === M.activeBranchId(j.db) &&
+          t.backfill?.fullScope && t.pausedReason === "budget_cap" && t.status === "paused" &&
+          !t.single && t.backfill.batchSize === (options.batchSize ?? 6))
+      : null;
+    return runSummaryTask(j, {
+      resumeId: resume?.id,
+      start, end, ranges: hasRanges ? options.ranges : null, single: options.single === true,
+      batchSize: options.batchSize ?? 6, promptKind: options.promptKind ?? "manual",
+      backfill: true, backfillOrder, tailOrder, recentPriorityCount, maxCallsPerRun,
+      includeExternalHidden: false, externalHiddenFingerprint: options.externalHiddenFingerprint,
+    });
   }
 
   // v1.3: All manual range/batch organize & redo operations go through the unified "总结" pipeline

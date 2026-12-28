@@ -104,6 +104,23 @@ function unchanged(j, entry, messages) {
 
 const verifying = new WeakMap();
 
+function annotations(floor, body) {
+  return [...(floor.querySelectorAll?.("[data-sj-annotation]") ?? [])]
+    .filter(n => !body.contains?.(n) && (!n.closest || n.closest(".mes") === floor));
+}
+
+export function reconcileAnnotationAction(floorEl, expectedText, expectedEntryId) {
+  const body = floorEl?.querySelector(".mes_text");
+  if (!body) return "noop";
+  const notes = annotations(floorEl, body);
+  if (!notes.length) return "insert";
+  if (notes.length > 1 || ("nextSibling" in body && body.nextSibling !== notes[0]))
+    return "repair_dedupe";
+  const node = notes[0];
+  return node.dataset.sjEntryId === expectedEntryId && node.textContent === expectedText
+    ? "noop" : "update";
+}
+
 export async function mountAnnotations(j, chat = globalThis.document?.querySelector("#chat")) {
   const current = mounts.get(j);
   if (current?.chat === chat && current.valid()) return current.refresh();
@@ -112,13 +129,18 @@ export async function mountAnnotations(j, chat = globalThis.document?.querySelec
   const {db, epoch, owner} = j;
   const branch = activeBranchId(db), book = db.bookId;
   const nodes = new Map(), byFloor = new Map(), affected = new Map(), dirty = new Set();
+  let ownWrites = new WeakSet();
   let frame, running, again = false, messages, length;
   const valid = () => mounts.get(j) === controller && db === j.db && epoch === j.epoch &&
     owner === j.owner && owner === db.owner && book === db.bookId &&
     (!j.identity || j.identity() === owner) && branch === activeBranchId(db) && !j.isPluginDisabled?.();
 
   function remove(id) {
-    nodes.get(id)?.remove();
+    const node = nodes.get(id);
+    if (node) {
+      ownWrites.add(node);
+      node.remove();
+    }
     nodes.delete(id);
   }
   function clear() {
@@ -134,6 +156,14 @@ export async function mountAnnotations(j, chat = globalThis.document?.querySelec
     if (!entries) return;
     const floor = chat.querySelector('.mes[mesid="' + index + '"]');
     const body = floor?.querySelector(".mes_text");
+    let anchor = body;
+    if (body && body.closest(".mes") === floor && entries.length > 1) {
+      const keep = new Set(entries.map(e => nodes.get(e.row.id)));
+      for (const note of annotations(floor, body)) if (!keep.has(note)) {
+        ownWrites.add(note);
+        note.remove();
+      }
+    }
     for (const entry of entries) {
       const {row:a} = entry;
       if (!body || body.closest(".mes") !== floor) {
@@ -143,8 +173,17 @@ export async function mountAnnotations(j, chat = globalThis.document?.querySelec
       let node = nodes.get(a.id);
       const canJump = typeof j.onAnnotationJump === "function";
       const expectedText = canJump ? "定位摘要 " + a.text : a.text;
+      if (entries.length === 1) {
+        const action = reconcileAnnotationAction(floor, expectedText, a.recordId);
+        if (action === "noop" && node && body.nextSibling === node && node.dataset.sjText === expectedText &&
+            node.dataset.sjFloor === String(index)) continue;
+        if (action !== "insert") for (const copy of annotations(floor, body)) if (copy !== node) {
+          ownWrites.add(copy);
+          copy.remove();
+        }
+      }
       if (node && (node.dataset.sjEntryId !== a.recordId || node.dataset.sjFloor !== String(a.index) ||
-          node.dataset.sjText !== expectedText)) {
+          node.dataset.sjText !== expectedText || ("textContent" in node && node.textContent !== expectedText))) {
         remove(a.id);
         node = undefined;
       }
@@ -168,8 +207,11 @@ export async function mountAnnotations(j, chat = globalThis.document?.querySelec
         } else node.textContent = a.text;
         nodes.set(a.id, node);
       }
-      if (node.parentNode !== body.parentNode || ("nextSibling" in body && body.nextSibling !== node && entries.length === 1))
-        body.after(node);
+      if (node.parentNode !== anchor.parentNode || ("nextSibling" in anchor && anchor.nextSibling !== node)) {
+        ownWrites.add(node);
+        anchor.after(node);
+      }
+      anchor = node;
     }
   }
 
@@ -262,15 +304,60 @@ export async function mountAnnotations(j, chat = globalThis.document?.querySelec
 
   const observer = globalThis.MutationObserver && new MutationObserver(changes => {
     if (!valid()) return dispose();
+    const written = ownWrites;
+    ownWrites = new WeakSet();
     let unknown = false;
     function collect(floor) {
       const id = floor?.getAttribute?.("mesid");
       if (/^\d+$/.test(id)) dirty.add(Number(id));
       else unknown = true;
     }
+    function isIntactOwnAdded(node, target) {
+      return node?.dataset?.sjAnnotation != null &&
+        nodes.get(node.dataset.sjAnnotation) === node &&
+        node.parentNode != null &&
+        (written.has(node) || !target?.closest?.(".mes") || node.parentNode === target);
+    }
+    function isOwnRemoved(node) {
+      return written.has(node);
+    }
     for (const change of changes) {
-      for (const node of [...change.addedNodes, ...change.removedNodes]) {
-        if (node.dataset?.sjAnnotation != null) continue;
+      const target = change.target;
+      if (target?.dataset?.sjAnnotation != null ||
+          target?.closest?.("[data-sj-annotation]")?.dataset?.sjAnnotation != null) continue;
+      const added = [...change.addedNodes];
+      const removed = [...change.removedNodes];
+      if ((added.length || removed.length) &&
+          added.every(n => isIntactOwnAdded(n, target)) &&
+          removed.every(isOwnRemoved)) continue;
+      const floor = target?.closest?.(".mes");
+      if (floor && (target.closest(".mes_text") || target.querySelector?.(".mes_text")?.parentNode === target))
+        collect(floor);
+      for (const node of removed) {
+        if (node.dataset?.sjAnnotation != null) {
+          if (!written.has(node) && nodes.get(node.dataset.sjAnnotation) === node) {
+            const index = Number(node.dataset.sjFloor);
+            if (byFloor.has(index)) dirty.add(index);
+            if (floor) collect(floor);
+          }
+          continue;
+        }
+        if (node.matches?.(".mes")) collect(node);
+        else if (node.matches?.(".mes_text")) collect(node.closest?.(".mes") ?? change.target?.closest?.(".mes"));
+        else {
+          for (const floor of node.querySelectorAll?.(".mes") ?? []) collect(floor);
+          if (node.querySelector?.(".mes_text") && change.target?.closest?.(".mes"))
+            collect(change.target.closest(".mes"));
+        }
+      }
+      for (const node of added) {
+        if (node.dataset?.sjAnnotation != null) {
+          if (isIntactOwnAdded(node, target)) continue;
+          const index = Number(node.dataset.sjFloor);
+          if (byFloor.has(index)) dirty.add(index);
+          if (floor) collect(floor);
+          continue;
+        }
         if (node.matches?.(".mes")) collect(node);
         else if (node.matches?.(".mes_text")) collect(node.closest?.(".mes") ?? change.target?.closest?.(".mes"));
         else {

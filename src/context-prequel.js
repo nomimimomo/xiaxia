@@ -2,6 +2,8 @@ import { freezePrequelRecord, mergeWithPrequelBudget, validatePrequelRefs, claim
 import { prequelStore } from "./prequel-store.js";
 import { scopedAccessAllowed } from "./prequel-bundle.js";
 import { cleanPlaceholder } from "./epistemic.js";
+import { journalPresence } from "./group-presence.js";
+import { planPrequelRecovery } from "./prequel-recovery.js";
 
 export function escapeTagBoundary(text, tagName = "prequel_memories") {
   const safe = tagName.replace(/[^a-z0-9_-]/gi, "");
@@ -15,9 +17,8 @@ const validSpeaker = (v) => {
 
 function scope(j) {
   const ctx = j.context?.(), settings = j.db?.settings;
-  const speaker = validSpeaker(settings?.activeSpeaker ?? ctx?.name2 ?? j.activeSpeaker);
-  const groupId = ctx?.groupId ?? settings?.groupId ?? j.groupId;
-  const group = j.isGroupChat || [ctx?.groupId, settings?.groupId, j.groupId].some(id => id === 0 || Boolean(id));
+  const { activeSpeaker, groupId, isGroupChat: group } = journalPresence(j, ctx);
+  const speaker = validSpeaker(activeSpeaker);
   const chat = JSON.stringify([ctx?.chatId ?? j.chatId, j.owner, j.epoch]);
   const key = JSON.stringify([chat, settings?.prequelRefs, speaker, group, String(groupId ?? "")]);
   return { key, chat, speaker, group };
@@ -33,9 +34,33 @@ function permitted(records, speaker, group) {
   return visiblePrequels(guarded, speaker, undefined, group);
 }
 
-export function createPrequelWarmupController(store = prequelStore) {
+export function createPrequelWarmupController(store = prequelStore, options = {}) {
   const states = new WeakMap(), inline = new WeakMap();
+  async function load(ref, lookup) {
+    if (store.recover) return store.recover(ref, lookup);
+    const read = Promise.resolve().then(() => store.get(ref.sourceKey));
+    if (lookup) return planPrequelRecovery({ ref, idbBundle: read, worldbookEntries: lookup });
+    // Legacy stores expose a verified get() only.
+    const bundle = await read;
+    if (bundle && bundle.contentHash === ref.contentHash) return { status: "idb_hit", bundle };
+    return { status: bundle ? "hash_mismatch" : "missing_unverified" };
+  }
+  // A stalled mobile provider must not hold delivery indefinitely.
+  async function boundedLoad(ref, lookup) {
+    let timer;
+    try {
+      return await Promise.race([load(ref, lookup), new Promise(resolve => {
+        timer = setTimeout(() => resolve({ status: "missing_unverified" }), options.timeoutMs ?? 1000);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   return {
+    recoveryStatus(j) {
+      const state = states.get(j);
+      return state?.key === scope(j).key ? state.status : undefined;
+    },
     warmup(j) {
       const { key, chat, speaker, group } = scope(j), old = states.get(j);
       if (old?.key === key) return old.promise;
@@ -49,14 +74,18 @@ export function createPrequelWarmupController(store = prequelStore) {
         return Promise.resolve(j.prequelRecords = view);
       }
       inline.delete(j);
-      const state = { key };
+      const state = { key, status: Object.freeze({}) };
       states.set(j, state);
       j.prequelRecords = Object.freeze([]);
       state.promise = (async () => {
-        if (!validatePrequelRefs(refs)) return [];
+        if (!validatePrequelRefs(refs) || (group && !speaker)) return [];
+        const status = Object.create(null);
+        const lookup = options.backupLookup ?? options.worldbookLoader ?? j.backupLookup ?? j.worldbookLoader;
         const groups = await Promise.all(refs.filter(r => r.enabled).map(async ref => {
+          status[ref.refId] = "missing_unverified";
           try {
-            const b = await store.get(ref.sourceKey);
+            const { status: code, bundle: b } = await boundedLoad(ref, lookup);
+            status[ref.refId] = code;
             if (!b || b.contentHash !== ref.contentHash) return [];
             return permitted([...b.payload.records, ...(b.payload.guards ?? [])], speaker, group)
               .map(r => freezePrequelRecord(r, ref));
@@ -67,6 +96,7 @@ export function createPrequelWarmupController(store = prequelStore) {
           states.delete(j);
           return [];
         }
+        state.status = Object.freeze(status);
         return j.prequelRecords = Object.freeze(groups.flat());
       })();
       return state.promise;

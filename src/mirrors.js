@@ -1,9 +1,10 @@
 import { createWorldEditorHostHooks } from "./st-worldbook-host.js";
 import { fetchServerWorldInfo } from "./cross-tab-world-sync.js";
 import { activeBranchId, fingerprint, clone, exportBook, KEY } from "./model.js";
-import { validateBook } from "./transfer.js";
+import { validateBook } from "./book-codec.js";
 import { setFloatingPromptDom, canonicalJson } from "./host-bridge.js";
 import { blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
+import { buildCompactHandoff } from "./handoff-format.js";
 import { canSpeakerKnow } from "./epistemic.js";
 import { planWorldInfoDelta, hashProjContent } from "./world-delta.js";
 export { planWorldInfoDelta, hashProjContent };
@@ -25,6 +26,8 @@ export function nativeScope(j) {
   const {bookId, settings} = db, branch = activeBranchId(db);
   const disabled = j.isPluginDisabled?.();
   const speaker = settings.activeSpeaker ?? c?.name2 ?? null;
+  const compact = settings.compactHandoff === true;
+  const group = c?.groupId, settingGroup = settings.groupId;
   const mode = settings.deliveryMode, inject = settings.inject, world = settings.worldName;
   const messages = (chat ?? []).map(m => [m, m.swipe_id, m.mes]);
   const noteInput = queryNoteInput();
@@ -71,6 +74,8 @@ export function nativeScope(j) {
         runToken === j.runToken && nativeGeneration === j.nativeGeneration &&
         disabled === j.isPluginDisabled?.() && mode === db.settings.deliveryMode &&
         speaker === (settings.activeSpeaker ?? now.name2 ?? null) &&
+        compact === (settings.compactHandoff === true) &&
+        group === now.groupId && settingGroup === settings.groupId &&
         inject === db.settings.inject && world === db.settings.worldName &&
         messages.length === (now.chat?.length ?? 0) &&
         messages.every(([m,id,text],i)=>now.chat[i] === m && id === m.swipe_id && text === m.mes);
@@ -321,7 +326,8 @@ async function writeNote(j, tx, projection, cleanup) {
   if (text && tx.disabled) throw Error("插件已停用");
   if (text.includes(begin) || text.includes(end)) throw Error("摘要包含作者注释区域标记");
   const region = text ? begin + "\n" + text + "\n" + end : "";
-  if (parts.region !== region) {
+  const compact = db.settings.compactHandoff === true;
+  if (parts.region !== region || (text && compact !== (tx.sources?.compactHandoff === true))) {
     const hash = text ? await tx.wait(fingerprint(region)) : undefined;
     tx.check();
     const old = {
@@ -336,6 +342,7 @@ async function writeNote(j, tx, projection, cleanup) {
       db.noteMirrorSources = tx.sources = {
         bookId:tx.bookId, owner:tx.owner, branch:tx.branch,
         records: db.records.filter(r=>r.valid).map(({id,revision,hash})=>({id,revision,hash})),
+        compactHandoff: compact,
         chosen: clone(projection?.chosen ?? []),
       };
     } else {
@@ -382,8 +389,8 @@ export function buildWorldProjectionItems(db, plan) {
   if (plan?.scope?.activeSpeaker && plan.scope.activeSpeaker !== speaker) return [];
   const records = new Map((db.records ?? []).map(r => [r.id, r]));
   const archives = new Set(db.archives ?? []);
-  const groupId = plan?.scope?.groupId ?? db.groupId;
-  const isGroup = !!(db.isGroup || db.failClosedOnMissingSpeaker || plan?.scope?.isGroupChat || plan?.scope?.isGroup || (groupId != null && groupId !== ""));
+  const groupId = plan?.scope?.groupId ?? db.groupId ?? db.settings?.groupId;
+  const isGroup = !!(db.isGroupChat || db.isGroup || db.failClosedOnMissingSpeaker || plan?.scope?.isGroupChat || plan?.scope?.isGroup || (groupId != null && groupId !== ""));
   const entries = new Map(records);
   for (const list of [db.archives, db.events, db.anniversaries])
     for (const entry of list ?? []) entries.set(entry.id, entry);
@@ -402,7 +409,15 @@ export function buildWorldProjectionItems(db, plan) {
     const body = String(seg.line ?? seg.text ?? seg.content ?? "").trim();
     if (!body) continue;
     const projKey = "item:" + Array.from(String(seg.id), c => c.codePointAt(0).toString(16)).join("-");
-    const content = [seg.date, body].filter(Boolean).join(" ");
+    // Preserve the authorized rendered line (including errata), never raw summary text.
+    const content = db.settings?.compactHandoff === true
+      ? buildCompactHandoff({
+          journal: [{ ...entry, summary: body, date: seg.date }],
+          isGroupChat: isGroup,
+          ...(speaker != null ? { activeSpeakerId: speaker } : {}),
+        })
+      : [seg.date, body].filter(Boolean).join(" ");
+    if (!content) continue;
     const item = { projKey, content, keys: [...(seg.keys ?? [])], constant: true, label: entry.period ?? "" };
     items.set(projKey, { ...item, tag: "[SJ:PROJ:" + projKey + "#" + hashProjContent(item) + "]" });
   }

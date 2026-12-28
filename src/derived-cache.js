@@ -64,3 +64,45 @@ export function getOrBuildDerived(db, src, build, key = "default") {
 export function invalidateDerivedCache(db) {
   return buckets.delete(db);
 }
+
+// Heuristic band for scheduling probes only. Host tokenizers are arbitrary.
+export function estimateFastTokenBounds(text) {
+  let ascii = 0, wide = 0, bytes = 0;
+  for (const ch of String(text ?? "")) {
+    const cp = ch.codePointAt(0);
+    if (cp < 128) ascii++;
+    else {
+      wide++;
+      bytes += cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    }
+  }
+  return { minTok: Math.ceil(ascii / 8 + wide / 4),
+    maxTok: ascii + bytes, estTok: Math.ceil(ascii / 4 + wide) };
+}
+
+export function lruValue(map, key, build, limit = 8) {
+  const value = map.has(key) ? map.get(key) : build();
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value);
+  return value;
+}
+
+// A sampled stamp cannot detect an in-place swipe in the middle of a chat.
+// Keep exact identity/version snapshots, without cloning any message bodies.
+export function sourceGuard(src) {
+  const refs = src.slice(), ids = src.map(s => s.id), hashes = src.map(s => s.hash);
+  const indices = src.map(s => s.index), raw = src.map(s => s.raw);
+  const flags = s => +!!s.ambiguous | (!!s.user << 1) | (!!s.isTrueSystem << 2) |
+    (!!s.manualSummary << 3) | (!!s.system << 4) | (!!s.is_user << 5);
+  const kinds = src.map(flags);
+  return () => {
+    if (refs.length !== src.length) return false;
+    for (let i = 0; i < src.length; i++) {
+      const s = src[i];
+      if (refs[i] !== s || ids[i] !== s.id || hashes[i] !== s.hash ||
+          indices[i] !== s.index || raw[i] !== s.raw || kinds[i] !== flags(s)) return false;
+    }
+    return true;
+  };
+}

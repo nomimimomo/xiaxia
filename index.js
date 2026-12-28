@@ -1,12 +1,8 @@
 import { assessHostHydration, bindHostCacheInvalidation, createChatSwitchGuard } from "./src/host-guards.js";
 import { bumpDerivedCacheEpoch } from "./src/derived-cache.js";
-import { summarizeCompleted } from "./src/automatic.js";
-import { filterWorldEntries } from "./src/native-delivery.js";
-import { guardNote, refreshAuthorsNote } from "./src/mirrors.js";
 import { hasActiveChat } from "./src/host-bridge.js";
-import { handoff } from "./src/handoff.js";
-import { Journal } from "./src/journal.js";
-import { JournalUI } from "./src/ui.js";
+
+import { createLazyLoader } from "./src/lazy-loader.js";
 import { APP_VERSION } from "./src/version.js";
 import { mountAnnotations, unmountAnnotations } from "./src/ui-annotations.js";
 import { activeBranchId, KEY } from "./src/model.js";
@@ -98,13 +94,78 @@ if (globalThis.SillyTavern && !globalThis[instance]) {
 }
 
 async function initialize() {
+  // Complete host wiring before subscribing. Native filtering remains synchronous.
+  const [{ Journal }, { handoff }, { guardNote, refreshAuthorsNote },
+    { filterWorldEntries }, { summarizeCompleted }] = await Promise.all([
+    import("./src/journal.js"), import("./src/handoff.js"), import("./src/mirrors.js"),
+    import("./src/native-delivery.js"), import("./src/automatic.js"),
+  ]);
   const getContext = () => SillyTavern.getContext();
   let switching = false;
   const journal = new Journal(() => {
     const ctx = getContext();
     return switching ? { ...ctx, readOnly: true } : ctx;
   });
-  const ui = new JournalUI(journal);
+  const loader = createLazyLoader({
+    importer: () => import("./src/ui.js"),
+    getChatEpoch: () => journal.epoch,
+  });
+  let ui, jump, updateUI, pendingOpenIntent, opening, menuItem;
+  const onJump = target => requestOpen(target);
+  function resetUI() {
+    pendingOpenIntent = opening = jump = updateUI = undefined;
+    journal.onAnnotationJump = disposed ? undefined : onJump;
+    journal.onUpdate = disposed ? undefined : syncHost;
+    if (ui) {
+      ui.syncHost = undefined;
+      ui.destroy();
+      ui = undefined;
+    }
+  }
+  function reportError(error) {
+    if (ui?.root.open) {
+      ui.error = error.message;
+      ui.render();
+    } else globalThis.toastr?.error?.(error.message, "今日说法");
+    console.error("[Story Journal]", error);
+  }
+  async function requestOpen(target) {
+    if (disposed || switching) return;
+    const intent = pendingOpenIntent = { epoch: journal.epoch, target };
+    try {
+      const result = await loader.load("ui");
+      if (pendingOpenIntent !== intent || intent.epoch !== journal.epoch || result.stale) return;
+      if (!result.ok) throw result.error;
+      if (!ui) {
+        ui = new result.mod.JournalUI(journal);
+        // JournalUI installs its own callbacks. Keep host sync and intent ordering in front.
+        jump = journal.onAnnotationJump;
+        updateUI = journal.onUpdate;
+        ui.syncHost = syncHost;
+        journal.onAnnotationJump = onJump;
+        journal.onUpdate = () => {
+          syncHost();
+          updateUI?.();
+        };
+      }
+      const current = ui;
+      if (intent.target) jump(intent.target);
+      else {
+        // A second event can arrive after import while open() still awaits refresh.
+        const flight = opening ??= current.run(() => current.open());
+        try { await flight; }
+        finally { if (opening === flight) opening = undefined; }
+      }
+    } catch (error) {
+      if (pendingOpenIntent === intent && intent.epoch === journal.epoch) {
+        loader.clear("ui");
+        if (!ui) resetUI();
+        reportError(error);
+      }
+    } finally {
+      if (pendingOpenIntent === intent) pendingOpenIntent = undefined;
+    }
+  }
   journal.refreshAuthorsNote = tx => refreshAuthorsNote(journal, [
     () => import(new URL("../../floating-prompt/index.js", import.meta.url).href),
     () => import(new URL("../../floating-prompt.js", import.meta.url).href),
@@ -141,7 +202,7 @@ async function initialize() {
   openBookBtn.className = "menu_button";
   openBookBtn.textContent = "打开今日说法";
   openBookBtn.title = "打开当前剧情存档的时间线手账";
-  openBookBtn.onclick = () => ui.run(() => ui.open());
+  openBookBtn.onclick = () => requestOpen();
   const versionTag = document.createElement("small");
   versionTag.className = "sj-drawer-version";
   versionTag.textContent = `v${APP_VERSION}`;
@@ -157,11 +218,15 @@ async function initialize() {
   const quickToggleText = document.createElement("span");
   quickToggleText.textContent = "启用今日说法（勾选即启用）";
   quickToggleLabel.append(quickEnabledInput, quickToggleText);
-  quickEnabledInput.onchange = () => {
-    ui.run(async () => {
+  quickEnabledInput.onchange = async () => {
+    const epoch = journal.epoch;
+    try {
       await journal.setPluginEnabled(quickEnabledInput.checked);
-      syncDrawerControls();
-    });
+    } catch (error) {
+      if (!disposed && epoch === journal.epoch) reportError(error);
+    } finally {
+      if (!disposed && epoch === journal.epoch) syncHost();
+    }
   };
 
   drawerPanel.append(drawerRow, quickToggleLabel);
@@ -177,7 +242,7 @@ async function initialize() {
   const extMenu = document.querySelector("#extensionsMenu");
   if (extMenu) {
     document.querySelector("#sj-ext-menu-item")?.remove();
-    const menuItem = document.createElement("div");
+    menuItem = document.createElement("div");
     menuItem.id = "sj-ext-menu-item";
     menuItem.className = "list-group-item flex-container flexGap5";
     const menuIcon = document.createElement("div");
@@ -185,7 +250,7 @@ async function initialize() {
     const menuText = document.createElement("span");
     menuText.textContent = "今日说法";
     menuItem.append(menuIcon, menuText);
-    menuItem.onclick = () => ui.run(() => ui.open());
+    menuItem.onclick = () => requestOpen();
     extMenu.append(menuItem);
   }
 
@@ -200,15 +265,11 @@ async function initialize() {
   removers.push(bindHostCacheInvalidation(ctx, (name) => {
     if (journal.db) bumpDerivedCacheEpoch(journal.db, name);
   }));
-  ui.syncHost = () => {
+  function syncHost() {
     syncDrawerControls();
     annotations.update();
-  };
-  const prevOnUpdate = journal.onUpdate;
-  journal.onUpdate = () => {
-    ui.syncHost();
-    prevOnUpdate?.();
-  };
+  }
+  resetUI();
   const listen = (name, fn) => {
     removers.push(subscribe(ctx, name, async (...args) => {
       const epoch = journal.epoch;
@@ -217,10 +278,8 @@ async function initialize() {
         await fn(...args);
       } catch (e) {
         if (disposed || e.nativeStale || (name === "CHAT_CHANGED" ? loadId !== change + 1 : epoch !== journal.epoch)) return;
-        if (e.nativeCleanup) ui.syncHost();
-        ui.error = e.message;
-        if (ui.root.open) ui.render();
-        console.error("[Story Journal]", e);
+        if (e.nativeCleanup) syncHost();
+        reportError(e);
       }
     }));
   };
@@ -254,12 +313,11 @@ async function initialize() {
 
         if (disposed || epoch !== journal.epoch) return;
         annotations.update();
-        ui.notifyDates();
-        if (ui.root.open) ui.render();
+        ui?.notifyDates();
+        if (ui?.root.open) ui.render();
       } catch (e) {
         if (disposed || epoch !== journal.epoch) return;
-        ui.error = e.message;
-        if (ui.root.open) ui.render();
+        reportError(e);
       }
     }, 300);
   };
@@ -273,14 +331,15 @@ async function initialize() {
       if (!assessHostHydration(live, ctx.chatId).ready || journal.identity(live) !== journal.owner ||
           live.chat !== ctx.chat || live.chatMetadata !== ctx.chatMetadata) return;
       switching = false;
-      ui.syncHost();
-      if (ui.root.open) ui.render();
+      syncHost();
+      if (ui?.root.open) ui.render();
     },
   });
   listen("CHAT_CHANGED", async chatId => {
     ++loadId;
     switching = true;
     ++journal.epoch;
+    resetUI();
     if (journal.db) bumpDerivedCacheEpoch(journal.db, "CHAT_CHANGED");
     journal.hasChat = false;
     journal.preview = null;
@@ -322,7 +381,7 @@ async function initialize() {
     // Only normal responses advance the sliding window; swipe/regenerate/continue rolls are isolated.
     normalGeneration = type === "normal" || type === undefined;
     completedIds.clear();
-    if (ui.root.open && ui.view === "tasks") ui.render();
+    if (ui?.root.open && ui.view === "tasks") ui.render();
   });
   listen("GENERATION_ENDED", async () => {
     if (journal._summarizing) return;
@@ -339,7 +398,7 @@ async function initialize() {
       if (disposed || epoch !== journal.epoch) return;
     }
     sync();
-    if (ui.root.open) ui.render();
+    if (ui?.root.open) ui.render();
   });
   listen("GENERATION_STOPPED", () => {
     if (journal._summarizing) return;
@@ -349,7 +408,7 @@ async function initialize() {
     journal.generationStartedAt = 0;
     if (journal.isPluginDisabled()) return;
     sync();
-    if (ui.root.open) ui.render();
+    if (ui?.root.open) ui.render();
   });
   listen("GENERATION_AFTER_COMMANDS", async (type, params, dryRun) => {
     if (journal._summarizing) return;
@@ -370,7 +429,7 @@ async function initialize() {
   try {
     await journal.load();
     if (!loadId) {
-      ui.syncHost();
+      syncHost();
       if (hasActiveChat(getContext()) && !journal.isPluginDisabled()) await journal.inject();
     }
   } catch (error) {
@@ -378,8 +437,7 @@ async function initialize() {
       destroy();
       throw error;
     }
-    ui.syncHost();
-    ui.error = error.message;
+    syncHost();
     globalThis.toastr?.error?.(error.message, "今日说法");
   }
 
@@ -443,10 +501,12 @@ async function initialize() {
     clearTimeout(scheduled);
     removers.forEach(remove => remove());
     annotations.dispose();
-    journal.onUpdate = ui.syncHost = undefined;
-    ui.destroy();
+    resetUI();
+    loader.clear();
+    openBookBtn.onclick = quickEnabledInput.onchange = null;
+    if (menuItem) menuItem.onclick = null;
     drawer.remove();
-    document.querySelector("#sj-ext-menu-item")?.remove();
+    menuItem?.remove();
     ctx.unregisterMacro?.("story_memory");
     delete globalThis.storyJournalHandoff;
     document.removeEventListener?.("visibilitychange", onVisibilityChange);

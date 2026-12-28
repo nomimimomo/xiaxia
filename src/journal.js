@@ -13,9 +13,6 @@ import {
   SUMMARY_SYSTEM_PROMPT,
   SUMMARY_JSON_PROMPT_V2,
 } from "./presets.js";
-import { archiveInput } from "./archive.js";
-import { consolidateRange } from "./organize.js";
-import { parseModelResponse } from "./response-parse.js";
 import { validDate } from "./time.js";
 import {
   detectStoryDate,
@@ -45,13 +42,33 @@ import { applyPromiseResolution, verifyPromiseEvidence } from "./pov-promises.js
 import {propagateFloorCorrection} from "./correction.js";
 import { blockedArchive, floorScope } from "./epistemic-partition.js";
 import { bumpDerivedCacheEpoch, getDerivedCacheEpoch } from "./derived-cache.js";
-import { runRuntimeSelfCheck } from "./runtime-self-check.js";
 import { detectEnvCapabilities, sha256Hex } from "./env-compat.js";
 import {extractHostCharacters, syncEntityRegistry} from "./entity-registry.js";
-import {commitImportAtomic} from "./recovery-v2.js";
-import { HealthUndoStack, applySafeHealthRepairs, readPrequelHealthStatus, runJournalHealthCheck } from "./health-check.js";
+// runHealthCheck() is synchronous even before the first async inspection.
+import { runJournalHealthCheck } from "./health-check.js";
 const healthOnly = Symbol("healthOnly");
 import {BoundedUndoStack} from "./undo-stack.js";
+
+const coldCache = new Map();
+function loadCold(name) {
+  if (coldCache.has(name)) return coldCache.get(name);
+  let pending;
+  switch (name) {
+    case "runtime": pending = import("./runtime-self-check.js"); break;
+    case "recovery": pending = import("./recovery-v2.js"); break;
+    case "health": pending = import("./health-check.js"); break;
+    case "archive": pending = import("./archive.js"); break;
+    case "organize": pending = import("./organize.js"); break;
+    case "response": pending = import("./response-parse.js"); break;
+    default: throw Error("Unknown journal module");
+  }
+  pending = pending.catch(error => {
+    coldCache.delete(name);
+    throw error;
+  });
+  coldCache.set(name, pending);
+  return pending;
+}
 
 function idleTaskState() {
   return {
@@ -248,7 +265,7 @@ export class Journal {
     this.remoteStaleInfo = null;
     this.runtimeHostEntities = [];
     this._activeChatLockKey = null;
-    this.healthUndo = new HealthUndoStack();
+    this.healthUndo = new BoundedUndoStack(10);
     this.undoStack = new BoundedUndoStack();
     this.tabCoord = options?.crossTab ?? createCrossTabCoordinator();
     this.tabCoord?.setOnRemoteStale?.((ev) => {
@@ -290,6 +307,8 @@ export class Journal {
     this.assertWritable();
     const chatKey = this._activeChatLockKey ?? this._currentChatLockKey();
     const epoch = this.epoch;
+    const { commitImportAtomic } = await loadCold("recovery");
+    if (epoch !== this.epoch) throw Error("导入期间聊天已切换");
     let before, patch, committedDb;
     const runAtomic = async (lock) => {
       if (epoch !== this.epoch) throw Error("导入期间聊天已切换");
@@ -899,7 +918,11 @@ export class Journal {
   }
 
   consolidateRange(options) {
-    return consolidateRange(this, options);
+    const { epoch, runToken } = this;
+    return loadCold("organize").then(({ consolidateRange }) => {
+      if (epoch !== this.epoch || runToken !== this.runToken) throw Error("整理已取消或聊天已切换");
+      return consolidateRange(this, options);
+    });
   }
 
   async deleteRecordBySource(sourceId) {
@@ -1278,6 +1301,7 @@ export class Journal {
 
   async inspectHealth() {
     const {db,epoch} = this, revision = db.revision;
+    const { readPrequelHealthStatus } = await loadCold("health");
     const status = this.prequelStatusMap ?? await readPrequelHealthStatus(db);
     if (this.db !== db || this.epoch !== epoch || db.revision !== revision) throw Error("存档已变化，请重新体检");
     return {issues:this.runHealthCheck(status),
@@ -1289,7 +1313,7 @@ export class Journal {
   }
 
   repairHealthIssues(issues) {
-    return this.commitHealthChange(stack => applySafeHealthRepairs(this.db, this.src.length, issues, stack), "修复存档");
+    return this.commitHealthChange((stack, { applySafeHealthRepairs }) => applySafeHealthRepairs(this.db, this.src.length, issues, stack), "修复存档");
   }
 
   undoHealthRepair() {
@@ -1299,9 +1323,14 @@ export class Journal {
   async commitHealthChange(plan, reason) {
     if (this.healthPending) throw Error("正在保存修复");
     this.assertWritable();
-    const stack = new HealthUndoStack();
+    const { db, epoch } = this, revision = db.revision;
+    const health = await loadCold("health");
+    if (this.healthPending || epoch !== this.epoch || db !== this.db || revision !== db.revision)
+      throw Error("存档已变化，请重新体检");
+    this.assertWritable();
+    const stack = new health.HealthUndoStack();
     stack.frames = this.healthUndo.frames.map(frame => ({...frame}));
-    const result = plan(stack);
+    const result = plan(stack, health);
     if (result.ok === false) throw Error("没有可撤销的修复或存档已变化");
     if (result.changed === false) return false;
     this.healthPending = true;
@@ -1689,6 +1718,7 @@ export class Journal {
       });
     };
 
+    let parser;
     try {
       const raw = await withMaskedFloatingPrompt(
         !!this.db.noteMirrorHash,
@@ -1733,7 +1763,8 @@ export class Journal {
         },
         () => this.identity() === this.owner,
       );
-      const parsed = parseModelResponse(raw);
+      parser = loadCold("response");
+      const parsed = (await parser).parseModelResponse(raw);
       this.lastResponse = parsed;
       if (!parsed.text) {
         const err = Error(`模型未返回可用正文（finishReason=${parsed.finishReason || "未提供"}；blockReason=${parsed.blockReason || "未提供"}），请核对 outputBudget、思考预算与安全参数后重试`);
@@ -1742,7 +1773,10 @@ export class Journal {
       }
       return parsed.text;
     } catch (error) {
-      const metadata = parseModelResponse(error);
+      // Preserve the original request error if the parser itself is unavailable.
+      const mod = await (parser ?? loadCold("response")).catch(() => null);
+      if (!mod) throw error;
+      const metadata = mod.parseModelResponse(error);
       if (metadata.finishReason || metadata.blockReason) {
         error.finishReason = metadata.finishReason;
         error.blockReason = metadata.blockReason;
@@ -2259,6 +2293,9 @@ export class Journal {
 
   async archive(period, options = {}) {
     if (!/^\d{4}(-\d{2})?$/.test(period) || !validDate(period)) throw Error("归档年月无效");
+    const startEpoch = this.epoch, startToken = this.runToken;
+    const { archiveInput } = await loadCold("archive");
+    if (startEpoch !== this.epoch || startToken !== this.runToken) throw Error("归档已取消或聊天已切换");
     const ctx = this.context?.() ?? {};
     const isGroup = options.isGroup !== undefined
       ? !!options.isGroup
@@ -2496,18 +2533,21 @@ export class Journal {
           const sameSwipe = visibilityVersions.get(source).swipe === (m.swipe_id ?? 0);
           // A replacement external hide must survive a failed save.
           if (sameSwipe && m.is_system && !ownedNow(m)) return;
-          if (sameSwipe && m.is_system === hidden && ownedNow(m) === hidden)
-            m.is_system = original;
+          const restore = sameSwipe && m.is_system === hidden && ownedNow(m) === hidden;
+          // Write visibility only inside the ownership interval, including rollback.
+          if (restore && !original) m.is_system = original;
           for (const [x,value] of extras) {
             if (value === undefined) delete x.storyJournalHidden;
             else x.storyJournalHidden = value;
           }
+          if (restore && original && ownedNow(m)) m.is_system = original;
           if (!hadExtra) delete m.extra;
           if (active() && this.context().chat[source.index] === m && sameSwipe)
             setMessageHiddenDom(source.index,!!m.is_system);
         });
+        if (hidden) markCurrent(m,true);
         m.is_system = hidden;
-        markCurrent(m,hidden);
+        if (!hidden) markCurrent(m,false);
         setMessageHiddenDom(source.index,hidden);
       }
       if (undo.length || forceSave) {
@@ -2666,11 +2706,15 @@ export class Journal {
   }
 
   async collectRuntimeSelfCheck(options = {}) {
+    const epoch = this.epoch;
+    const { runRuntimeSelfCheck } = await loadCold("runtime");
+    if (epoch !== this.epoch) throw Error("自检期间聊天已切换");
     const ctx = this.context?.() ?? {};
     const chatArr = Array.isArray(ctx.chat) ? ctx.chat : [];
     const currentSha256 = await sha256Hex(
       JSON.stringify(chatArr.map((m) => String(m?.mes ?? ""))),
     );
+    if (epoch !== this.epoch) throw Error("自检期间聊天已切换");
     const baselineSha256 = this._baselineMesSha256 ?? currentSha256;
     const externalHiddenAfter = chatArr.filter(
       (m) => m?.is_system && !m?.extra?.storyJournalHidden,

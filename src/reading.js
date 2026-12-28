@@ -65,10 +65,25 @@ export function searchMemories(db,query,direction = "desc") {
 import { buildReadingSearchIndex, searchMemoriesFast } from "./search-index.js";
 
 const readingIndexes = new WeakMap();
+// Replacing a row before the revision bump must not leave the old ACL in the
+// lookup maps. Mutations on retained rows are re-authorized by the searcher.
+function watchRows(rows = []) {
+  const refs = rows.slice(), ids = rows.map(r => r.id), texts = rows.map(r => r.text);
+  return (live = []) => {
+    if (live.length !== refs.length) return false;
+    for (let i = 0; i < live.length; i++) {
+      if (live[i] !== refs[i] || live[i].id !== ids[i] || live[i].text !== texts[i]) return false;
+    }
+    return true;
+  };
+}
 export function searchMemoriesStructured(db, queryOpts, ctx = {}) {
   let cache = readingIndexes.get(db);
-  if (!cache || cache.revision !== db.revision || cache.branch !== db.activeBranchId || cache.records !== db.records) {
-    cache = {revision:db.revision, branch:db.activeBranchId, records:db.records, index:buildReadingSearchIndex(db, sortTimeline)};
+  if (!cache || cache.revision !== db.revision || cache.branch !== db.activeBranchId || cache.records !== db.records ||
+      !cache.sameRecords(db.records ?? db.entries) || !cache.sameArchives(db.archives) || !cache.sameEvents(db.events)) {
+    cache = {revision:db.revision, branch:db.activeBranchId, records:db.records,
+      sameRecords:watchRows(db.records ?? db.entries), sameArchives:watchRows(db.archives),
+      sameEvents:watchRows(db.events), index:buildReadingSearchIndex(db, sortTimeline)};
     readingIndexes.set(db,cache);
   }
   return searchMemoriesFast(cache.index,queryOpts,ctx);

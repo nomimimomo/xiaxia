@@ -125,6 +125,10 @@ function candidates(index, terms) {
     }
     result = result.subarray(0,n);
   }
+  // Event text needs a live source ACL check. For plain text only, store
+  // exact term matches alongside this immutable postings intersection.
+  if (!index.events.size)
+    result = result.filter(i => terms.every(term => index.texts[i].includes(term)));
   if (cache.size >= 32) cache.delete(cache.keys().next().value);
   cache.set(key,result);
   return result;
@@ -151,6 +155,14 @@ export function searchMemoriesFast(index, opts = {}, ctx = {}) {
     }
     const memo = index.permissions.get(id);
     return item => {
+      // Only cache an isolated, single-name ACL. Compare the live scalar on
+      // every hit. Linked records and compound scopes must recheck all sources.
+      const single = !item.epistemic && !item.sources && !item.sourceFloors &&
+        !item.scopeKey && !item.scopeKind && !item.restricted && !item.dirty &&
+        !item.participants && Object.hasOwn(item, "knownBy") &&
+        Array.isArray(item.knownBy) && item.knownBy.length === 1 &&
+        typeof item.knownBy[0] === "string";
+      if (single && memo.get(item) === item.knownBy[0]) return true;
       // A downgrade may arrive before the revision's index is replaced.
       if (!scopedAccessAllowed(item,id)) return false;
       if (item.sources?.length) {
@@ -160,8 +172,9 @@ export function searchMemoriesFast(index, opts = {}, ctx = {}) {
         const sources = index.floors.get(floor);
         if (!sources?.length || !sources.every(r => scopedAccessAllowed(r,id))) return false;
       }
-      if (!memo.has(item)) memo.set(item,canSpeakerKnowWithSources(item,id,index.recordsById,policy));
-      return memo.get(item);
+      const ok = canSpeakerKnowWithSources(item,id,index.recordsById,policy);
+      if (ok && single) memo.set(item,item.knownBy[0]);
+      return ok;
     };
   }
   const allowed = perspective(speaker || filter);
@@ -180,7 +193,7 @@ export function searchMemoriesFast(index, opts = {}, ctx = {}) {
     if ((bit && bit !== index.kindBits[i]) || (from && ym < from) || (to && (!ym || ym > to))) continue;
     const row = index.rows[i];
     if (row.value.valid === false || row.value.retired) continue;
-    if (!terms.every(term => index.texts[i].includes(term) ||
+    if ((!ids || index.events.size) && !terms.every(term => index.texts[i].includes(term) ||
         index.events.get(row.value.id)?.some(e => e.text.includes(term) && visible(e.item)))) continue;
     if (!visible(row.value)) { blockedHits++; continue; }
     if (total++ >= offset && items.length < limit)

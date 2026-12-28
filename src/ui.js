@@ -8,6 +8,7 @@ import { bindPanelViewport } from "./viewport.js";
 import { taskView } from "./task-view.js";
 import { configuration } from "./configuration.js";
 import { E, copyTextWithFallback, downloadJson, disclosure } from "./ui-dom.js";
+import { paginateChunks } from "./ui-range.js";
 import { exportPrecheck, completeExport, importConflicts } from "./transfer.js";
 import { createLazyLoader } from "./lazy-loader.js";
 import { resolveFloorToEntries } from "./jump-resolver.js";
@@ -45,7 +46,7 @@ export class JournalUI {
     this.povMoreOpen = false;
     this.povSearchQuery = "";
     this.memQuickFilter = { actor: null, location: null, onlyImportant: false, onlyOpenLoop: false };
-    this.j.onAnnotationJump = ({ recordId, floor }) => {
+    this.j.onAnnotationJump = this.onJump = ({ recordId, floor }) => {
       if (this.destroyed) return;
       this.view = "memories";
       let targetId = recordId;
@@ -53,7 +54,7 @@ export class JournalUI {
         const hits = resolveFloorToEntries(this.j.db.records ?? [], floor);
         targetId = hits[0]?.id ?? null;
       }
-      if (!this.root.open && this.root.showModal) this.root.showModal();
+      this.showPanel();
       this.render();
       if (targetId) {
         const el = this.root.querySelector(`[data-record-id="${targetId}"], [data-sj-record-id="${targetId}"]`);
@@ -97,16 +98,17 @@ export class JournalUI {
     this._savedDisclosures = new Set();
     this.root = E("dialog", undefined, "sj-book");
     this.root.id = "sj-journal";
-    document.body.append(this.root);
-    this.viewport = bindPanelViewport(this.root, () => ({}));
-    this.root.addEventListener("compositionstart", () => { this.composing = true; });
-    this.root.addEventListener("compositionend", () => {
+    this.panelGeneration = 0;
+    this.onCompositionStart = () => { this.composing = true; };
+    this.onCompositionEnd = () => {
       this.composing = false;
+      const panel = this.viewport;
       if (this.pendingRender) queueMicrotask(() => {
-        if (this.pendingRender && this.root.open) this.render();
+        if (panel === this.viewport && this.pendingRender && this.root.open) this.render();
       });
-    });
-    j.onUpdate = () => {
+    };
+    j.onUpdate = this.onUpdate = () => {
+      if (this.destroyed) return;
       if (this.j === j) {
         this.notifyDates();
         this.notifyReminders();
@@ -115,12 +117,51 @@ export class JournalUI {
     };
   }
 
-  destroy() {
-    this.destroyed = true;
-    this.pendingRender = false;
-    for (const observer of this.observers) observer.disconnect();
-    this.viewport.dispose();
+  showPanel() {
+    if (this.destroyed || this.root.open) return;
+    // Native close events may still be queued when the user reopens.
+    this.viewport?.dispose();
+    document.body.append(this.root);
+    try {
+      this.root.showModal();
+    } catch (error) {
+      this.releasePanel();
+      throw error;
+    }
+    this.root.addEventListener("compositionstart", this.onCompositionStart);
+    this.root.addEventListener("compositionend", this.onCompositionEnd);
+    this.viewport = bindPanelViewport(this.root, () => ({}), window, () => this.releasePanel());
+    this.viewport.update();
+  }
+
+  disconnectObservers() {
+    for (const observer of this.observers.splice(0)) observer.disconnect();
+  }
+
+  releasePanel() {
+    this.panelGeneration++;
+    this.viewport = null;
+    this.loadingShelf = this.pendingRender = this.composing = false;
+    this.root.removeEventListener?.("compositionstart", this.onCompositionStart);
+    this.root.removeEventListener?.("compositionend", this.onCompositionEnd);
+    this.disconnectObservers();
+    this.root.replaceChildren();
     this.root.remove();
+  }
+
+  close() {
+    if (this.root.open) this.root.close();
+    this.viewport?.dispose();
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (this.liveJournal.onUpdate === this.onUpdate) this.liveJournal.onUpdate = undefined;
+    if (this.liveJournal.onAnnotationJump === this.onJump) this.liveJournal.onAnnotationJump = undefined;
+    this.lazy.clear();
+    if (this.viewport) this.close();
+    else this.releasePanel();
   }
 
   isReadonly() {
@@ -140,7 +181,10 @@ export class JournalUI {
         {
           onclick: () =>
             this.run(async () => {
+              this.showPanel();
+              const generation = this.panelGeneration;
               await this.openCurrent();
+              if (generation !== this.panelGeneration) return;
               this.view = "handbook";
               this.render();
             }),
@@ -160,13 +204,12 @@ export class JournalUI {
         timeOut: 7000,
         onclick: () =>
           this.run(async () => {
-            if (!this.root.open) {
-              this.root.showModal();
-              this.viewport.update();
-            }
+            this.showPanel();
+            const generation = this.panelGeneration;
             if (this.view === "shelf" && this.liveJournal.hasActiveChat()) {
               await this.openCurrent();
             }
+            if (generation !== this.panelGeneration) return;
             this.view = item.view;
             this.render();
           }),
@@ -192,8 +235,11 @@ export class JournalUI {
   }
 
   async run(fn) {
+    if (this.destroyed) return;
+    const generation = this.panelGeneration;
     const source = this.j, epoch = source.epoch, owner = source.owner;
-    const stale = () => this.destroyed || (this.j === source && source.epoch !== epoch && source.owner !== owner);
+    const stale = () => this.destroyed || generation !== this.panelGeneration ||
+      (this.j === source && source.epoch !== epoch && source.owner !== owner);
     const startView = this.view,
       startRevision = this.j.db?.revision;
     let success = false;
@@ -249,14 +295,14 @@ export class JournalUI {
   }
 
   async open() {
-    if (!this.root.open) {
-      this.root.showModal();
-      this.viewport.update();
-    }
+    if (this.destroyed) return;
+    this.showPanel();
+    const panel = this.viewport;
     const currentOwner = this.liveJournal.identity();
     const hasChat = this.liveJournal.hasActiveChat();
     if (!this.liveJournal.db || this.liveJournal.owner !== currentOwner) {
       await this.liveJournal.load();
+      if (panel !== this.viewport) return;
     }
     // Reconcile host generation signal immediately on open so stale generation flags never lock buttons.
     this.liveJournal.isMainGenerating?.();
@@ -271,6 +317,7 @@ export class JournalUI {
       if (this.view !== "shelf" && this.j?.db) {
         if (this.j === this.liveJournal && hasChat && !this.j.busy) {
           await this.j.refresh();
+          if (panel !== this.viewport) return;
         }
         this.render();
         return;
@@ -299,6 +346,7 @@ export class JournalUI {
     if (hasChat) {
       this.view = "memories";
       if (!this.j.busy) await this.j.refresh();
+      if (panel !== this.viewport) return;
       this.render();
     } else {
       this.view = "shelf";
@@ -317,31 +365,41 @@ export class JournalUI {
   }
 
   async refreshShelf() {
+    const generation = this.panelGeneration;
     this.loadingShelf = true;
     this.render();
     try {
-      this.books = await listBooks(this.liveJournal.context());
+      const books = await listBooks(this.liveJournal.context());
+      if (generation === this.panelGeneration) this.books = books;
     } catch (e) {
+      if (generation !== this.panelGeneration) return;
       this.error = "书架暂时未能读取：" + e.message;
       this.books = [];
     } finally {
-      this.loadingShelf = false;
-      this.render();
+      if (generation === this.panelGeneration) {
+        this.loadingShelf = false;
+        this.render();
+      }
     }
   }
 
   async openBook(book) {
     const current = this.liveJournal.context();
-    this.activeBook = book;
+    const generation = this.panelGeneration;
+    let journal = this.liveJournal;
     if (isSameBook(current, book)) {
-      this.j = this.liveJournal;
-      if (!this.j.db || this.j.identity() !== this.j.owner) await this.j.load();
-      await this.j.refresh();
+      if (!journal.db || journal.identity() !== journal.owner) await journal.load();
+      if (generation !== this.panelGeneration) return;
+      await journal.refresh();
     } else {
       const roContext = await readBook(current, book);
-      this.j = new Journal(() => roContext);
-      await this.j.load();
+      if (generation !== this.panelGeneration) return;
+      journal = new Journal(() => roContext);
+      await journal.load();
     }
+    if (generation !== this.panelGeneration) return;
+    this.j = journal;
+    this.activeBook = book;
     this.view = "memories";
     this.userChoseShelf = false;
     this.query = "";
@@ -351,10 +409,13 @@ export class JournalUI {
   }
 
   async openCurrent() {
+    const generation = this.panelGeneration;
     const j = this.liveJournal;
     if (!j.db || j.identity() !== j.owner) await j.load();
+    if (generation !== this.panelGeneration) return;
     if (!j.hasActiveChat()) throw Error("当前未打开聊天，请先从书架选择一本存档");
     if (!j.busy) await j.refresh();
+    if (generation !== this.panelGeneration) return;
     this.j = j;
     this.activeBook = null;
     this.userChoseShelf = false;
@@ -594,15 +655,20 @@ export class JournalUI {
         cBox.append(
           E("h3", `检测到 ${conflicts.length} 处历史记录冲突（已中止，未写入任何数据）`),
         );
-        for (const item of conflicts.slice(0, 20)) {
-          cBox.append(
-            E(
-              "small",
+        const list = E("div");
+        cBox.append(list);
+        const show = page => {
+          const batch = paginateChunks(conflicts, page, 20);
+          list.replaceChildren();
+          for (const item of batch.items) {
+            list.append(E("small",
               `[${item.collection}] 来源 ${item.origin} · 冲突字段：${(item.fields ?? []).join("、")}`,
-              "sj-help",
-            ),
-          );
-        }
+              "sj-help"));
+          }
+          if (page > 1) this.button(list, "上一页", () => show(page - 1));
+          if (page < batch.totalPages) this.button(list, "下一页", () => show(page + 1));
+        };
+        show(1);
         p.append(cBox);
         return;
       }
@@ -935,7 +1001,7 @@ export class JournalUI {
   }
 
   render() {
-    if (this.destroyed) return;
+    if (this.destroyed || (this.panelGeneration && !this.root.open)) return;
     this.syncHost?.();
     const r = this.root;
     const prevMain = r.querySelector?.("main");
@@ -948,8 +1014,7 @@ export class JournalUI {
       return;
     }
     this.pendingRender = this.composing = false;
-    for (const obs of this.observers) obs.disconnect();
-    this.observers = [];
+    this.disconnectObservers();
     const active = document.activeElement;
     const focusKey = sameContext && prevMain?.contains?.(active) && active?.dataset?.sjField;
     if (sameContext && prevMain) {
@@ -1016,7 +1081,7 @@ export class JournalUI {
         await this.refreshShelf();
       });
     }
-    this.button(head, "合上手账", () => r.close());
+    this.button(head, "合上手账", () => this.close());
     r.append(head);
 
     if (this.view !== "shelf") {
@@ -1148,7 +1213,7 @@ export class JournalUI {
     if (sameContext && this._savedScrollTop > 0) {
       main.scrollTop = this._savedScrollTop;
     }
-    this.viewport.update();
+    this.viewport?.update();
     this.selection.paint();
     if (focusKey) {
       const field = [...main.querySelectorAll("[data-sj-field]")].find(el => el.dataset.sjField === focusKey);

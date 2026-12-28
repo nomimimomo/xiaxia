@@ -283,3 +283,10 @@ export function fastHandoff({
     degraded: plan.degraded ?? null,
   };
 }
+
+export function slimForPersistence(state) {
+  const { _derived, _tokenCache, _previewStats, lastRenderedPrompt, ...payload } = state;
+  const bytes = new TextEncoder().encode(JSON.stringify(payload)).byteLength;
+  const level = bytes >= 1536 * 1024 ? "critical" : bytes >= 512 * 1024 ? "warn" : "ok";
+  return { payload, diagnostics: { bytes, level } };
+}

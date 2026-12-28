@@ -21,6 +21,7 @@ import {
   inferRule,
 } from "./presets.js";
 import { mirrorWorld, worldBackup } from "./mirrors.js";
+import { estimateFastTokenBounds } from "./derived-cache.js";
 import { E, disclosure, switchRow } from "./ui-dom.js";
 
 function radioOption(parent, name, value, label, checked, onChange) {
@@ -33,7 +34,7 @@ function radioOption(parent, name, value, label, checked, onChange) {
   input.onchange = () => {
     if (input.checked) onChange(value);
   };
-  row.append(input, document.createTextNode(label));
+  row.append(input, E("span", label));
   parent.append(row);
   return input;
 }
@@ -942,6 +943,18 @@ export function configuration(ui, p) {
   );
   const modeHelp = E("small", "", "sj-help");
   deliverySection.append(modeHelp);
+  const compact = switchRow(ui, deliverySection, "紧凑注入", s.compactHandoff === true);
+  if (s.compactHandoff === true && j.preview?.text) {
+    const { estTok } = estimateFastTokenBounds(j.preview.text);
+    const bytes = new TextEncoder().encode(j.preview.text).byteLength;
+    const summary = E("small", `${bytes} B · 约 ${estTok} Token`, "sj-help");
+    summary.style.marginBlock = "4px";
+    summary.style.whiteSpace = "nowrap";
+    summary.style.overflow = "hidden";
+    summary.style.textOverflow = "ellipsis";
+    summary.style.color = "var(--SmartThemeBodyColor)";
+    deliverySection.append(summary);
+  }
 
   const independentBox = E("div", undefined, "sj-sub-panel");
   let chosenPosition = Number(s.position ?? 1);
@@ -1041,6 +1054,7 @@ export function configuration(ui, p) {
       const d = Number(depthInput.value);
       if (!Number.isSafeInteger(d) || d < 0) throw Error("插入深度须为非负整数");
       s.deliveryMode = modeSelect.value;
+      s.compactHandoff = compact.checked;
       s.worldName = worldInput.value.trim();
       s.inject = true;
       s.injectMode = "slot";

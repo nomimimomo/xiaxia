@@ -1,4 +1,4 @@
-import { getOrBuildDerived, invalidateDerivedCache } from "./derived-cache.js";
+import { getOrBuildDerived, invalidateDerivedCache, estimateFastTokenBounds, sourceGuard, lruValue } from "./derived-cache.js";
 import { buildTailWindowTurns } from "./tail-turns.js";
 import {
   detectStoryDate,
@@ -7,7 +7,7 @@ import {
   cleanPreviewSnippet,
   sourceDates,
 } from "./new-date.js";
-import { mergeBook, validateBook } from "./transfer.js";
+import { mergeBook, validateBook } from "./book-codec.js";
 import { randomId, digest } from "./crypto.js";
 import { recognizeDate } from "./time.js";
 import { floorScope, blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
@@ -36,6 +36,7 @@ const PLACEHOLDER_VALUE_RE =
 
 export function stripThinkAndReasoning(text) {
   const input = String(text ?? "");
+  if (!input.includes("<")) return input.trim();
   const tags = /<\/?(think|thinking|reasoning|milktea)\b[^>]*>/gi;
   let depth = 0, cursor = 0, out = "";
   for (const match of input.matchAll(tags)) {
@@ -459,6 +460,7 @@ export function parseStructuredSummary(input, fallbackDate = "") {
 }
 
 export const defaults = {
+  compactHandoff: false,
   window: 5,
   batch: 1,
   consolidateThreshold: 20,
@@ -707,7 +709,9 @@ export function isManualSummaryFloor(source) {
   if (!source) return false;
   if (source.manualSummary === true) return true;
   if (source.index === 0) return false;
-  const raw = String(source.raw ?? "")
+  const body = String(source.raw ?? "");
+  if (!body.includes("<")) return MANUAL_SUMMARY_HEADING_RE.test(body.trim());
+  const raw = body
     .replace(/<!--[\s\S]*?-->/g, "")
     .trim();
   if (!raw) return false;
@@ -771,12 +775,12 @@ export async function sources(chat, { readOnly = false } = {}) {
         owned,
       };
       snapshot.manualSummary = isManualSummaryFloor(snapshot);
-      const cached = sourceHashCache.get(m);
+      const cached = sourceHashCache.get(original);
       const hash =
         cached?.raw === snapshot.raw
           ? cached.hash
           : await fingerprint(snapshot.raw);
-      sourceHashCache.set(m, { raw: snapshot.raw, hash });
+      sourceHashCache.set(original, { raw: snapshot.raw, hash });
       return { ...snapshot, hash };
     }),
   );
@@ -998,6 +1002,12 @@ function recordContentVersionMatch(r, by) {
 }
 
 export function buildRpTurns(db, src = []) {
+  return collectTurns(db, src);
+}
+
+// Reconciliation only needs full turn objects for recorded primary IDs.
+// Visit all boundaries so single-source eligibility stays identical.
+function collectTurns(db, src, wanted, singles) {
   const branchId = activeBranchId(db);
   const excludedIds = db?.settings?.excludedSourceIds
     ? new Set(db.settings.excludedSourceIds)
@@ -1017,6 +1027,8 @@ export function buildRpTurns(db, src = []) {
     if (s.isTrueSystem || isExcluded(s) || isManualSummaryFloor(s)) continue;
 
     if (s.index === 0) {
+      singles?.add(s.id);
+      if (wanted && !wanted.has(s.id)) continue;
       turns.push({
         turnIndex: 0,
         isOpening: true,
@@ -1045,6 +1057,11 @@ export function buildRpTurns(db, src = []) {
       continue;
     }
 
+    if (!pendingUsers.length) singles?.add(s.id);
+    if (wanted && !wanted.has(s.id)) {
+      pendingUsers = [];
+      continue;
+    }
     const turnSources = [...pendingUsers, s];
     pendingUsers = [];
     const contentVersion =
@@ -1126,8 +1143,10 @@ export function pendingTurns(db, src = [], start = 0, end = src.length - 1) {
 }
 
 export function detectTimelineState(db, src = []) {
+  return timelineState(db, src, new Map((src ?? []).map((x) => [x.id, x])));
+}
+function timelineState(db, src, by) {
   const branchId = activeBranchId(db);
-  const by = new Map((src ?? []).map((x) => [x.id, x]));
   const excluded = new Set(db?.settings?.excludedSourceIds ?? []);
   const branchRecords = (db?.records ?? []).filter(
     (r) =>
@@ -1437,7 +1456,7 @@ function reconcileSources(db, src) {
     }
   }
   refreshDerived(db);
-  const state = detectTimelineState(db, src);
+  const state = timelineState(db, src, by);
   if (state.kind === "rollback") {
     db.branchAlert = {
       kind: "rollback",
@@ -1460,7 +1479,35 @@ function reconcileSources(db, src) {
     db.branchAlert = null;
     refreshBranchSignature(db, src);
   }
-  return { by, lines: new WeakMap() };
+  // A middle record can be rebound without changing the array or revision.
+  const sourcesCurrent = sourceGuard(src);
+  const provenance = db.records.map(r => ({
+    record:r, id:r.id, primary:r.sourceId, ids:r.sourceIds?.slice(),
+    version:r.contentVersion ?? r.hash, branch:r.branchId, book:r.bookId,
+    imported:r.imported, primaryHash:r.primaryHash, unverified:r.branchUnverified,
+    evidence:r.pendingEvidence, refs:r.sourceRefs?.map(v => [v?.id, v?.hash]), anchor:r.date?.anchor?.sourceId,
+    anchorHash:r.date?.anchor?.hash,
+  }));
+  function current() {
+    if (db.records.length !== provenance.length || !sourcesCurrent()) return false;
+    for (let i = 0; i < provenance.length; i++) {
+      const x = provenance[i], r = db.records[i];
+      if (x.record !== r || x.id !== r.id || x.primary !== r.sourceId ||
+          x.version !== (r.contentVersion ?? r.hash) || x.branch !== r.branchId ||
+          x.book !== r.bookId || x.imported !== r.imported || x.primaryHash !== r.primaryHash ||
+          x.unverified !== r.branchUnverified || x.evidence !== r.pendingEvidence ||
+          x.refs?.length !== r.sourceRefs?.length ||
+          x.anchor !== r.date?.anchor?.sourceId || x.anchorHash !== r.date?.anchor?.hash ||
+          x.ids?.length !== r.sourceIds?.length) return false;
+      for (let k = 0; k < (x.refs?.length ?? 0); k++)
+        if (x.refs[k][0] !== r.sourceRefs[k]?.id || x.refs[k][1] !== r.sourceRefs[k]?.hash) return false;
+      for (let k = 0; k < (x.ids?.length ?? 0); k++)
+        if (x.ids[k] !== r.sourceIds[k]) return false;
+    }
+    return true;
+  }
+  return { by, lines: new WeakMap(), current,
+    scopes: new Map(), counters: new WeakMap(), fills: new WeakMap() };
 }
 function bindRevisions(db) {
   const by = new Map(db.records.map(r => [r.id, r.revision]));
@@ -1511,15 +1558,17 @@ function refreshDerived(db) {
 const singleTurnSources = new WeakMap();
 
 function repairTurnProvenance(db, src) {
-  const turns = new Map(buildRpTurns(db, src).map(t => [t.sourceId, t]));
-  const counts = new Map(), hashes = new Map();
+  const wanted = new Set(db.records.map(r => r.sourceId)), singles = new Set();
+  const turns = new Map(collectTurns(db, src, wanted, singles).map(t => [t.sourceId, t]));
+  // Only legacy turns without sourceRefs need a secondary hash frequency map.
+  const counts = new Map(), hashes = db.records.some(r => !r.sourceRefs) ? new Map() : null;
   for (const s of src) {
     counts.set(s.id, (counts.get(s.id) ?? 0) + 1);
-    hashes.set(s.hash, (hashes.get(s.hash) ?? 0) + 1);
+    if (hashes) hashes.set(s.hash, (hashes.get(s.hash) ?? 0) + 1);
   }
   for (const s of src) {
     singleTurnSources.delete(s);
-    if (!s.ambiguous && counts.get(s.id) === 1 && turns.get(s.id)?.sources.length === 1)
+    if (!s.ambiguous && counts.get(s.id) === 1 && singles.has(s.id))
       singleTurnSources.set(s, db);
   }
   for (const r of db.records) {
@@ -1570,7 +1619,11 @@ export function contextEligible(db, r, { allowRetired = false } = {}) {
     r.sourceState === "complete" && !r.date?.anchorInvalid && (r.text?.trim() || (allowRetired && r.retired)));
 }
 function selectionIndex(db, src) {
-  return getOrBuildDerived(db, src, () => reconcileSources(db, src), "selection");
+  const read = () => getOrBuildDerived(db, src, () => reconcileSources(db, src), "selection");
+  const index = read();
+  if (index.current()) return index;
+  invalidateDerivedCache(db);
+  return read();
 }
 
 export function active(db, src) {
@@ -2227,14 +2280,50 @@ export function health(db, src) {
   };
 }
 
+// Retain ordering only while every record and its sort key still match.
+// Live availability, exclusions and archive permissions are checked on every call.
+function orderedFloors(index, records) {
+  const old = index.order;
+  if (old && old.refs.length === records.length &&
+      records.every((r,i) => old.refs[i] === r && old.keys[i] === r.index)) return old.sorted;
+  const sorted = records.slice().sort((a,b) => b.index - a.index);
+  index.order = { refs: records.slice(), keys: records.map(r => r.index), sorted };
+  return sorted;
+}
+
+function floorVisibility(index, db, speaker, opts) {
+  const group = opts.failClosedOnMissingSpeaker;
+  if (!group && !speaker) return () => true;
+  const scope = JSON.stringify([group, typeof speaker, String(speaker),
+    db.archives.map(a => [a.id, !!blockedArchive(a)])]);
+  const visible = lruValue(index.scopes, scope, () => new WeakMap());
+  return r => {
+    const ep = r.epistemic;
+    const sig = JSON.stringify([r.valid, r.displayOnly, r.restricted, r.scopeKind,
+      r.knownBy === undefined, r.knownBy, r.participants, !!ep, ep?.restricted,
+      ep && Object.hasOwn(ep, "knownBy"), ep?.knownBy === undefined, ep?.knownBy, ep?.participants]);
+    const cached = visible.get(r);
+    if (cached?.sig === sig) return cached.ok;
+    const ok = group
+      ? (!ep && r.knownBy === undefined && !r.restricted && !r.scopeKind) || visibleFloor(r, speaker)
+      : canSpeakerKnow(r, speaker, opts);
+    visible.set(r, { sig, ok });
+    return ok;
+  };
+}
+
 // Select representations as one coverage chain. Coverage is committed only after a
 // representation fits the budget, so a rejected year falls back to month/floor.
 export async function chooseLayers(db, src, count, available = null, owner = db) {
   if (db.settings.pluginDisabled || db.settings.summaryMode === "disabled") {
     return { text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], emptyReason: "插件或上下文注入已停用" };
   }
-  const { by: indices, lines } = selectionIndex(owner, src);
-  const rs = db.records.filter(r => r.valid && !r.retired);
+  return fillLayers(db, src, count, available, owner, true);
+}
+
+async function fillLayers(db, src, count, available, owner, speculate) {
+  const index = selectionIndex(owner, src);
+  const { by: indices, lines } = index;
   const rawWindow = Number(db?.settings?.window ?? 5);
   const windowSize = Number.isFinite(rawWindow) ? Math.max(0, Math.trunc(rawWindow)) : 5;
   const recent = new Set();
@@ -2248,19 +2337,52 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
 
   const {sortTimeline} = await import("./reading.js");
   const activeSpeaker = db.activeSpeaker ?? null;
-  const epOpts = { failClosedOnMissingSpeaker: Boolean(db.failClosedOnMissingSpeaker || db.isGroup || (db.groupId != null && db.groupId !== "")) };
+  const epOpts = { failClosedOnMissingSpeaker: Boolean(db.failClosedOnMissingSpeaker || db.isGroupChat || db.isGroup || (db.groupId != null && db.groupId !== "")) };
   const checkSpeaker = Boolean(activeSpeaker || epOpts.failClosedOnMissingSpeaker);
   const excludedSet = new Set(db.settings.excludedSourceIds ?? []);
 
+  const allowed = floorVisibility(index, db, activeSpeaker, epOpts);
+  const budgetLimit = Number(db.settings.budget ?? 0);
+  // Only replay when every record was selected as a candidate. Re-authorize
+  // each one in DB order before reusing the sorted result, including omissions.
+  const plain = db.records.length > 32 && !db.archives.length && !db.events.length &&
+    (!db.settings.anniversaryInject || !db.anniversaries.length) && db.settings.injectFloors !== false;
+  const saved = plain && index.fills.get(count);
+  if (saved && saved.budget === budgetLimit && saved.rows.length === db.records.length &&
+      db.records.every((r,i) => {
+        const x = saved.rows[i];
+        return x.record === r && x.id === r.id && x.index === r.index && x.revision === r.revision &&
+          !r.sources && !r.reminder && contextEligible(db, r) && allowed(r) &&
+          r.sourceIds?.length === 1 && x.source === r.sourceIds[0] &&
+          !recent.has(x.source) && !excludedSet.has(x.source) &&
+          (available === null || available.has(x.source)) &&
+          x.text === r.text && x.order === r.orderKey &&
+          x.date === (r.date?.value ?? r.period) && x.conflict === r.date?.conflict &&
+          x.historical === !!r.date?.historicalCandidates?.length &&
+          x.time === r.structured?.time && x.kind === (r.epistemic?.factKind ?? r.epistemic?.epistemic?.factKind);
+      })) {
+    const measured = await count(saved.text);
+    if (measured === saved.tokens && measured <= budgetLimit) {
+      const rows = structuredClone(saved.segments);
+      return {
+        text: saved.text, tokens: measured, segments: rows, chosen: rows.map(x => x.id),
+        sourceIds: [...new Set(rows.flatMap(x => x.sourceIds))],
+        omitted: saved.omitted.map(x => ({ ...x })), emptyReason: "",
+        label: "预计层级承接；以生成时请求副本的覆盖核验为准",
+        position: db.settings.position, depth: db.settings.depth, role: db.settings.role,
+      };
+    }
+    index.counters.delete(count);
+    index.fills.delete(count);
+  }
+  const rs = db.records.filter(r => r.valid && !r.retired);
   const eligibleIds = new Set();
   const records = new Map();
   const epistemicBlocked = [];
   for (const r of db.records) {
     records.set(r.id, r);
     // Unmarked legacy floors retain their original public delivery contract.
-    const speakerOk = epOpts.failClosedOnMissingSpeaker
-      ? (!r.epistemic && r.knownBy === undefined && !r.restricted && !r.scopeKind) || visibleFloor(r, activeSpeaker)
-      : !checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts);
+    const speakerOk = allowed(r);
     if (checkSpeaker && r.valid && !speakerOk) {
       epistemicBlocked.push({ id: r.id, reason: "当前角色不知情" });
     }
@@ -2275,7 +2397,7 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
     }
   }
   const rsById = db.events.length ? new Map(rs.map(r => [r.id, r])) : null;
-  const eligible = rs.filter(r =>
+  const eligible = orderedFloors(index, rs).filter(r =>
     eligibleIds.has(r.id) ||
     (r.imported && !r.displayOnly && (!checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts))),
   );
@@ -2332,7 +2454,7 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
     ...archives,
     ...(db.settings.injectFloors === false
       ? []
-      : eligible.sort((a, b) => b.index - a.index)),
+      : eligible),
     ...events,
   ];
 
@@ -2350,7 +2472,39 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
       return prefix + row.line + "\n";
     }).join("");
   }
-  const budgetLimit = Number(db.settings.budget ?? 0);
+  const simple = plain && candidates.length === db.records.length && records.size === db.records.length &&
+    candidates.every(r => !r.imported && !r.sources && !r.reminder && r.sourceIds?.length === 1);
+  const snapshot = simple && db.records.map(r => ({
+    record: r, id: r.id, revision: r.revision, source: r.sourceIds[0], text: r.text,
+    index: r.index, order: r.orderKey, date: r.date?.value ?? r.period, conflict: r.date?.conflict,
+    historical: !!r.date?.historicalCandidates?.length, time: r.structured?.time,
+    kind: r.epistemic?.factKind ?? r.epistemic?.epistemic?.factKind,
+  }));
+  // Store the common prefix once, not thousands of full prompts. Only reuse
+  // exact measurements for the same tokenizer, prefix and suffix.
+  const previous = index.counters.get(count);
+  let probes, probeSize = -1;
+  function probe(suffix, prepend = false) {
+    if (probeSize !== segments.length || probes?.prepend !== prepend) {
+      probeSize = segments.length;
+      probes = previous?.prefix === text && previous.prepend === prepend ? previous : { prefix: text, prepend, values: new Map() };
+      index.counters.set(count, probes);
+    }
+    if (probes.values.has(suffix)) return probes.values.get(suffix);
+    return Promise.resolve(count(prepend ? suffix + text : text + suffix)).then(n => {
+      if (Number.isFinite(n) && probes.values.size < 8192) probes.values.set(suffix, n);
+      return n;
+    });
+  }
+  function floorBody(r, date) {
+    let body = stripThinkAndReasoning(r.text).trim();
+    if (date && body.startsWith(date)) body = body.slice(date.length).trimStart();
+    if (r.epistemic) {
+      const claimPrefix = formatClaimPrefix(r.epistemic);
+      if (claimPrefix && !body.startsWith(claimPrefix)) body = claimPrefix + body;
+    }
+    return body;
+  }
   const segDates = new Set();
   const timedByDate = new Map();
   const untimedDates = new Set();
@@ -2380,6 +2534,12 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
     }
     return lo;
   };
+  // Batch the first ordinary floors only. A failed speculative batch is
+  // replayed in original priority order, so a large row cannot starve a fallback.
+  let batching = speculate && !archives.length && !events.length && (!db.settings.anniversaryInject || !db.anniversaries.length) &&
+    budgetLimit > 128 && candidates.length > 32;
+  let estimated = 0;
+  const replay = () => fillLayers(db, src, count, available, owner, false);
   for (const r of candidates) {
     if (!budgetLimit || tokens >= budgetLimit) {
       omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
@@ -2394,11 +2554,25 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
     const cached = probing && lines.get(r);
     const date = r.date?.conflict || r.date?.anchorInvalid ? "" : r.date?.value ?? r.period ?? "";
     let probed = false;
-    if (cached && !supplemental && !isArchive && !r.sources && !covered.has(r.id) &&
-        cached.text === r.text && cached.date === date && cached.kind === r.epistemic?.factKind &&
+    // In a descending single-floor run the next undated floor is
+    // prepended. Probe the exact chronological block before allocating
+    // ranges, revision arrays and segments for thousands of rejected rows.
+    const floor = simple && probing && !date ? indices.get(r.sourceIds[0])?.index : null;
+    if (Number.isInteger(floor) && floor < segments[0]?.index && !segments[0].date) {
+      const body = floorBody(r, date);
+      if (!body) continue;
+      const n = await probe("【" + floor + "楼】" + body + "\n", true);
+      if (!Number.isFinite(n) || n < 0 || n > budgetLimit) {
+        omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
+        continue;
+      }
+      probed = true;
+    }
+    if (!probed && cached && !supplemental && !isArchive && !r.sources && !covered.has(r.id) &&
+        cached.text === r.text && cached.date === date && cached.kind === (r.epistemic?.factKind ?? r.epistemic?.epistemic?.factKind) &&
         cached.ep === !!r.epistemic && cached.source === r.sourceIds?.[0] && r.sourceIds.length === 1 &&
         cached.floor === indices.get(cached.source)?.index) {
-      const est = await count(text + (date && !segDates.has(date) ? date + " " : "") + cached.line);
+      const est = await probe((date && !segDates.has(date) ? date + " " : "") + cached.line);
       if (!Number.isFinite(est) || est > budgetLimit) {
         omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
         continue;
@@ -2419,12 +2593,7 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
       else ranges.push([floor,floor]);
     }
     const label = ranges.map(([a,b])=>a===b?a:a+"–"+b).join("、");
-    let body = stripThinkAndReasoning(r.text).trim();
-    if (date && body.startsWith(date)) body = body.slice(date.length).trimStart();
-    if (r.epistemic) {
-      const claimPrefix = formatClaimPrefix(r.epistemic);
-      if (claimPrefix && !body.startsWith(claimPrefix)) body = claimPrefix + body;
-    }
+    let body = floorBody(r, date);
     if (isArchive && (r.dirtyFloors?.length || r.dirtyRecordIds?.length) && db.errata) {
       const dFloors = new Set(r.dirtyFloors ?? []);
       const dIds = new Set(r.dirtyRecordIds ?? []);
@@ -2443,10 +2612,10 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
     const minExtra = (date && !segDates.has(date) ? date + " " : "") + segment.line + "\n";
     if (probing && !probed) {
       if (!isArchive && !supplemental && !r.sources && sourceIds.length === 1) {
-        lines.set(r, { text:r.text, date, kind:r.epistemic?.factKind, ep:!!r.epistemic,
+        lines.set(r, { text:r.text, date, kind:r.epistemic?.factKind ?? r.epistemic?.epistemic?.factKind, ep:!!r.epistemic,
           source:sourceIds[0], floor:floors[0], line:segment.line + "\n" });
       }
-      const est = await count(text + minExtra);
+      const est = await probe(minExtra);
       if (!Number.isFinite(est) || est > budgetLimit) {
         omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
         continue;
@@ -2465,8 +2634,28 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
         })();
     const output = !needFullResort && next[0] === segment && !date
       ? segment.line + "\n" + text : render(next);
+    if (batching) {
+      const bounds = estimateFastTokenBounds(minExtra);
+      const remaining = budgetLimit - estimated - 64;
+      // No estimate is a proof for a custom tokenizer. A predicted miss
+      // ends batching and falls through to the exact admission check.
+      if (bounds.minTok > remaining) batching = false;
+      else if (bounds.maxTok <= remaining) {
+        estimated += bounds.estTok;
+        segments = next;
+        if (date) segDates.add(date);
+        text = output;
+        if (!supplemental) ids.forEach(id => covered.add(id));
+        continue;
+      }
+      batching = false;
+      if (segments.length) {
+        tokens = await count(text);
+        if (!Number.isFinite(tokens) || tokens < 0 || tokens >= budgetLimit - 64) return replay();
+      }
+    }
     const n = await count(output);
-    if (!Number.isFinite(n) || n > budgetLimit) {
+    if (!Number.isFinite(n) || n < 0 || n > budgetLimit) {
       if (!prevUntimed && segStart === null) untimedDates.delete(date);
       timedByDate.delete(segment);
       omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
@@ -2478,10 +2667,25 @@ export async function chooseLayers(db, src, count, available = null, owner = db)
     tokens = n;
     if (!supplemental || isArchive) ids.forEach(id=>covered.add(id));
   }
-  if (segments.length > 1) {
+  // The final timeline sort can change tokenization. Verify the actual block
+  // including labels, date prefixes and newlines, even on a warm cache hit.
+  const priority = segments.slice();
+  while (segments.length) {
     segments = sortTimeline(segments);
     text = render(segments);
+    tokens = await count(text);
+    if (Number.isFinite(tokens) && tokens >= 0 && tokens <= budgetLimit) break;
+    if (batching) return replay();
+    const last = priority.pop();
+    omitted.push({ id: last.id, reason: "预算不足，下级记录仍可候选" });
+    segments = segments.filter(x => x !== last);
+    text = "";
+    tokens = 0;
   }
+  if (snapshot && text) index.fills.set(count, {
+    budget: budgetLimit, rows: snapshot, text, tokens, segments: structuredClone(segments),
+    omitted: omitted.slice(epistemicBlocked.length).map(x => ({ ...x })),
+  });
   const sourceIds = new Set(segments.flatMap(x=>x.sourceIds));
   return {
     text,segments,chosen:segments.map(x=>x.id),

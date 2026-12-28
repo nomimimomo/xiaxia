@@ -7,7 +7,9 @@ const RECALL_RE = /回忆|想起|记得|曾经|当年|从前/;
 export function isUserInputSource(source) {
   if (!source) return false;
   if (source.user === true || source.is_user === true) return true;
-  const raw = String(source.raw ?? "")
+  const body = String(source.raw ?? "");
+  if (!body.includes("<")) return false;
+  const raw = body
     .replace(/<!--[\s\S]*?-->/g, "")
     .trim();
   if (!raw) return false;

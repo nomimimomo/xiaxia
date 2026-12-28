@@ -360,8 +360,21 @@
 }
 
 #sj-journal .sj-radio-group { margin: var(--sj-sp-2) 0; }
+#sj-journal .sj-radio-group,
 #sj-journal .sj-radio-row {
-  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#sj-journal .sj-radio-row > span {
+  min-width: 0;
+  padding-inline-end: var(--sj-sp-2);
+  line-break: anywhere;
+}
+#sj-journal .sj-radio-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: var(--sj-sp-2);
   color: var(--sj-ink);

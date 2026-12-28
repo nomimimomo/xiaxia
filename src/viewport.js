@@ -39,16 +39,17 @@ export function computeViewportMetrics(vv, windowInnerHeight, { jitterThresholdP
   return { height, kbInset, keyboardOpen: kbInset > 0 };
 }
 
-export function bindPanelViewport(dialog, settings, host = window) {
+export function bindPanelViewport(dialog, settings, host = window, onDisposed) {
   const probe = dialog.ownerDocument.createElement("div");
   probe.style.cssText =
     "position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
   dialog.ownerDocument.body.append(probe);
   const root = dialog.ownerDocument.documentElement;
-  let frame = 0;
+  let frame = null, disposed = false;
   const update = () => {
-    frame = 0;
-    if (!dialog.open) return;
+    if (disposed || !dialog.open) return;
+    if (frame !== null) host.cancelAnimationFrame(frame);
+    frame = null;
     const vv = host.visualViewport;
     root?.classList?.add("sj-modal-open");
     const { height, kbInset, keyboardOpen } = computeViewportMetrics(vv, host.innerHeight);
@@ -77,7 +78,7 @@ export function bindPanelViewport(dialog, settings, host = window) {
       field.scrollIntoView?.({ block: "nearest" });
   };
   const schedule = () => {
-    if (!frame) frame = host.requestAnimationFrame(update);
+    if (!disposed && frame === null) frame = host.requestAnimationFrame(update);
   };
   const targetEvents = [
     [host, "resize"],
@@ -87,22 +88,31 @@ export function bindPanelViewport(dialog, settings, host = window) {
   ];
   for (const [target, event] of targetEvents)
     target?.addEventListener(event, schedule, { passive: true });
-  const onClose = () => {
-    if (dialog.open) return;
-    root?.classList?.remove("sj-modal-open");
-    if (frame) host.cancelAnimationFrame(frame);
-    frame = 0;
+  const observer = host.ResizeObserver && new host.ResizeObserver(schedule);
+  observer?.observe(dialog);
+  const onClose = () => { if (!dialog.open) dispose(); };
+  const onCancel = event => {
+    if (disposed || event.defaultPrevented) return;
+    event.preventDefault();
+    if (dialog.open) dialog.close();
+    dispose();
   };
   dialog.addEventListener("close", onClose);
-  return {
-    update,
-    dispose() {
-      dialog.removeEventListener?.("close", onClose);
-      root?.classList?.remove("sj-modal-open");
-      for (const [target, event] of targetEvents)
-        target?.removeEventListener(event, schedule);
-      if (frame) host.cancelAnimationFrame(frame);
-      probe.remove();
-    },
-  };
+  dialog.addEventListener("cancel", onCancel);
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    dialog.removeEventListener?.("close", onClose);
+    dialog.removeEventListener?.("cancel", onCancel);
+    observer?.disconnect();
+    dialog.classList?.remove?.("sj-viewport-bound", "sj-compact-keyboard");
+    root?.classList?.remove("sj-modal-open");
+    for (const [target, event] of targetEvents)
+      target?.removeEventListener(event, schedule);
+    if (frame !== null) host.cancelAnimationFrame(frame);
+    frame = null;
+    probe.remove();
+    onDisposed?.();
+  }
+  return { update, dispose };
 }

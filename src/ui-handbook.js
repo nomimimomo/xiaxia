@@ -1,3 +1,4 @@
+import { renderAliasMergeBar } from "./ui-v32-closures.js";
 import * as M from "./model.js";
 import { freezePrequelRecord } from "./prequel.js";
 import { aggregateEntityStatus } from "./entity-status.js";
@@ -269,6 +270,7 @@ export function renderHandbook(ui, parent) {
   } else {
     growthSection.append(E("p", "暂无人物记录", "sj-help"));
   }
+  if (db.entityRegistry && !ui.isReadonly()) renderAliasMergeBar(ui, growthSection);
 }
 
 function renderEntityStatus(ui, parent) {

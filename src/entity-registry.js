@@ -6,7 +6,7 @@ import { recallNaturalMemories } from "./recall.js";
 export const MAX_ENTITIES = 250;
 import { MAX_ALIASES, mergeAliases, resolveCanonicalEntityId, stripHonorific, normalizeEntityName } from "./alias-merge.js";
 export { MAX_ALIASES, resolveCanonicalEntityId };
-export { proposeAliasMerges, applyAliasMerge, revertAliasMerge, canEntitySeeEntry } from "./alias-merge.js";
+export { normalizeHonorificBase, proposeAliasMerges, applyAliasMerge, revertAliasMerge, canEntitySeeEntry } from "./alias-merge.js";
 
 const CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
 function mergeTags(existing = [], extras = []) {
@@ -143,6 +143,13 @@ function upsertStructuredEntities(byId, summary, branchFp) {
   };
 
   const seenPerson = new Set();
+  const mentions = new Set([...(summary.structured?.people ?? []), ...(summary.epistemic?.participants ?? [])]
+    .map(normalizeEntityName).filter(Boolean));
+  const bases = new Map();
+  for (const name of mentions) {
+    const base = stripHonorific(name);
+    bases.set(base, (bases.get(base) ?? 0) + 1);
+  }
   for (const rawName of people) {
     const cleanName = cleanPlaceholder(rawName);
     if (!cleanName) continue;
@@ -151,7 +158,8 @@ function upsertStructuredEntities(byId, summary, branchFp) {
     seenPerson.add(norm);
 
     const isInformant = informantSet.has(norm);
-    const matches = findMatchingAnchoredChar(byId, norm);
+    const matches = findMatchingAnchoredChar(byId, norm).filter(e =>
+      !(bases.get(stripHonorific(norm)) > 1) || normalizeEntityName(e.name) === norm);
     if (matches.length === 1) {
       touchEntity(matches[0].id, "person", matches[0].name, isInformant ? "informant" : "");
       continue;

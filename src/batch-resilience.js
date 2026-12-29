@@ -1,3 +1,62 @@
+// Feed the returned state into the next failure for this group only.
+export function decideBatchRecovery(state = {}, errInfo = {}, budget = {}) {
+  const size = state.batchSize ?? 6;
+  const smaller = Math.max(1, Math.floor(size / 2));
+  const status = Number(errInfo.status ?? errInfo.response?.status ?? errInfo.statusCode ?? errInfo.code);
+  const code = errInfo.summaryError?.code ?? errInfo.code;
+  const decision = (action, changes = {}) => ({ ...state, batchSize: size, delayMs: 0,
+    rateCount: 0, networkCount: 0, ...changes, action });
+  if (code === "AUTH_OR_SECRET_MISMATCH" || status === 401 || status === 403)
+    return decision("TRIP_CIRCUIT", { pauseAuto: true });
+  if (budget.callsUsed >= budget.maxCallsPerRun)
+    return decision("STOP_BUDGET_EXHAUSTED");
+  if (code === "REASONING_EXHAUSTED") {
+    const base = state.outputBudget ?? state.maxTokens ?? 1200;
+    const suggested = Number(errInfo.suggestedMaxTokens);
+    if (!state.boosted && base < 4096)
+      return decision("RETRY_BOOSTED", { boosted: true,
+        effectiveMaxTokens: Math.min(4096, suggested > base ? suggested : Math.max(2048, base * 2)) });
+    return size > 1
+      ? decision("SPLIT_AND_RETRY", { batchSize: smaller, boosted: false, effectiveMaxTokens: base })
+      : decision("QUARANTINE", { reasonTag: "思考预算耗尽" });
+  }
+  if (code === "RATE_LIMITED" || status === 429) {
+    const rateCount = (state.rateCount ?? 0) + 1;
+    if (rateCount > 3) return decision("DEFER_RUN");
+    const headers = errInfo.response?.headers ?? errInfo.headers;
+    const after = errInfo.retryAfter ?? headers?.get?.("Retry-After") ?? headers?.["Retry-After"] ?? headers?.["retry-after"];
+    const delayMs = parseRetryAfterMs(after, errInfo.nowMs ?? state.nowMs ?? budget.nowMs ?? NaN, { maxMs: 60000 });
+    return decision("RETRY_BACKOFF", { rateCount, batchSize: rateCount === 2 ? smaller : size,
+      delayMs: Number.isFinite(delayMs) ? delayMs : 2000 * 2 ** (rateCount - 1) });
+  }
+  if (code === "NETWORK_OR_CORS") {
+    const networkCount = (state.networkCount ?? 0) + 1;
+    if (errInfo.isCors || errInfo.cors || errInfo.summaryError?.isCors || /\bCORS\b/i.test(errInfo.message))
+      return decision("QUARANTINE", { reasonTag: "CORS" });
+    if (networkCount > 2) return decision("QUARANTINE", { reasonTag: "网络重试耗尽" });
+    const timeout = errInfo.timeout || errInfo.isTimeout || errInfo.summaryError?.isTimeout ||
+      /timeout|timed out|超时/i.test(errInfo.message);
+    return decision("RETRY_BACKOFF", { networkCount, delayMs: 2000 * networkCount,
+      batchSize: timeout && networkCount === 2 ? smaller : size });
+  }
+  return decision("STOP");
+}
+
+export function sleepWithAbort(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => signal?.removeEventListener("abort", abort);
+    const abort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    let timer;
+    if (signal?.aborted) return abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+  });
+}
+
 export function parseRetryAfterMs(value, nowMs = Date.now(), { minMs = 1000, maxMs = 120000 } = {}) {
   const raw = String(value ?? "").trim();
   let ms;

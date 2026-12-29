@@ -231,9 +231,13 @@ export function detectStoryDate(raw, summary = "", anchor = "") {
     [text, String(summary ?? "")],
   ];
   let values = [];
+  let context = "";
   for (const tier of tiers) {
     values = tier.map((x) => recognizeDate(x, anchor)).filter((x) => x.value);
-    if (values.length) break;
+    if (values.length) {
+      context = tier.join("\n");
+      break;
+    }
   }
 
   if (!values.length) return unknownDate();
@@ -251,7 +255,11 @@ export function detectStoryDate(raw, summary = "", anchor = "") {
     candidates: options.flatMap((x) => x.candidates ?? [x]),
   };
 
-  if (result.inferred) {
+  if (/\b(?:next week|planned to|scheduled for|next year|tomorrow)\b|来年|予定|来週/i.test(context))
+    return unknownDate();
+  const recall = /\b(?:remembered when|years ago)\b|昔|思い出/i.test(context);
+  if (recall && (!anchor || recognizeDate(anchor).value !== anchor)) return unknownDate();
+  if (result.inferred || recall) {
     if (FUTURE_PLAN_RE.test(text) && FUTURE_OFFSET_RE.test(text)) {
       return {
         value: "",
@@ -259,7 +267,7 @@ export function detectStoryDate(raw, summary = "", anchor = "") {
         basis: "未来计划不作为已发生日期",
       };
     }
-    if (RECALL_RE.test(text) && anchor) {
+    if ((recall || RECALL_RE.test(text)) && anchor) {
       return {
         value: anchor,
         precision:

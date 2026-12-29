@@ -28,7 +28,12 @@ function classify(doc, tx, preflight) {
   // load() may migrate the legacy owner or add a missing bookId. Only the
   // exact, unmodified source document may serve as that migration's base.
   if (preflight && canonical(doc) === base.canonical) {
-    if (doc.bookId && doc.bookId !== snapshot.bookId)
+    const isProjectedFork = Boolean(
+      snapshot.forkedFrom?.mainChat &&
+      snapshot.forkedFrom.parentBookId === doc.bookId &&
+      (!doc.owner || snapshot.forkedFrom.parentOwner === doc.owner),
+    );
+    if (doc.bookId && doc.bookId !== snapshot.bookId && !isProjectedFork)
       throw failure("owner_mismatch","保存读回存档归属不一致，禁止自动隐藏",doc);
     return "ready";
   }

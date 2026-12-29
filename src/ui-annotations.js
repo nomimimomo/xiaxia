@@ -1,5 +1,5 @@
 import { E } from "./ui-dom.js";
-import { activeBranchId, isTrueSystemMessage } from "./model.js";
+import { activeBranchId, isTrueSystemMessage } from "./model-core.js";
 
 const mounts = new WeakMap();
 const batches = new WeakMap();

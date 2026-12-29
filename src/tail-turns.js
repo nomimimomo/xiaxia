@@ -1,4 +1,4 @@
-import { buildRpTurns, isManualSummaryFloor } from "./model.js";
+import { buildRpTurns, isManualSummaryFloor } from "./model-core.js";
 import { isUserInputSource } from "./new-date.js";
 
 export function buildTailWindowTurns(db, src, windowSize, helpers = {}) {

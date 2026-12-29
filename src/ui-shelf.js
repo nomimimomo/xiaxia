@@ -1,6 +1,56 @@
 import { E } from "./ui-dom.js";
+import { bindShelfListing, createLibraryReader, fetchBookRows, shelfConcurrency } from "./library.js";
+import { chatIdentity } from "./host-bridge.js";
+
+const shelves = new WeakMap();
+
+export function cancelShelf(ui) {
+  shelves.get(ui)?.controller?.abort();
+}
+
+function startShelf(ui, parent) {
+  let state = shelves.get(ui);
+  if (!state) {
+    state = {
+      reader: createLibraryReader({
+        concurrency: shelfConcurrency(),
+        fetchChat: (book, signal) => fetchBookRows(ui.liveJournal.context(), book, { signal }),
+      }),
+    };
+    shelves.set(ui, state);
+  }
+  state.controller?.abort();
+  const controller = state.controller = new AbortController();
+  const { signal } = controller;
+  const cancel = () => controller.abort();
+  const ctx = ui.liveJournal.context();
+  const bus = ctx.eventSource, changed = ctx.eventTypes?.CHAT_CHANGED;
+  const remove = bus?.off ?? bus?.removeListener;
+  if (changed && bus?.on && remove) {
+    bus.on(changed, cancel);
+    signal.addEventListener("abort", () => remove.call(bus, changed, cancel), { once: true });
+  }
+  if (typeof ui.releasePanel !== "function") {
+    if (ui.root?.addEventListener) {
+      ui.root.addEventListener("close", cancel, { once: true });
+      if (ui.root.removeEventListener) {
+        signal.addEventListener("abort", () => ui.root.removeEventListener("close", cancel), { once: true });
+      }
+    }
+    if (ui.root && typeof MutationObserver === "function") {
+      const observer = new MutationObserver(() => {
+        if (!ui.root.open || !ui.root.contains(parent)) cancel();
+      });
+      observer.observe(ui.root, { childList: true, attributes: true, attributeFilter: ["open"] });
+      signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+    }
+  }
+  if (ui.loadingShelf) bindShelfListing(ctx, signal, ui.books);
+  return { reader: state.reader, signal, cancel };
+}
 
 export function renderShelf(ui, parent) {
+  const { reader, signal, cancel } = startShelf(ui, parent);
   const bar = E("div", undefined, "sj-shelf-bar");
   const query = ui.field(bar, "查找存档", ui.shelfQuery ?? "");
   query.placeholder = "输入角色名或存档名称";
@@ -8,9 +58,9 @@ export function renderShelf(ui, parent) {
     ui.shelfQuery = query.value;
     filterCards();
   };
-  ui.button(bar, "刷新书架", () => ui.refreshShelf());
+  ui.button(bar, "刷新书架", () => ui.refreshShelf()).disabled = ui.loadingShelf;
   if (ui.liveJournal.hasActiveChat()) {
-    const enter = ui.button(bar, "进入当前存档", () => ui.openCurrent());
+    const enter = ui.button(bar, "进入当前存档", () => { cancel(); return ui.openCurrent(); });
     enter.className = "sj-btn-accent";
   }
   parent.append(bar);
@@ -47,27 +97,23 @@ export function renderShelf(ui, parent) {
 
     const badges = E("div", undefined, "sj-cover-badges");
     if (book.isCurrent) badges.append(E("em", "当前", "sj-badge sj-badge-current"));
-    badges.append(
-      E(
-        "em",
-        book.statusLabel || "待整理",
-        "sj-badge " + (book.organized ? "sj-badge-done" : "sj-badge-pending"),
-      ),
+    const badge = E(
+      "em",
+      book.statusLabel || "待整理",
+      "sj-badge " + (book.organized ? "sj-badge-done" : "sj-badge-pending"),
     );
+    badges.append(badge);
     cover.append(badges);
 
     const meta =
       book.kind === "group"
         ? "群组存档"
         : book.characterName || "聊天存档";
-    card.append(
-      cover,
-      E("strong", book.title),
-      E("small", book.recordCount ? `${meta} · ${book.recordCount} 条记忆` : meta),
-    );
-    card.onclick = () => ui.run(() => ui.openBook(book));
+    const count = E("small", book.recordCount ? `${meta} · ${book.recordCount} 条记忆` : meta);
+    card.append(cover, E("strong", book.title), count);
+    card.onclick = () => { cancel(); return ui.run(() => ui.openBook(book)); };
     list.append(card);
-    cards.push(card);
+    cards.push({ card, book, badge, count, meta });
   }
 
   const emptyNote = E(
@@ -79,13 +125,39 @@ export function renderShelf(ui, parent) {
   );
   parent.append(emptyNote);
 
+  let search;
+  signal.addEventListener("abort", () => search?.abort(), { once: true });
   const filterCards = () => {
+    search?.abort();
+    if (signal.aborted) return;
+    search = new AbortController();
+    const request = search.signal;
+    const owner = chatIdentity(ui.liveJournal.context());
     const term = String(ui.shelfQuery ?? "").trim().toLowerCase();
     let visible = 0;
-    for (const card of cards) {
+    for (const { card, book, badge, count, meta } of cards) {
       const match = !term || card.dataset.search.includes(term);
       card.hidden = !match;
       if (match) visible++;
+      const statusSearch = "已整理".includes(term) || "待整理".includes(term);
+      if ((!match && !statusSearch) || ui.loadingShelf || book.hasOverview || book.isCurrent) continue;
+      reader.read(book, { signal: request }).then(status => {
+        if (request.aborted) return;
+        if (owner !== chatIdentity(ui.liveJournal.context())) return cancel();
+        Object.assign(book, status, { hasOverview: true,
+          statusLabel: status.organized ? "已整理" : "待整理" });
+        badge.textContent = book.statusLabel;
+        badge.className = "sj-badge " + (book.organized ? "sj-badge-done" : "sj-badge-pending");
+        count.textContent = book.recordCount ? `${meta} · ${book.recordCount} 条记忆` : meta;
+        card.dataset.search = [book.title, book.characterName, book.statusLabel].join(" ").toLowerCase();
+        card.setAttribute("aria-label", `翻开 ${book.title}（${book.statusLabel}）`);
+        const matches = card.dataset.search.includes(term);
+        if (matches !== match) {
+          card.hidden = !matches;
+          visible += matches ? 1 : -1;
+          emptyNote.hidden = visible > 0;
+        }
+      }, () => { /* Leave the listing usable on cancellation or a single unreadable file. */ });
     }
     emptyNote.hidden = ui.loadingShelf || visible > 0;
   };

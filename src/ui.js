@@ -19,10 +19,12 @@ const loadLazyModule = (spec) => {
     case "./dom-probe-adapter.js": return import("./dom-probe-adapter.js");
     case "./third-party-probe.js": return import("./third-party-probe.js");
     case "./recovery-v2.js": return import("./recovery-v2.js");
+    case "./host-probe.js": return import("./host-probe.js");
+    case "./runtime-self-check.js": return import("./runtime-self-check.js");
     default: return Promise.reject(Error("Unknown lazy module: " + spec));
   }
 };
-import { renderShelf } from "./ui-shelf.js";
+import { renderShelf, cancelShelf } from "./ui-shelf.js";
 import {
   renderMemories,
   renderMemoryRows,
@@ -142,6 +144,7 @@ export class JournalUI {
     this.panelGeneration++;
     this.viewport = null;
     this.loadingShelf = this.pendingRender = this.composing = false;
+    cancelShelf(this);
     this.root.removeEventListener?.("compositionstart", this.onCompositionStart);
     this.root.removeEventListener?.("compositionend", this.onCompositionEnd);
     this.disconnectObservers();
@@ -865,6 +868,26 @@ export class JournalUI {
       selfCheckOut.hidden = false;
       copyCheckBtn.hidden = false;
     });
+    this.button(bar, "宿主契约体检", async () => {
+      this.lazy ??= createLazyLoader({ importer: loadLazyModule, getChatEpoch: () => this.j.epoch });
+      const [probeMod, checkMod] = await Promise.all([
+        this.lazy.load("./host-probe.js"),
+        this.lazy.load("./runtime-self-check.js"),
+      ]);
+      if (!probeMod.ok || probeMod.stale || !checkMod.ok || checkMod.stale) return;
+      const report = await probeMod.mod.runHostContractProbe({
+        getContext: () => this.j.context?.(),
+        doc: globalThis.document,
+        idb: globalThis.indexedDB,
+        perf: globalThis.performance,
+        win: globalThis,
+      });
+      const summary = checkMod.mod.summarizeHostProbe(report);
+      this._lastHostProbe = report;
+      selfCheckOut.textContent = JSON.stringify({ summary, report }, null, 2);
+      selfCheckOut.hidden = false;
+      copyCheckBtn.hidden = false;
+    });
     this.button(bar, "导出脱敏诊断", async () => {
       const ctx = this.j.context?.() ?? {};
       const ownRows = this.j.hiddenOwnership?.() ?? [];
@@ -901,6 +924,7 @@ export class JournalUI {
           hiddenAudit,
           recentHandoffMs: this.j.preview?.elapsedMs != null ? [this.j.preview.elapsedMs] : [],
           recentErrors: [],
+          ...(this._lastHostProbe ? { hostProbe: this._lastHostProbe } : {}),
         },
       );
       if (!res.ok) throw Error(`诊断报告已阻断（${res.blockedReason}）`);

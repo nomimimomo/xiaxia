@@ -43,9 +43,36 @@ const NON_YEAR_BEFORE =
 const NON_YEAR_AFTER =
   /^\s*(?:楼|层|元|块|毛|分钱|币|美元|美金|英镑|日元|欧元|刀|万|千|百|token|tokens|字|词|步|米|千米|公里|厘米|毫米|km|m|kg|g|克|斤|两|吨|ml|毫升|升|秒|分钟|小时|点钟|%|次|遍|回|人|名|位|个|条|件|本|张|页|篇|室|房|号房|班|届|岁)/i;
 
+const months = "January February March April May June July August September October November December".toLowerCase().split(" ");
+const monthPattern = months.flatMap(x => [x, x.slice(0, 3)]).join("|");
+const englishDate = new RegExp(String.raw`\b(?:(${monthPattern})\.?\s+(\d{1,2})(?:st|nd|rd|th)?|(\d{1,2})(?:st|nd|rd|th)?\s+(${monthPattern}))\b(?:,?\s+(\d{4})\b)?`, "gi");
+const eras = {
+  令和: ["2019-05-01", "9999-12-31"],
+  平成: ["1989-01-08", "2019-04-30"],
+  昭和: ["1926-12-25", "1989-01-07"],
+};
+
 export function recognizeDate(text, anchor = "") {
+  const evidence = new Map();
   const normalized = String(text ?? "")
     .replace(/[０-９]/g, (c) => String(c.charCodeAt(0) - 65296))
+    .replace(/(令和|平成|昭和)(元|\d+)年(\d+)月(\d+)日/g, (raw, era, n, m, d) => {
+      const [start, end] = eras[era];
+      const year = +start.slice(0, 4) + (n === "元" ? 1 : +n) - 1;
+      const value = year + "-" + pad(m) + "-" + pad(d);
+      if (!validDate(value) || value < start || value > end) return " ";
+      evidence.set(value, raw);
+      return value;
+    })
+    .replace(englishDate,
+      (raw, a, b, c, d, y, i, input) => {
+        const name = (a || d).toLowerCase();
+        const m = months.findIndex(x => x === name || x.slice(0, 3) === name) + 1;
+        if (!m || (name === "may" && a && !y && (/^\s+people\b/i.test(input.slice(i + raw.length)) || a === "may"))) return raw;
+        const value = (y ? y + "年" : "") + m + "月" + (b || c) + "日";
+        evidence.set(value, raw);
+        return value;
+      })
     .replace(/(\d{4})\s*年\s*/g, "$1年")
     .replace(/(\d{1,2})\s*月\s*/g, "$1月");
   const trimmed = normalized.trim();
@@ -79,7 +106,7 @@ export function recognizeDate(text, anchor = "") {
       value,
       precision: day ? "day" : month ? "month" : season ? "season" : "year",
       season,
-      basis: m[0],
+      basis: evidence.get(m[0]) ?? m[0],
     });
   }
 
@@ -130,16 +157,17 @@ export function recognizeDate(text, anchor = "") {
 
   // Month+day without explicit year when a valid anchor year exists (never fabricates without anchor).
   const mdMatch = normalized.match(
-    /(?<!\d)(\d{1,2})月(\d{1,2})(?:日|号)(?!\d)/,
+    /(?<!\d|\d{4}年)(\d{1,2})月(\d{1,2})(?:日|号)(?!\d)/,
   );
   if (mdMatch) {
-    const candidate = `${anchor.slice(0, 4)}-${pad(mdMatch[1])}-${pad(mdMatch[2])}`;
+    const year = +anchor.slice(0, 4) + (anchor.slice(5, 7) === "12" && +mdMatch[1] === 1 ? 1 : 0);
+    const candidate = year + "-" + pad(mdMatch[1]) + "-" + pad(mdMatch[2]);
     if (validDate(candidate)) {
       return {
         value: candidate,
         precision: "day",
         inferred: true,
-        basis: anchor + " / " + mdMatch[0],
+        basis: anchor + " / " + (evidence.get(mdMatch[0]) ?? mdMatch[0]),
       };
     }
   }

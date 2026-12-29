@@ -1,3 +1,4 @@
+import { backupPrequelToWorldbook, PREQUEL_BADGE_MAP } from "./ui-v32-closures.js";
 import { buildPrequelBundle } from "./prequel-bundle.js";
 import { detectEnvCapabilities } from "./env-compat.js";
 import { prequelStore } from "./prequel-store.js";
@@ -102,6 +103,7 @@ function prequelPanel(ui, parent, current) {
   let sequence = 0;
   async function refresh(selected) {
     const ticket = ++sequence;
+    if (refs().length && current()) await prequelWarmup.warmup(j);
     const all = await prequelStore.list();
     if (!current() || ticket !== sequence) return;
     select.replaceChildren();
@@ -124,8 +126,42 @@ function prequelPanel(ui, parent, current) {
       check.checked = ref.enabled;
       check.onchange = () => ui.run(() => save(items.map(r => r === ref ? { ...r, enabled: check.checked } : r)));
       row.append(check, E("span", title(ref.title)));
-      if (!all.some(b => b.bundleId === ref.sourceKey && b.contentHash === ref.contentHash))
-        row.append(E("small", "缺失", "sj-pq-missing"));
+      const local = all.some(b => b.bundleId === ref.sourceKey && b.contentHash === ref.contentHash);
+      let code = prequelWarmup.recoveryStatus(j)?.[ref.refId];
+      if (!local && code === "idb_hit") code = "missing_unverified";
+      const badge = PREQUEL_BADGE_MAP[code] ?? (local ? PREQUEL_BADGE_MAP.idb_hit : PREQUEL_BADGE_MAP.missing_unverified);
+      const state = E("small", badge.label, badge.tone === "ok" ? "sj-pill" : "sj-pq-missing");
+      state.dataset.tone = badge.tone;
+      state.setAttribute("role", "status");
+      row.append(state);
+      if (badge.action) {
+        const label = { backup: "备份世界书", rebackup: "重备份", retry: "重试读取" }[badge.action];
+        const live = () => current() && ticket === sequence && refs().includes(ref);
+        ui.button(row, label, async () => {
+          if (!live()) return;
+          const worldName = j.db.settings.worldName?.trim();
+          const hostApi = j.context();
+          const bundle = await prequelStore.get(ref.sourceKey);
+          if (!live()) return;
+          if (badge.action === "retry" || !bundle) {
+            if (!bundle && worldName && hostApi.loadWorldInfo) {
+              const recovered = await prequelStore.recover(ref, () => hostApi.loadWorldInfo(worldName));
+              if (live() && recovered.bundle) await prequelStore.put(recovered.bundle);
+            }
+            if (!live()) return;
+            prequelWarmup.invalidate(j);
+            return refresh();
+          }
+          if (!worldName) {
+            state.textContent = "请设置世界书";
+            return;
+          }
+          const result = await backupPrequelToWorldbook({ worldName, bundle, ref, hostApi, current: live });
+          if (live()) state.textContent = result.ok ? "已备份" : ({
+            WI_EDITOR_BUSY: "编辑器使用中", WI_READBACK_MISMATCH: "读回不一致",
+          }[result.code] ?? "备份失败");
+        });
+      }
       for (const [label, n] of [["上移", i - 1], ["下移", i + 1]]) {
         ui.button(row, label, () => {
           const next = items.slice();

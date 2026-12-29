@@ -68,3 +68,16 @@ export function runRuntimeSelfCheck(snapshot) {
     cache_and_gates: s,
   } });
 }
+
+export function summarizeHostProbe(report) {
+  const { hostApi: api, runtime } = report ?? {};
+  const markers = [];
+  const noChannel = !api?.ConnectionManagerRequestService && !api?.generateRaw;
+  if (!api?.getContext) markers.push("宿主上下文不可用");
+  if (noChannel) markers.push("缺少独立通道");
+  if (!runtime?.isSecureContext) markers.push("HTTP 非安全上下文");
+  if (!runtime?.indexedDB?.ok) markers.push("IDB 不可用");
+  if (!runtime?.navigatorLocks) markers.push("无 Web Locks");
+  if (!runtime?.cryptoSubtle) markers.push("无 SubtleCrypto");
+  return { status: !api?.getContext || noChannel ? "FAIL" : markers.length ? "WARN" : "PASS", markers };
+}

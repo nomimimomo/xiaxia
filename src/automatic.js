@@ -1,4 +1,4 @@
-import { canAutoDispatch, isSkippedTarget, classifyBatchError, parseRetryAfterMs } from "./batch-resilience.js";
+import { canAutoDispatch, isSkippedTarget, classifyBatchError, parseRetryAfterMs, decideBatchRecovery } from "./batch-resilience.js";
 import {
   activeBranchId,
   isTurnArchived,
@@ -45,7 +45,7 @@ function isContentBlock(e) {
 function isConnectionFailure(e) {
   if (!e) return false;
   const status = errorStatus(e);
-  if (status === 401 || status === 403) return true;
+  if (status === 401 || status === 403 || e?.summaryError?.code === "AUTH_OR_SECRET_MISMATCH") return true;
   if (e.invalidConfig || e.configInvalid || e.code === "INVALID_CONFIG") return true;
   return CONFIG_ERROR_PATTERN.test(String(e.message ?? ""));
 }
@@ -55,17 +55,22 @@ function isTurnFailure(e) {
   return errorStatus(e) === 400 || isContentBlock(e);
 }
 
-function connectionKey(j) {
-  return JSON.stringify([j.epoch, j.owner, j.db.settings.connectionId, j.db.settings.apiMode ?? "", j.db.settings.profile ?? ""]);
+function connectionKey(j, settings = j.db.settings) {
+  return JSON.stringify([j.epoch, j.owner, settings.connectionId, settings.apiMode ?? "", settings.profile ?? ""]);
 }
 
-function markConnectionBlocked(j, conn) {
-  let set = blockedConnections.get(j);
-  if (!set) {
-    set = new Set();
-    blockedConnections.set(j, set);
+export function blockAutomaticConnection(j, settings) {
+  const conn = connectionKey(j, settings);
+  if (conn !== connectionKey(j)) return;
+  const blocked = blockedConnections.get(j) ?? new Set();
+  blocked.add(conn);
+  blockedConnections.set(j, blocked);
+  const q = queues.get(j);
+  if (q?.conn === conn) {
+    q.blocked = true;
+    clearTimeout(q.timer);
+    q.retries.clear();
   }
-  set.add(conn);
 }
 
 export function retryDelay(e, count, now = Date.now()) {
@@ -160,7 +165,7 @@ async function drain(j,q) {
     for (const k of q.retries.keys()) if (!live.has(k)) q.retries.delete(k);
     for (const k of Object.keys(attempts)) if (!live.has(k) && attempts[k]?.state === "done") delete attempts[k];
     for (const turn of turns) {
-      if (!current() || busy()) break;
+      if (!current() || busy() || q.blocked) break;
       if (blockedQueue()) {
         q.remaining = slots;
         break;
@@ -191,17 +196,23 @@ async function drain(j,q) {
         attempts[key].state = result?.status ?? "attempted";
       } catch (e) {
         if (!current() || e?.isCancelled) return;
-        const delay = requestFailed ? retryDelay(e,count) : null;
-        const connFailed = isConnectionFailure(e);
+        const connFailed = q.blocked || isConnectionFailure(e);
+        let delay = requestFailed && !connFailed ? retryDelay(e,count) : null;
+        if (requestFailed && !connFailed && e.summaryError?.code === "RATE_LIMITED" &&
+            !e.pendingSave && e.executed !== true && !isContentBlock(e)) {
+          const next = decideBatchRecovery({ batchSize: 1, rateCount: count - 1, nowMs: Date.now() }, e);
+          if (next.action === "DEFER_RUN") {
+            attempts[key].state = "review";
+            break;
+          }
+          delay = next.delayMs;
+        }
         const turnFailed = !connFailed && isTurnFailure(e);
         attempts[key].state = delay !== null ? "waiting" : (connFailed || turnFailed) ? "blocked" :
           e?.pendingSave ? "pendingSave" : "review";
         if (delay !== null) q.retries.set(key,{count,at:Date.now()+delay});
         if (connFailed) {
-          q.blocked = true;
-          markConnectionBlocked(j, q.conn);
-          clearTimeout(q.timer);
-          q.retries.clear();
+          blockAutomaticConnection(j);
           break;
         }
       }

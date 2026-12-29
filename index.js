@@ -5,7 +5,7 @@ import { hasActiveChat } from "./src/host-bridge.js";
 import { createLazyLoader } from "./src/lazy-loader.js";
 import { APP_VERSION } from "./src/version.js";
 import { mountAnnotations, unmountAnnotations } from "./src/ui-annotations.js";
-import { activeBranchId, KEY } from "./src/model.js";
+import { activeBranchId, KEY } from "./src/model-core.js";
 
 export function subscribe(ctx, name, handler) {
   const type = ctx.eventTypes?.[name], bus = ctx.eventSource;

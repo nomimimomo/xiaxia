@@ -1,5 +1,5 @@
 import { validDate } from "./time.js";
-import * as M from "./model.js";
+import * as M from "./model-core.js";
 import { normalizeKnownBy, buildScopeKey, floorScope } from "./epistemic-partition.js";
 const object = (x) => !!x && typeof x === "object" && !Array.isArray(x);
 const fail = (message) => {

@@ -1,9 +1,11 @@
+import { resolveArchiveRecoveryAction } from "./ui-v32-closures.js";
 import * as M from "./model.js";
 import { formatDateLabel } from "./time.js";
 import { attachmentButton, refreshAnnotations } from "./ui-annotations.js";
 import { memoryRows, sortTimeline } from "./reading.js";
 import { captureAnchor, restoreAnchor } from "./reading-nav.js";
-import { clearArchiveDirtyAfterRebuild } from "./correction.js";
+import { floorScope, blockedArchive } from "./epistemic-partition.js";
+import { assertRebuildAllowed, clearArchiveDirtyAfterRebuild } from "./correction.js";
 import { filterSummariesForView, applyPromiseResolution, PROMISE_ACTIONS_BY_KIND, getPromiseFactKind } from "./pov-promises.js";
 import { filterAuthorizedEntries, extractQuickFilterFacets, applyMemoryQuickFilter } from "./memory-filter.js";
 import { resolveEntryToFloor } from "./jump-resolver.js";
@@ -529,6 +531,22 @@ export function renderEditable(ui, parent, rec) {
   return text;
 }
 
+// A locked summary can only be rebuilt from surviving, unchanged sources.
+// Never carry the blocked narrative or a removed floor into the replacement.
+function lockedPreview(db, a) {
+  if (!a.sources?.length || a.valid === false || a.displayOnly || !a.id ||
+      (a.branchId ?? M.DEFAULT_BRANCH_ID) !== M.activeBranchId(db)) return null;
+  const byId = new Map(db.records.map(r => [r.id, r]));
+  const scope = a.scopeKey?.replace(/^(month|year):[^:]+:/, "") ?? "public";
+  const records = a.sources.map(ref => byId.get(ref.id));
+  if (records.some((r, i) => !M.contextEligible(db, r) || blockedArchive(r) ||
+      r.revision == null || r.revision !== a.sources[i].revision ||
+      floorScope(r).scopeKey !== scope || a.dirtyRecordIds?.includes(r.id))) return null;
+  if (scope !== "public" && floorScope(a).scopeKey !== scope) return null;
+  const text = sortTimeline(records).map(r => M.stripThinkAndReasoning(r.text)).join("\n");
+  return text.trim() ? { text, sources: a.sources.map(({ id, revision }) => ({ id, revision })) } : null;
+}
+
 export function renderArchiveCard(ui, parent, periodOrArchive) {
   const a =
     typeof periodOrArchive === "object"
@@ -548,7 +566,50 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
     (Array.isArray(a.dirtyRecordIds) && a.dirtyRecordIds.length > 0);
   const isLocked = Boolean(a.manual || a.protected || a.manualLock);
   let compareBox = null;
-  if (isDirty) {
+  const recovery = resolveArchiveRecoveryAction(a);
+  if (recovery && !ui.isReadonly()) {
+    const j = ui.j, epoch = j.epoch, revision = j.db.revision;
+    let preview;
+    const run = async confirmed => {
+      if (ui.isReadonly() || ui.j !== j || j.epoch !== epoch || j.db.revision !== revision ||
+          !j.db.archives.includes(a) || resolveArchiveRecoveryAction(a)?.mode !== recovery.mode ||
+          a.imported || (isLocked && !confirmed)) return;
+      if (isLocked) {
+        if (!preview) throw Error("无可核验来源");
+        return j.change(db => {
+          assertRebuildAllowed(a, { force: confirmed });
+          if (db.archives.find(x => x.id === a.id || x.scopeKey === a.id || x.period === a.id) !== a ||
+              JSON.stringify(lockedPreview(db, a)) !== JSON.stringify(preview) ||
+              !clearArchiveDirtyAfterRebuild(db, a.id, preview).cleared) throw Error("来源已变化");
+          a.errata = [];
+        }, "确认重算锁定归档");
+      }
+      if (!a.period || a.kind === "range") throw Error("无法按年月重算");
+      const scopeKey = a.scopeKey || ((a.period.length === 4 ? "year:" : "month:") + a.period + ":public");
+      if (a.branchId && a.branchId !== M.activeBranchId(j.db)) throw Error("存档分支已变化");
+      if ((!a.scopeKey || a.scopeKey.endsWith(":public")) &&
+          (a.scopeKind === "restricted" || a.restricted || a.epistemic?.restricted ||
+           a.knownBy?.length || a.epistemic?.knownBy?.length)) throw Error("需核对可见范围");
+      return j.archive(a.period, { isGroup: true, scopeKey, saveDraft: true });
+    };
+    head.className += " sj-closure-row";
+    const trigger = ui.button(head, recovery.badge, () => {
+      if (!isLocked) return run(false);
+      compareBox.hidden = !compareBox.hidden;
+    });
+    trigger.className = "sj-pill sj-pill--dirty";
+    if (isLocked) {
+      compareBox = E("div", null, "sj-closure-row");
+      compareBox.hidden = true;
+      compareBox.dataset.sjLockConfirm = "true";
+      preview = lockedPreview(j.db, a);
+      const diff = E("span", preview ? "原文 → " + preview.text : "无可核验来源");
+      diff.title = diff.textContent;
+      compareBox.append(diff);
+      ui.button(compareBox, "确认重算", () => compareBox.hidden ? undefined : run(true))
+        .disabled = !preview;
+    }
+  } else if (!recovery && isDirty) {
     const syncBtn = E("button", "需同步", "sj-pill sj-pill--dirty");
     syncBtn.type = "button";
     syncBtn.dataset.sjSyncPeriod = a.period || a.id;
@@ -577,7 +638,8 @@ export function renderArchiveCard(ui, parent, periodOrArchive) {
         : "关联来源已变化 · 暂不参与上下文",
     ),
   );
-  if (isDirty && isLocked) {
+  if (recovery && compareBox) card.append(compareBox);
+  if (!recovery && isDirty && isLocked) {
     compareBox = E("div", undefined, "sj-compare");
     compareBox.dataset.sjLockConfirm = "true";
     compareBox.hidden = true;

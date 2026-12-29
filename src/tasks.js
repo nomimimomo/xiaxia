@@ -1,8 +1,9 @@
 import { evaluateCommitGate } from "./commit-gate.js";
 import { extractCleanNarrative } from "./narrative-cleaner.js";
 import { canAutoDispatch, classifyBatchError, createBatchControllerState, isSkippedTarget,
-  stepBatchController, transitionQueueState } from "./batch-resilience.js";
-import { resumeAutomatic } from "./automatic.js";
+  stepBatchController, transitionQueueState, decideBatchRecovery, sleepWithAbort } from "./batch-resilience.js";
+import { resumeAutomatic, blockAutomaticConnection } from "./automatic.js";
+import { classifySummaryError } from "./summary-channel.js";
 import { planBackfillWaves, advanceBackfillBudget } from "./backfill-planner.js";
 import { journalPresence } from "./group-presence.js";
 import { floorScope, visibleFloor } from "./epistemic-partition.js";
@@ -1202,7 +1203,7 @@ async function runSummaryTaskInner(
   const cap = scheduling.maxCallsPerRun ?? task.backfill?.maxCallsPerRun;
   let budget = task.backfill && cap != null
     ? { callsRemaining: Number.isSafeInteger(cap) && cap > 0 ? cap : 0 } : null;
-  if (task.backfill) delete task.pausedReason;
+  delete task.pausedReason;
   const runToken = executionToken;
   const assert = () => {
     j.assert();
@@ -1333,6 +1334,7 @@ async function runSummaryTaskInner(
 
       const pendingInBatch = [...batchTargets];
       let batchHadError = false;
+      let recovery;
 
       while (pendingInBatch.length && !j.stopped && j.runToken === runToken) {
         if (budget?.callsRemaining === 0) {
@@ -1451,6 +1453,8 @@ async function runSummaryTaskInner(
         let lastRaw = "";
         let dispatched = false;
         const keys = group.map(x => x.target.compositeKey);
+        const attempt = recovery?.key === keys[0] ? recovery : {};
+        recovery = undefined;
         const isolate = (reason, uncertain = false) => {
           const list = uncertain ? (task.uncertainBatches ??= []) : (task.quarantinedDrafts ??= []);
           list.push({ keys, floorRange: [firstFloor, lastFloor],
@@ -1467,6 +1471,18 @@ async function runSummaryTaskInner(
         };
         try {
           const systemPrompt = input.slice(0, input.lastIndexOf("\n"));
+          if (attempt.delayMs) {
+            const controller = new AbortController();
+            try {
+              const wait = sleepWithAbort(attempt.delayMs, controller.signal);
+              await (j.raceCancel ? j.raceCancel(wait) : wait);
+            } finally {
+              controller.abort();
+            }
+            pendingInBatch.unshift(...group.map(x => x.target));
+            recovery = { ...attempt, delayMs: 0 };
+            continue;
+          }
           assert();
           const suspended = batchPaused();
           while (batchPaused() && !j.stopped && !j.paused && j.runToken === runToken) {
@@ -1487,9 +1503,10 @@ async function runSummaryTaskInner(
           const previousResponse = j.lastResponse;
           if (budget) budget = advanceBackfillBudget(budget);
           dispatched = true;
-          const response = j.raceCancel
-            ? await j.raceCancel(j.request(input, s, systemPrompt))
-            : await j.request(input, s, systemPrompt);
+          const requestSettings = attempt.action === "RETRY_BOOSTED"
+            ? { ...s, outputBudget: attempt.effectiveMaxTokens } : s;
+          const pending = j.request(input, requestSettings, systemPrompt);
+          const response = await (j.raceCancel ? j.raceCancel(pending) : pending);
           assert();
           dispatched = false;
           const raw = typeof response === "string" ? response : response?.text;
@@ -1706,15 +1723,46 @@ async function runSummaryTaskInner(
             break;
           }
           assert();
-          batchHadError = true;
           const info = classifyBatchError(e, { wasDispatched: dispatched });
-          if (dispatched && info.kind === "uncertain_in_flight") {
+          if (dispatched) {
+            const summary = e.summaryError ?? classifySummaryError(e);
+            const managed = ["RATE_LIMITED", "REASONING_EXHAUSTED", "NETWORK_OR_CORS"].includes(summary.code);
+            const next = decideBatchRecovery({ ...attempt, batchSize: group.length, outputBudget: s.outputBudget },
+              { ...e, summaryError: summary, message: e.message, nowMs: Date.now(),
+                timeout: e.code === "ETIMEDOUT" || e.timeout },
+              budget ? { callsUsed: cap - budget.callsRemaining, maxCallsPerRun: cap } : {});
+            if (next.action === "TRIP_CIRCUIT") {
+              blockAutomaticConnection(j, s);
+              j.paused = true;
+              task.pausedReason = "connection_blocked";
+            } else if (managed && !e.pendingSave && e.executed !== true &&
+                (info.kind !== "uncertain_in_flight" || e.executed === false || next.reasonTag === "CORS") &&
+                !(resolvedTrigger === "auto" && (summary.code === "RATE_LIMITED" || info.kind === "rate_limit"))) {
+              if (next.action === "STOP_BUDGET_EXHAUSTED" || next.action === "DEFER_RUN") {
+                task.pausedReason = next.action === "DEFER_RUN" ? "rate_limited" : "budget_cap";
+                j.paused = true;
+                break;
+              }
+              if (next.action === "QUARANTINE") {
+                isolate(next.reasonTag);
+                continue;
+              }
+              if (["RETRY_BOOSTED", "SPLIT_AND_RETRY", "RETRY_BACKOFF"].includes(next.action)) {
+                if (next.batchSize < group.length) limit = next.batchSize;
+                recovery = { ...next, key: keys[0] };
+                pendingInBatch.unshift(...group.map(x => x.target));
+                continue;
+              }
+            }
+          }
+          batchHadError = true;
+          if (dispatched && !j.paused && info.kind === "uncertain_in_flight") {
             isolate("请求结果待确认", true);
             requestError = e;
             j.paused = true;
             break;
           }
-          if (dispatched && (info.shouldHalveBatch || /^(length|max_tokens)$/i.test(e.finishReason))) {
+          if (dispatched && !j.paused && (info.shouldHalveBatch || /^(length|max_tokens)$/i.test(e.finishReason))) {
             shrink();
             continue;
           }

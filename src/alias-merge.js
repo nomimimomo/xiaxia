@@ -3,7 +3,8 @@ import { BoundedUndoStack, MAX_UNDO_PATCH_BYTES } from "./undo-stack.js";
 export { revertAliasMerge } from "./undo-stack.js";
 
 export const MAX_ALIASES = 6;
-const HONORIFIC_SUFFIX_RE = /(?:先生|小姐|女士|大人|老师|师傅|阁下|殿下|陛下)$/;
+const HONORIFIC_SUFFIX_RE = /(?:先生|小姐|女士|大人|老师|师傅|阁下|殿下|陛下|さん|くん|ちゃん|様|-(?:san|kun|chan|sama|sensei))$/i;
+const HONORIFIC_PREFIX_RE = /^(?:mr|mrs|ms|miss|dr|prof|sir|lady|lord|captain)\.?\s+/i;
 
 export function normalizeEntityName(value) {
   const cleaned = cleanPlaceholder(value);
@@ -11,10 +12,16 @@ export function normalizeEntityName(value) {
   return normalizeText(cleaned);
 }
 
+export function normalizeHonorificBase(rawName) {
+  const name = normalizeEntityName(rawName);
+  const base = stripHonorific(name);
+  return { base, stripped: base !== name };
+}
+
 export function stripHonorific(normName) {
-  if (!normName || normName.length <= 2) return normName;
-  const stripped = normName.replace(HONORIFIC_SUFFIX_RE, "").trim();
-  return stripped.length >= 2 ? stripped : normName;
+  if (!normName) return normName;
+  const candidate = normName.replace(HONORIFIC_PREFIX_RE, "").replace(HONORIFIC_SUFFIX_RE, "").trim();
+  return /\p{L}/u.test(candidate) ? candidate : normName;
 }
 
 export function mergeAliases(existing = [], extras = []) {

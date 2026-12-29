@@ -1,3 +1,4 @@
+import { sanitizeHostProbeReport } from "./host-probe.js";
 import { classifyHiddenFloorOwner, classifyThirdPartyMounts } from "./third-party-probe.js";
 
 function ownershipCounts(host, stats) {
@@ -206,6 +207,8 @@ export function buildSanitizedDiagnosticReport(journal, hostMeta = {}, runtimeSt
     })),
   };
 
+  const hostProbe = runtimeStats?.hostProbe ?? hostMeta?.hostProbe;
+  if (hostProbe != null) report.hostProbe = sanitizeHostProbeReport(hostProbe);
   const json = JSON.stringify(report, null, 2);
   const scan = assertDiagnosticReportSafe(json, collectLeakProbes(journal, hostMeta));
   if (!scan.safe) {

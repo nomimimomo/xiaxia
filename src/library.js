@@ -1,4 +1,5 @@
 import { KEY } from "./model.js";
+import { buildChatOwnerKey } from "./branch-clone.js";
 import {
   normalizeCharacterId,
   normalizeChatFileName,
@@ -35,25 +36,131 @@ function parseTimestamp(value) {
   return 0;
 }
 
+function scalar(value) {
+  return typeof value === "string" || typeof value === "number" ? value : null;
+}
+
 function inspectJournalStatus(meta) {
   const db = meta?.[KEY];
   if (!db || typeof db !== "object") return null;
-  const recordCount = Array.isArray(db.records)
-    ? db.records.filter((r) => r && r.valid !== false && !r.retired).length
-    : 0;
-  const archiveCount = Array.isArray(db.archives)
-    ? db.archives.filter((a) => a && a.valid !== false).length
-    : 0;
+  let recordCount = 0, archiveCount = 0, latestDate = "";
+  for (const r of Array.isArray(db.records) ? db.records : []) {
+    if (!r || r.valid === false || r.retired) continue;
+    recordCount++;
+    const date = r.date?.value ?? r.date;
+    if (typeof date === "string" && /^\d{4}(-\d{2}){0,2}$/.test(date) && date > latestDate)
+      latestDate = date;
+  }
+  for (const a of Array.isArray(db.archives) ? db.archives : [])
+    if (a && a.valid !== false && !a.retired) archiveCount++;
+  const fork = db.forkedFrom;
   return {
+    hasJournal: true, bookId: scalar(db.bookId), updatedAt: scalar(db.updatedAt),
+    latestDate: latestDate || null,
+    forkedFrom: fork && typeof fork === "object" ? Object.freeze({
+      parentOwner: scalar(fork.parentOwner), parentBookId: scalar(fork.parentBookId),
+      mainChat: scalar(fork.mainChat), detectedAt: scalar(fork.detectedAt), reason: scalar(fork.reason),
+    }) : null,
     organized: recordCount > 0 || archiveCount > 0,
     recordCount,
     archiveCount,
   };
 }
 
+export function shelfConcurrency() {
+  return globalThis.matchMedia?.("(pointer: coarse), (max-width: 768px)")?.matches ? 2 : 3;
+}
+
+export function createLibraryReader({ concurrency = 2, maxLru = 64, fetchChat }) {
+  const limit = Math.max(1, Math.min(8, Math.trunc(concurrency) || 2));
+  const capacity = Math.max(0, Math.trunc(maxLru) || 0);
+  const cache = new Map(), queue = new Set(), groups = new Map();
+  let active = 0;
+
+  function detach(job) {
+    const group = groups.get(job.signal);
+    if (!group) return;
+    group.jobs.delete(job);
+    if (!group.jobs.size) {
+      job.signal.removeEventListener("abort", group.abort);
+      groups.delete(job.signal);
+    }
+  }
+
+  async function run(job) {
+    try {
+      const rows = await fetchChat(job.book, job.signal);
+      if (job.signal?.aborted) return;
+      const overview = Object.freeze(inspectJournalStatus(rows?.[0]?.chat_metadata) ?? {
+        hasJournal: false, bookId: null, recordCount: 0, archiveCount: 0,
+        latestDate: null, forkedFrom: null, updatedAt: null, organized: false,
+      });
+      cache.set(job.key, { owner: job.owner, overview });
+      if (cache.size > capacity) cache.delete(cache.keys().next().value);
+      job.resolve(overview);
+    } catch (error) {
+      job.reject(error);
+    } finally {
+      detach(job);
+      active--;
+      drain();
+    }
+  }
+
+  function drain() {
+    while (active < limit && queue.size) {
+      const job = queue.values().next().value;
+      queue.delete(job);
+      active++;
+      void run(job);
+    }
+  }
+
+  function read(book, options = {}) {
+    const signal = options?.signal ?? (options?.addEventListener ? options : undefined);
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const key = [book.fileName ?? book.chatId, book.fileSize, book.chatItems ?? book.messageCount,
+      book.lastMes ?? book.lastModified].join("|");
+    const owner = buildChatOwnerKey({
+      characterId: book.avatar || book.characterId, groupId: book.groupId, chatId: book.chatId,
+    });
+    const hit = cache.get(key);
+    if (hit?.owner === owner) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return Promise.resolve(hit.overview);
+    }
+    return new Promise((resolve, reject) => {
+      const job = { book, key, owner, signal, resolve, reject };
+      if (signal) {
+        if (!groups.has(signal)) {
+          const jobs = new Set();
+          const abort = () => {
+            groups.delete(signal);
+            for (const item of jobs) {
+              queue.delete(item);
+              item.reject(signal.reason);
+            }
+            jobs.clear();
+          };
+          groups.set(signal, { jobs, abort });
+          signal.addEventListener("abort", abort, { once: true });
+        }
+        groups.get(signal).jobs.add(job);
+      }
+      queue.add(job);
+      drain();
+    });
+  }
+  return { read, get pending() { return queue.size; }, get size() { return cache.size; } };
+}
+
 export function rememberBookStatus(kind, ownerRef, chatId, meta) {
   const status = inspectJournalStatus(meta);
-  if (status) statusCache.set(bookKey(kind, ownerRef, chatId), status);
+  const key = bookKey(kind, ownerRef, chatId);
+  statusCache.delete(key);
+  if (status) statusCache.set(key, status);
+  if (statusCache.size > 64) statusCache.delete(statusCache.keys().next().value);
 }
 
 export function isSameBook(ctx, book) {
@@ -74,24 +181,59 @@ export function isSameBook(ctx, book) {
   return cid !== null && String(cid) === String(book.characterId);
 }
 
-async function runPool(items, concurrency, worker) {
-  const queue = items.slice();
+async function runPool(items, concurrency, signal, worker) {
+  let cursor = 0;
   const runners = Array.from(
-    { length: Math.min(concurrency, queue.length) },
+    { length: Math.min(concurrency, items.length) },
     async () => {
-      while (queue.length) {
-        const item = queue.shift();
-        await worker(item);
+      while (cursor < items.length) {
+        signal?.throwIfAborted();
+        await worker(items[cursor++]);
       }
     },
   );
   await Promise.all(runners);
+  signal?.throwIfAborted();
+}
+
+// JournalUI.refreshShelf renders synchronously just before calling listBooks(ctx).
+// Bridge that one call without attaching request state to the host context.
+const listings = new WeakMap();
+export function bindShelfListing(ctx, signal, previousBooks) {
+  const key = ctx.characters ?? ctx;
+  const entry = { signal, previousBooks };
+  listings.set(key, entry);
+  queueMicrotask(() => {
+    if (listings.get(key) === entry) listings.delete(key);
+  });
 }
 
 export async function listBooks(ctx, options = {}) {
+  const key = ctx?.characters ?? ctx;
+  const listing = options.signal ? null : listings.get(key);
+  if (listing) listings.delete(key);
+  const signal = options.signal ?? listing?.signal;
+  if (!signal) return collectBooks(ctx, options);
+  let abort;
+  try {
+    signal.throwIfAborted();
+    const cancelled = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    return await Promise.race([collectBooks(ctx, options, signal), cancelled]);
+  } catch (error) {
+    if (listing && signal.aborted) return listing.previousBooks;
+    throw error;
+  } finally {
+    if (abort) signal.removeEventListener("abort", abort);
+  }
+}
+
+async function collectBooks(ctx, options, signal) {
   const headers = ctx?.getRequestHeaders?.() ?? {};
   const fetchFn = options.fetch ?? globalThis.fetch;
-  const concurrency = Math.max(1, Math.min(8, Number(options.concurrency) || 5));
+  const concurrency = Math.max(1, Math.min(8, Number(options.concurrency) || shelfConcurrency()));
   const books = [];
   const seen = new Set();
 
@@ -119,17 +261,22 @@ export async function listBooks(ctx, options = {}) {
     );
     if (seen.has(key)) return;
     seen.add(key);
-    const cached = statusCache.get(key) ?? entry._status ?? null;
+    const isCurrent = isSameBook(ctx, entry);
+    const cached = (isCurrent ? statusCache.get(key) : entry._status ?? statusCache.get(key)) ?? null;
     const organized = !!cached?.organized;
     const recordCount = cached?.recordCount ?? 0;
     const archiveCount = cached?.archiveCount ?? 0;
-    const isCurrent = isSameBook(ctx, entry);
     books.push({
+      ...cached,
       id: key,
       kind: entry.kind,
       title: entry.title || entry.chatId,
       chatId: entry.chatId,
       fileName: entry.fileName || entry.chatId,
+      fileSize: entry.fileSize,
+      chatItems: entry.messageCount,
+      lastMes: entry.lastMes,
+      hasOverview: !!entry._status || isCurrent,
       characterId: entry.characterId ?? null,
       characterName: entry.characterName || (entry.kind === "group" ? "群组存档" : "角色存档"),
       avatar: entry.avatar || "",
@@ -150,16 +297,18 @@ export async function listBooks(ctx, options = {}) {
     const entries = characters
       .map((ch, index) => ({ ch, index }))
       .filter(({ ch }) => ch && typeof ch === "object" && ch.avatar);
-    await runPool(entries, concurrency, async ({ ch, index }) => {
+    await runPool(entries, concurrency, signal, async ({ ch, index }) => {
       try {
         const res = await fetchFn("/api/characters/chats", {
+          signal,
           method: "POST",
           cache: "no-store",
           headers,
           body: JSON.stringify({ avatar_url: ch.avatar }),
         });
-        if (!res?.ok) return;
+        if (signal?.aborted || !res?.ok) return;
         const raw = await res.json();
+        if (signal?.aborted) return;
         if (!raw || typeof raw !== "object" || raw.error === true) return;
         const list = Array.isArray(raw) ? raw : Object.values(raw);
         for (const item of list) {
@@ -171,6 +320,8 @@ export async function listBooks(ctx, options = {}) {
             title: chatId,
             chatId,
             fileName: String(item.file_name),
+            fileSize: item.file_size ?? item.fileSize,
+            lastMes: item.last_mes ?? item.lastModified,
             characterId: index,
             characterName: ch.name || "未命名角色",
             avatar: ch.avatar,
@@ -261,11 +412,11 @@ export async function listBooks(ctx, options = {}) {
   return books;
 }
 
-export async function readBook(ctx, book, options = {}) {
+export async function fetchBookRows(ctx, book, options = {}) {
   if (!book || !book.chatId) throw Error("未指定要翻阅的存档");
   const fetchFn = options.fetch ?? globalThis.fetch;
   if (typeof fetchFn !== "function") throw Error("当前环境缺少网络读取能力");
-  const headers = ctx?.getRequestHeaders?.() ?? {};
+  const headers = options.headers ?? ctx?.getRequestHeaders?.() ?? {};
   const isGroup = book.kind === "group";
   const endpoint = isGroup ? "/api/chats/group/get" : "/api/chats/get";
   const payload = isGroup
@@ -276,13 +427,20 @@ export async function readBook(ctx, book, options = {}) {
         avatar_url: book.avatar || "",
       };
   const response = await fetchFn(endpoint, {
+    signal: options.signal,
     method: "POST",
     cache: "no-store",
     headers,
     body: JSON.stringify(payload),
   });
   if (!response?.ok) throw Error("无法读取该存档：" + (response?.status ?? "网络错误"));
-  const raw = await response.json();
+  return response.json();
+}
+
+export async function readBook(ctx, book, options = {}) {
+  const headers = ctx?.getRequestHeaders?.() ?? {};
+  const isGroup = book?.kind === "group";
+  const raw = await fetchBookRows(ctx, book, { ...options, headers });
   const { chatMetadata, messages } = splitChatFile(raw);
   const ownerRef = isGroup ? book.groupId : book.avatar || book.characterId;
   rememberBookStatus(book.kind, ownerRef, book.chatId, chatMetadata);

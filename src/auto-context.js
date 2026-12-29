@@ -6,6 +6,84 @@ import { canSpeakerKnowWithSources } from "./epistemic.js";
 import { recallNaturalMemories } from "./recall.js";
 import { journalPresence } from "./group-presence.js";
 
+const messageId = m => m?.extra?.storyJournalId;
+
+// coreChat may omit hidden messages, expand tools or rewrite prompt text.
+// Resolve its last identifiable message in live coordinates, never by ordinal.
+export function resolveInterceptorPolicy(type, chatArg, liveChat) {
+  const dryRun = type === "dry_run" || type?.dryRun === true;
+  const kind = dryRun ? "dry_run" : type ?? "normal";
+  const policy = {
+    type: kind, dryRun, clear: kind === "quiet" || kind === "impersonate",
+    allowSideEffects: kind === "normal" || kind === "group_chat",
+    floorLimit: Infinity,
+  };
+  if (kind !== "regenerate" && kind !== "swipe") return policy;
+  const live = Array.isArray(liveChat) ? liveChat : [];
+  const request = Array.isArray(chatArg) ? chatArg : live;
+  policy.floorLimit = 0;
+  if (!request.length || !live.length) return policy;
+  const ids = new Map();
+  for (let i = 0; i < live.length; i++) {
+    const id = messageId(live[i]);
+    if (id) ids.set(id, ids.has(id) ? -1 : i);
+  }
+  let fingerprints;
+  const fingerprint = m => (m?.is_user ? "u" : "a") + m?.mes;
+  for (let i = request.length - 1; i >= 0; i--) {
+    const m = request[i], id = messageId(m);
+    if (!id && !m?.mes) continue;
+    if (!id && !fingerprints) {
+      fingerprints = new Map();
+      for (let k = 0; k < live.length; k++) {
+        const key = fingerprint(live[k]);
+        fingerprints.set(key, fingerprints.has(key) ? -1 : k);
+      }
+    }
+    const index = id ? ids.get(id) : fingerprints.get(fingerprint(m));
+    if (index == null || index < 0) continue;
+    const target = index === live.length - 1;
+    // A transformed predecessor is still a valid anchor when the target is gone.
+    const omit = !String(m?.mes ?? "").trim() || (target && (!live[index].is_user || m.mes !== live[index].mes));
+    policy.floorLimit = index + (omit ? 0 : 1);
+    break;
+  }
+  return policy;
+}
+
+export function filterRecordsForInterceptorChat(records, policy, chatArg) {
+  if (policy.clear) return [];
+  if (!Number.isFinite(policy.floorLimit)) return records;
+  if (Array.isArray(chatArg) && !chatArg.length) return [];
+  return records.filter(r => (r.floorEnd ?? r.floorRange?.[1] ?? r.index ?? r.floor ?? -1) < policy.floorLimit &&
+    !r.sourceFloors?.some(f => f >= policy.floorLimit));
+}
+
+export function interceptorView(j, policy, chatArg) {
+  const c = j.context();
+  const view = Object.create(j);
+  if (Object.hasOwn(j, "activeSpeaker")) view.activeSpeaker = j.activeSpeaker;
+  view.db = { ...j.db, settings: { ...j.db.settings } };
+  if (policy.type === "continue") view.db.settings.window = Math.max(1, Number(view.db.settings.window) || 0);
+  if (!Number.isFinite(policy.floorLimit)) return view;
+  const chat = (c.chat ?? []).slice(0, policy.floorLimit);
+  view.context = () => ({ ...c, chat });
+  view.src = j.src.filter(s => s.index < policy.floorLimit);
+  const allowed = new Set(view.src.filter(s => {
+    const m = chat[s.index];
+    return m && (!messageId(m) || messageId(m) === s.id) && (s.raw == null || s.raw === m.mes);
+  }).map(s => s.id));
+  const filter = rows => filterRecordsForInterceptorChat(rows ?? [], policy, chatArg);
+  view.db.records = filter(j.db.records).filter(r =>
+    (!r.sourceId || allowed.has(r.sourceId)) && (r.sourceIds ?? []).every(id => allowed.has(id)));
+  const kept = new Set(view.db.records.map(r => r.id));
+  // Rebuild derived recall items from the projected records only.
+  delete view.db.allRecallableItems;
+  for (const key of ["archives", "events", "anniversaries"]) {
+    view.db[key] = filter(j.db[key]).filter(r => (r.sources ?? []).every(ref => kept.has(ref.id ?? ref)));
+  }
+  return view;
+}
 
 function fnvMixStr(h, value) {
   if (value === undefined || value === null || value === "") return h;
@@ -173,7 +251,7 @@ export function planKey(j) {
   return `${JSON.stringify([scope, settings])}|${digestHex}|r${records?.length ?? 0}a${archives?.length ?? 0}e${events?.length ?? 0}n${anniversaries?.length ?? 0}s${src.length}`;
 }
 
-export async function contextPlan(j, available = null) {
+export async function contextPlan(j, available = null, explainPrequels = null) {
   const s = j.db.settings;
   const channel = s.deliveryMode === "note" ? "note"
     : s.deliveryMode === "world" ? "world"
@@ -335,6 +413,9 @@ export async function contextPlan(j, available = null) {
       const total = await c.getTokenCountAsync(joined);
       if (prequelWarmup.isCurrent(j, past) && JSON.stringify(scope) === JSON.stringify(planScope(j)) &&
           Number.isFinite(total) && total >= 0 && total <= allowance) {
+        if (explainPrequels) plan.prequels = explainPrequels(past, section, {
+          activeSpeaker, isGroupChat, allowance, currentLayers, currentTokens: finalTokens,
+        });
         finalText = joined;
         finalTokens = total;
       }

@@ -451,7 +451,7 @@ async function initialize() {
   );
 
   globalThis.storyJournalHandoff = (chat, contextSize, abort, type) =>
-    handoff(journal, chat, contextSize, type);
+    handoff(journal, chat, contextSize, type, typeof abort === "boolean" ? { dryRun: abort } : {});
 
   journal.regexScripts = async () => {
     const { getRegexScripts } = await import(

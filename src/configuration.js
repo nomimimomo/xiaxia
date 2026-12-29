@@ -4,6 +4,7 @@ import { detectEnvCapabilities } from "./env-compat.js";
 import { prequelStore } from "./prequel-store.js";
 import { prequelWarmup } from "./context-prequel.js";
 import { validatePrequelRefs } from "./prequel.js";
+import { measureDbStorageBreakdown, planStorageSlimming, runSealAndSlimTx } from "./storage-slimming.js";
 import { cleanPlaceholder } from "./epistemic.js";
 import * as M from "./model.js";
 import { rollbackMigrationSnapshot } from "./recovery-v2.js";
@@ -62,9 +63,85 @@ function clearSettingsDrafts(ui) {
   }
 }
 
+function storageBar(ui, box, current) {
+  const j = ui.j, bar = E("div", null, "sj-slim-bar");
+  let busy = false;
+  function render(confirm = false) {
+    bar.remove?.();
+    if (typeof bar.replaceChildren === "function") bar.replaceChildren();
+    else if (Array.isArray(bar.children)) bar.children.length = 0;
+    if (!box.open || !current()) return;
+    const db = j.db, revision = db.revision, hostApi = j.context();
+    const { level, ratio } = measureDbStorageBreakdown(db);
+    const plan = planStorageSlimming(db, hostApi.chat);
+    if (level === "ok" && !plan.reclaimableBytes) return;
+    const size = (plan.reclaimableBytes / 1024).toFixed(1) + " KB";
+    const label = E("span", confirm && plan.eligible
+      ? `封存 #${plan.floorRange.join("–#")} → 释放 ${size}`
+      : `存储 ${Math.round(ratio * 100)}% · 可释 ${size}`);
+    label.title = label.textContent;
+    bar.append(label);
+    box.querySelector("summary").after(bar);
+    const button = (text, click) => {
+      const b = E("button", text);
+      b.type = "button";
+      b.onclick = click;
+      bar.append(b);
+      return b;
+    };
+    if (!confirm || !plan.eligible) {
+      button("封卷瘦身", () => render(true)).disabled = !plan.reclaimableBytes || busy;
+      return;
+    }
+    const worldName = db.settings.worldName?.trim();
+    const live = () => current() && j.db === db && db.revision === revision &&
+      db.settings.worldName?.trim() === worldName && !j.busy;
+    const assertEpoch = () => {
+      if (!live() || JSON.stringify(planStorageSlimming(db, j.context().chat)) !== JSON.stringify(plan))
+        throw Error("存档已变化，请重新确认");
+    };
+    const submit = button("确认封卷", () => ui.run(async () => {
+      if (busy) return;
+      if (!worldName) throw Error("请先设置备份世界书");
+      if (typeof hostApi?.loadWorldInfo !== "function" || typeof hostApi?.saveWorldInfo !== "function")
+        throw Error("当前酒馆不支持世界书备份，暂不删减记录");
+      busy = submit.disabled = cancel.disabled = true;
+      try {
+        await runSealAndSlimTx({
+          getSnapshot: () => db, assertEpoch,
+          commitDb: (next, { reason }) => j.change(target => {
+            assertEpoch();
+            target.records = next.records;
+            target.archives = next.archives;
+            target.tombstones = next.tombstones;
+            target.settings.prequelRefs = next.settings.prequelRefs;
+            prequelWarmup.invalidate(j);
+          }, reason, {}), // Avoid copying sealed records back into the persistent undo log.
+        }, plan, {
+          saveBundleToIdb: async bundle => await prequelStore.put(bundle) && prequelStore.mode === "indexedDB",
+          readBundleFromIdb: async key => {
+            const value = await prequelStore.get(key);
+            return prequelStore.mode === "indexedDB" ? value : null;
+          },
+          writeWorldInfoBackup: options => backupPrequelToWorldbook({
+            ...options, worldName, hostApi, current: live,
+          }),
+        });
+      } finally {
+        busy = false;
+        render();
+      }
+    }));
+    const cancel = button("取消", () => render());
+  }
+  box.addEventListener("toggle", () => render());
+  return render;
+}
+
 function prequelPanel(ui, parent, current) {
   const j = ui.j;
   const box = disclosure(parent, "前传卷", false, "sj-prequel", "settings:prequel");
+  const updateStorage = storageBar(ui, box, current);
   const actions = E("div", null, "sj-pq-row"), rows = E("div");
   const select = E("select");
   select.setAttribute("aria-label", "前传卷");
@@ -102,6 +179,7 @@ function prequelPanel(ui, parent, current) {
   box.append(actions, rows);
   let sequence = 0;
   async function refresh(selected) {
+    updateStorage();
     const ticket = ++sequence;
     if (refs().length && current()) await prequelWarmup.warmup(j);
     const all = await prequelStore.list();

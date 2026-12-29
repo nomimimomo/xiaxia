@@ -1,4 +1,6 @@
 import * as M from "./model.js";
+import { exportJournalMarkdown } from "./journal-markdown.js";
+export { exportJournalMarkdown };
 import { stalePeriods, pendingBuckets } from "./organize.js";
 import { runSummaryTask } from "./tasks.js";
 import { archiveInput } from "./archive.js";

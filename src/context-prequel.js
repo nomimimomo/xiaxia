@@ -80,7 +80,11 @@ export function createPrequelWarmupController(store = prequelStore, options = {}
       state.promise = (async () => {
         if (!validatePrequelRefs(refs) || (group && !speaker)) return [];
         const status = Object.create(null);
-        const lookup = options.backupLookup ?? options.worldbookLoader ?? j.backupLookup ?? j.worldbookLoader;
+        const hostCtx = j.context?.();
+        const worldName = j.db?.settings?.worldName?.trim();
+        const loadWI = hostCtx?.loadWorldInfo;
+        const lookup = options.backupLookup ?? options.worldbookLoader ?? j.backupLookup ?? j.worldbookLoader ??
+          (worldName && typeof loadWI === "function" ? () => loadWI(worldName) : undefined);
         const groups = await Promise.all(refs.filter(r => r.enabled).map(async ref => {
           status[ref.refId] = "missing_unverified";
           try {

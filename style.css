@@ -287,3 +287,6 @@ html.sj-modal-open,html.sj-modal-open body,#sj-journal,#sj-journal .sj-scroll{ov
 #sj-journal .sj-closure-row>:is(h3,span){min-width:0;flex:1;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 #sj-journal .sj-closure-row>button{flex-shrink:0;white-space:nowrap}
 #sj-journal .sj-alias-conflict{color:var(--SmartThemeBodyColor);opacity:.65;overflow-wrap:anywhere}
+#sj-journal .sj-slim-bar{display:flex;align-items:center;gap:4px;margin-block:4px;min-width:0;color:var(--SmartThemeBodyColor,var(--sj-ink))}
+#sj-journal .sj-slim-bar span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#sj-journal .sj-slim-bar button{flex:0 0 auto;margin:0;padding:4px;white-space:nowrap}

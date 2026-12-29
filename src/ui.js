@@ -15,12 +15,14 @@ import { resolveFloorToEntries } from "./jump-resolver.js";
 
 const loadLazyModule = (spec) => {
   switch (spec) {
+    case "./context-explain.js": return import("./context-explain.js");
     case "./diagnostics-export.js": return import("./diagnostics-export.js");
     case "./dom-probe-adapter.js": return import("./dom-probe-adapter.js");
     case "./third-party-probe.js": return import("./third-party-probe.js");
     case "./recovery-v2.js": return import("./recovery-v2.js");
     case "./host-probe.js": return import("./host-probe.js");
     case "./runtime-self-check.js": return import("./runtime-self-check.js");
+    case "./journal-markdown.js": return import("./journal-markdown.js");
     default: return Promise.reject(Error("Unknown lazy module: " + spec));
   }
 };
@@ -542,6 +544,22 @@ export class JournalUI {
     this.button(exportRow, "直接导出已有手账", () =>
       this.download("story-journal.json", M.exportBook(j.db)),
     );
+    this.button(exportRow, "导出 Markdown 手账", async () => {
+      this.lazy ??= createLazyLoader({ importer: loadLazyModule, getChatEpoch: () => this.j.epoch });
+      const loaded = await this.lazy.load("./journal-markdown.js");
+      if (!loaded.ok || loaded.stale) return;
+      const md = loaded.mod.exportJournalMarkdown(j.db, {
+        title: j.context?.()?.name2 || "今日说法",
+        exportedAt: new Date().toISOString().slice(0, 10),
+        includeQuotes: true,
+      });
+      const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
+      const a = E("a");
+      a.href = url;
+      a.download = "story-journal.md";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
     p.append(exportRow);
 
     if (this.exportPrecheckData) {
@@ -838,6 +856,27 @@ export class JournalUI {
     this.button(bar, "更新注入预览", () => this.j.inject());
     const selfCheckOut = E("pre", "", "sj-self-check-out");
     selfCheckOut.hidden = true;
+    this.button(bar, "注入原因", async () => {
+      const j = this.j, epoch = j.epoch;
+      const [result, { handoff }] = await Promise.all([
+        this.lazy.load("./context-explain.js"), import("./handoff.js"),
+      ]);
+      if (!result.ok || result.stale || j !== this.j || epoch !== j.epoch) return;
+      const { explainContextSelection, summarizeExplanation, REASON_LABELS, selectedPrequels } = result.mod;
+      const plan = await handoff(j, null, null, "dry_run", { explainPrequels: selectedPrequels });
+      if (!plan || j !== this.j || epoch !== j.epoch) return;
+      const entries = explainContextSelection(j.db, j.src, plan, { redactEpistemic: true });
+      const totals = Object.entries(summarizeExplanation(entries))
+        .map(([code, count]) => REASON_LABELS[code] + " " + count).join(" · ");
+      selfCheckOut.textContent = [totals || "暂无候选记忆", ...entries.map(e => {
+        const floor = e.floorStart == null ? "—" : e.floorStart === e.floorEnd
+          ? e.floorStart : e.floorStart + "–" + e.floorEnd;
+        const cost = e.tokens != null ? " ≈" + e.tokens : e.neededExtraTokens ? " 约缺 " + e.neededExtraTokens : "";
+        return "#" + floor + " " + REASON_LABELS[e.reasonCode] + cost;
+      })].join("\n");
+      selfCheckOut.hidden = false;
+      copyCheckBtn.hidden = true;
+    });
     const copyCheckBtn = this.button(bar, "复制自检", () =>
       selfCheckOut.textContent ? exportDiagnosticText(selfCheckOut.textContent) : undefined,
     );

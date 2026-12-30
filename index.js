@@ -1,5 +1,6 @@
 import { assessHostHydration, bindHostCacheInvalidation, createChatSwitchGuard } from "./src/host-guards.js";
 import { bumpDerivedCacheEpoch } from "./src/derived-cache.js";
+import { registerStoryMemoryMacro, unregisterStoryMemoryMacro, registerReadonlySlashCommands, unregisterReadonlySlashCommands } from "./src/host-commands.js";
 import { hasActiveChat } from "./src/host-bridge.js";
 
 import { createLazyLoader } from "./src/lazy-loader.js";
@@ -441,14 +442,8 @@ async function initialize() {
     globalThis.toastr?.error?.(error.message, "今日说法");
   }
 
-  ctx.registerMacro("story_memory", () =>
-    !journal.isPluginDisabled() &&
-    journal.db?.settings.inject &&
-    journal.db.settings.injectMode === "macro" &&
-    journal.identity() === journal.owner
-      ? (journal.preview?.text ?? "")
-      : "",
-  );
+  registerStoryMemoryMacro(getContext, () => journal);
+  registerReadonlySlashCommands(getContext, () => journal);
 
   globalThis.storyJournalHandoff = (chat, contextSize, abort, type) =>
     handoff(journal, chat, contextSize, type, typeof abort === "boolean" ? { dryRun: abort } : {});
@@ -507,7 +502,8 @@ async function initialize() {
     if (menuItem) menuItem.onclick = null;
     drawer.remove();
     menuItem?.remove();
-    ctx.unregisterMacro?.("story_memory");
+    unregisterReadonlySlashCommands(getContext);
+    unregisterStoryMemoryMacro(getContext);
     delete globalThis.storyJournalHandoff;
     document.removeEventListener?.("visibilitychange", onVisibilityChange);
     globalThis.removeEventListener?.("pageshow", onPageShow);

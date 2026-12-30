@@ -20,6 +20,7 @@ const loadLazyModule = (spec) => {
     case "./dom-probe-adapter.js": return import("./dom-probe-adapter.js");
     case "./third-party-probe.js": return import("./third-party-probe.js");
     case "./recovery-v2.js": return import("./recovery-v2.js");
+    case "./e2e-runner.js": return import("./e2e-runner.js");
     case "./host-probe.js": return import("./host-probe.js");
     case "./runtime-self-check.js": return import("./runtime-self-check.js");
     case "./journal-markdown.js": return import("./journal-markdown.js");
@@ -926,6 +927,33 @@ export class JournalUI {
       selfCheckOut.textContent = JSON.stringify({ summary, report }, null, 2);
       selfCheckOut.hidden = false;
       copyCheckBtn.hidden = false;
+    });
+    const acceptance = this.button(bar, "真机验收", async () => {
+      if (acceptance.disabled) return;
+      acceptance.disabled = true;
+      const epoch = this.j.epoch;
+      let timer;
+      try {
+        this.lazy ??= createLazyLoader({ importer: loadLazyModule, getChatEpoch: () => this.j.epoch });
+        const loaded = await Promise.race([
+          this.lazy.load("./e2e-runner.js"),
+          new Promise(resolve => { timer = setTimeout(() => resolve(null), 10000); }),
+        ]);
+        if (loaded?.stale) return;
+        if (!loaded?.ok) throw Error();
+        const { report, oneLineMd } = await loaded.mod.runE2EAcceptance({ getContext: () => this.j.context?.() });
+        if (this.destroyed || this.j.epoch !== epoch) return;
+        selfCheckOut.textContent = oneLineMd + "\n\n" + JSON.stringify(report, null, 2);
+        selfCheckOut.hidden = false;
+        copyCheckBtn.hidden = false;
+      } catch {
+        selfCheckOut.textContent = "[FAIL] 真机验收未完成，请重试";
+        selfCheckOut.hidden = false;
+        copyCheckBtn.hidden = true;
+      } finally {
+        clearTimeout(timer);
+        acceptance.disabled = false;
+      }
     });
     this.button(bar, "导出脱敏诊断", async () => {
       const ctx = this.j.context?.() ?? {};

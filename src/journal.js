@@ -995,7 +995,7 @@ export class Journal {
   }
 
   runHealthCheck(status = this.prequelStatusMap) {
-    return runJournalHealthCheck(this.db, this.src.length, status);
+    return runJournalHealthCheck(this.db, this.src.length, status, this.src);
   }
 
   repairHealthIssues(issues) {

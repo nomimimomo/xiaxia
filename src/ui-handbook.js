@@ -119,10 +119,14 @@ export function renderHandbook(ui, parent) {
       BROKEN_ARCHIVE_SOURCE:"归档来源失效", ORPHAN_TOMBSTONE:"孤立退役标记",
       DUPLICATE_COMPOSITE_KEY:"重复记忆", STALE_ENTITY_REGISTRY:"实体索引失效",
       OUT_OF_RANGE_DIRTY_FLOOR:"楼层越界", MISSING_PREQUEL_REF:"前传缺失",
+      SUMMARY_QUALITY:"摘要待核对",
     };
     const counts = new Map();
-    for (const {code} of issues) counts.set(code,(counts.get(code) ?? 0)+1);
-    const summary = [...counts].map(([code,n]) => labels[code]+" "+n);
+    for (const issue of issues) {
+      const delta = issue.code === "SUMMARY_QUALITY" ? (issue.flaggedCount ?? 1) : 1;
+      counts.set(issue.code, (counts.get(issue.code) ?? 0) + delta);
+    }
+    const summary = [...counts].map(([code, n]) => (labels[code] ?? code) + " " + n);
     if (unchecked) summary.push("前传未核验");
     health.textContent = summary.join(" · ") || "未发现异常";
   });

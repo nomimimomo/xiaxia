@@ -1,3 +1,4 @@
+import { auditSummaryQuality } from "./summary-quality.js";
 import { BoundedUndoStack, MAX_UNDO_PATCH_BYTES } from "./undo-stack.js";
 import { blockedArchive } from "./epistemic-partition.js";
 
@@ -53,7 +54,7 @@ export async function readPrequelHealthStatus(db, store) {
   return statuses;
 }
 
-export function runJournalHealthCheck(db, srcLen, prequelStatusMap) {
+export function runJournalHealthCheck(db, srcLen, prequelStatusMap, src = []) {
   const issues = [];
   const add = (code,collection,index) => issues.push({
     code,collection,index,revision:db.revision ?? 0,autoFixable:code !== "MISSING_PREQUEL_REF",
@@ -116,6 +117,11 @@ export function runJournalHealthCheck(db, srcLen, prequelStatusMap) {
     if (!id || (typeof ref === "object" && unavailable(ref)) || unavailable(status) || (prequelStatusMap && status == null))
       add("MISSING_PREQUEL_REF",collection,index);
   }
+  const { total, score, flaggedCount, countsByCode } = auditSummaryQuality(db, src);
+  if (flaggedCount) issues.push({
+    code: "SUMMARY_QUALITY", collection: key, index: -1, revision: db.revision ?? 0,
+    autoFixable: false, total, score, flaggedCount, countsByCode,
+  });
   return issues;
 }
 

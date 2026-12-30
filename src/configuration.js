@@ -91,7 +91,6 @@ export function configuration(ui, p) {
     return button;
   }
 
-  // 0. 插件总开关（启用 / 不启用插件）
   const powerSection = E("section");
   powerSection.append(E("h2", "插件运行状态"));
   const disableSwitch = switchRow(
@@ -162,7 +161,6 @@ export function configuration(ui, p) {
   });
   chat.append(actions);
 
-  // 1. API 与预设（修复预设选择持久化 + 多段提示词混版检测与真实落盘）
   const apiSection = E("section");
   apiSection.append(E("h2", "API 与预设"));
 
@@ -246,7 +244,6 @@ export function configuration(ui, p) {
   profileHolder.append(refresh);
   apiSection.append(profileHolder);
 
-  // 直接读取酒馆已有预设，并确保已保存的固定预设永远不会在重开时回退为“跟随当前预设”
   const presetListInfo = j.listPresets();
   const savedFixedPreset = s.promptMode === "preset" && s.preset ? s.preset : "";
   let selectedMode = savedFixedPreset ? "preset" : "follow";
@@ -278,12 +275,10 @@ export function configuration(ui, p) {
       ...presetNames.map((x) => [x, x]),
     ],
   );
-  // Keep saved fixed preset selected even if stale draft existed
   if (savedFixedPreset && !ui.drafts.has("settings::酒馆预设")) {
     presetSelect.value = savedFixedPreset;
   }
 
-  // 整个预设条目区域可收起
   const presetCollapse = disclosure(
     apiSection,
     "展开预设条目与插件提示词",
@@ -318,7 +313,6 @@ export function configuration(ui, p) {
         entryEdits = {};
       }
       clearSettingsDrafts(ui);
-      // Restore current select draft after clearing
       ui.drafts.set("settings::酒馆预设", chosenName);
     } else {
       selectedIds = enabledPresetIds(s, entries);
@@ -489,7 +483,6 @@ export function configuration(ui, p) {
         "清理重复摘要版本（仅保存首条）",
         async () => {
           const dedupedIds = deduplicateFloorPromptIds([...selectedIds], entries);
-          // Also strip mixed summary segments inside any selected floor entry overrides
           for (const e of entries) {
             if (!dedupedIds.includes(e.identifier)) continue;
             const rawContent = entryEdits[e.identifier] ?? e.content ?? "";
@@ -749,7 +742,6 @@ export function configuration(ui, p) {
   syncProfileVisibility();
   p.append(apiSection);
 
-  // 2. 正文清洗
   const cleanSection = E("section", undefined, "sj-clean-settings");
   cleanSection.append(E("h2", "正文清洗"));
   const filterModeSelect = ui.select(
@@ -802,7 +794,6 @@ export function configuration(ui, p) {
   });
   p.append(cleanSection);
 
-  // 3. 提醒设置
   const remindSection = E("section");
   remindSection.append(E("h2", "提醒设置"));
   const remDates = switchRow(
@@ -835,7 +826,6 @@ export function configuration(ui, p) {
   );
   p.append(remindSection);
 
-  // 4. 保存方式与插入深度
   const deliverySection = E("section");
   deliverySection.append(E("h2", "保存方式与插入深度"));
 
@@ -856,14 +846,11 @@ export function configuration(ui, p) {
     const { estTok } = estimateFastTokenBounds(j.preview.text);
     const bytes = new TextEncoder().encode(j.preview.text).byteLength;
     const summary = E("small", `${bytes} B · 约 ${estTok} Token`, "sj-help");
-    summary.style.marginBlock = "4px";
-    summary.style.whiteSpace = "nowrap";
-    summary.style.overflow = "hidden";
-    summary.style.textOverflow = "ellipsis";
-    summary.style.color = "var(--SmartThemeBodyColor)";
+    summary.classList.add("sj-token-size");
     deliverySection.append(summary);
   }
 
+  const applyCache = cacheControls(ui, deliverySection);
   const independentBox = E("div", undefined, "sj-sub-panel");
   let chosenPosition = Number(s.position ?? 1);
   const posGroup = E("div", undefined, "sj-radio-group");
@@ -963,6 +950,7 @@ export function configuration(ui, p) {
       if (!Number.isSafeInteger(d) || d < 0) throw Error("插入深度须为非负整数");
       s.deliveryMode = modeSelect.value;
       s.compactHandoff = compact.checked;
+      applyCache(s);
       s.worldName = worldInput.value.trim();
       s.inject = true;
       s.injectMode = "slot";
@@ -973,7 +961,6 @@ export function configuration(ui, p) {
   );
   p.append(deliverySection);
 
-  // 5. 文件备份导入导出与诊断日志
   const transferBox = disclosure(p, "备份、导入与恢复", false, "", "settings:transfer");
   if (rollbackStrip) transferBox.append(rollbackStrip);
   prequelPanel(ui, transferBox, current);
@@ -1011,5 +998,34 @@ export function configuration(ui, p) {
   const more = disclosure(diagBox, "详细诊断与日志", false, "", "settings:logs");
   more.ontoggle = () => {
     if (more.open && more.children.length === 1) ui.diagnostics(more);
+  };
+}
+
+export function cacheControls(ui, deliverySection) {
+  const j = ui.j, s = j.db.settings;
+  const row = E("div", "", "sj-split-row");
+  deliverySection.append(row);
+  const split = ui.select(row, "双区缓存", s.cacheSplitMode === true ? "1" : "0", [["0","关闭"],["1","开启"]]);
+  const step = ui.select(row, "冻结步长", String([4,8,12,16].includes(s.cacheFreezeStep) ? s.cacheFreezeStep : 8), ["4","8","12","16"].map(v => [v,v]));
+  step.setAttribute("aria-label", "冻结步长");
+  split.onchange = () => step.disabled = split.value !== "1";
+  split.onchange();
+  const capable = () => {
+    try { const ctx = j.context?.(); return typeof ctx?.registerFunctionTool === "function" && ctx.isToolCallingSupported?.() !== false; }
+    catch { return false; }
+  };
+  const tools = ui.field(deliverySection, "只读查档工具", s.enableReadonlyTools, "checkbox");
+  const supported = capable();
+  if (!supported) {
+    tools.disabled = true;
+    tools.checked = false;
+    tools.setAttribute("aria-checked", "false");
+    tools.parentElement.append(E("small", "宿主未支持", "sj-cap-pill"));
+  }
+
+  return settings => {
+    settings.cacheSplitMode = split.value === "1";
+    settings.cacheFreezeStep = Number(step.value) || 8;
+    if (supported && !tools.disabled && capable()) settings.enableReadonlyTools = tools.checked;
   };
 }

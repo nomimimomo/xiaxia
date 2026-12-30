@@ -158,12 +158,18 @@ function cleanSingleSource(raw, settings) {
   return clean(raw, settings);
 }
 
+function cleanSourceWithMedia(source, settings) {
+  const cleaned = cleanSingleSource(source?.raw, settings);
+  if (cleaned) return cleaned;
+  return typeof source?.mediaPlaceholder === "string" ? source.mediaPlaceholder : "";
+}
+
 export function cleanTurnText(turn, settings) {
   const list = Array.isArray(turn?.sources) && turn.sources.length
     ? turn.sources
     : [turn];
   if (list.length === 1) {
-    const body = cleanSingleSource(list[0].raw, settings);
+    const body = cleanSourceWithMedia(list[0], settings);
     if (!body) throw Error("清洗后的正文为空");
     return body;
   }
@@ -171,7 +177,7 @@ export function cleanTurnText(turn, settings) {
   let lastErr = null;
   for (const s of list) {
     try {
-      const cleaned = cleanSingleSource(s.raw, settings);
+      const cleaned = cleanSourceWithMedia(s, settings);
       if (cleaned) {
         parts.push(
           s.user ? `[用户行动]\n${cleaned}` : `[角色回应]\n${cleaned}`,

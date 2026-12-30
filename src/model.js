@@ -21,6 +21,7 @@ import {
 } from "./new-date.js";
 import { mergeBook, validateBook } from "./book-codec.js";
 import { randomId, digest } from "./crypto.js";
+import { buildMediaFingerprint, buildMediaPlaceholder } from "./media-compat.js";
 import { recognizeDate } from "./time.js";
 import { floorScope } from "./epistemic-partition.js";
 import { sanitizeEpistemicEntry } from "./epistemic.js";
@@ -255,6 +256,8 @@ export async function sources(chat, { readOnly = false } = {}) {
       const owned = hiddenOwner(m);
       if (owned && m.is_system) m.extra.storyJournalHidden = true;
       const trueSystem = isTrueSystemMessage(m);
+      const mediaFingerprint = buildMediaFingerprint(m.extra);
+      const mediaPlaceholder = mediaFingerprint ? buildMediaPlaceholder(m.extra) : "";
       const snapshot = {
         id,
         index,
@@ -266,14 +269,16 @@ export async function sources(chat, { readOnly = false } = {}) {
         systemType: String(m.extra?.type ?? ""),
         isTrueSystem: trueSystem,
         owned,
+        ...(mediaFingerprint ? { mediaFingerprint, mediaPlaceholder } : {}),
       };
       snapshot.manualSummary = isManualSummaryFloor(snapshot);
       const cached = sourceHashCache.get(original);
+      const hashInput = mediaFingerprint ? `${snapshot.raw}\0media:${mediaFingerprint}` : snapshot.raw;
       const hash =
-        cached?.raw === snapshot.raw
+        cached?.raw === snapshot.raw && (cached?.media ?? "") === mediaFingerprint
           ? cached.hash
-          : await fingerprint(snapshot.raw);
-      sourceHashCache.set(original, { raw: snapshot.raw, hash });
+          : await fingerprint(hashInput);
+      sourceHashCache.set(original, { raw: snapshot.raw, media: mediaFingerprint, hash });
       return { ...snapshot, hash };
     }),
   );

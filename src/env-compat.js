@@ -1,4 +1,5 @@
-import { sha256Fallback } from "./crypto.js";
+import { sha256Fallback, sha256Hex } from "./crypto.js";
+export { sha256Hex };
 
 function optional(read) {
   try { return read(); } catch { return undefined; }
@@ -8,16 +9,6 @@ export function detectEnvCapabilities({ isSecureContext, hasSubtle, hasWebLocks,
   const hashMode = isSecureContext && hasSubtle ? "subtle" : "js_fallback";
   const lockMode = isSecureContext && hasWebLocks ? "web_locks" : hasStorage ? "storage_lease" : "memory_only";
   return { hashMode, lockMode, degraded: hashMode !== "subtle" || lockMode !== "web_locks" };
-}
-
-export async function sha256Hex(text, { cryptoObj = globalThis.crypto, pureSha256 = sha256Fallback } = {}) {
-  try {
-    if (cryptoObj?.subtle) {
-      const bytes = await cryptoObj.subtle.digest("SHA-256", new TextEncoder().encode(text));
-      return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
-    }
-  } catch { /* Some WebViews expose subtle but reject digest. */ }
-  return pureSha256(text);
 }
 
 // Non-blocking request. A busy lock returns undefined. Keep work within ttlMs.

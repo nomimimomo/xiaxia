@@ -23,6 +23,7 @@ const loadLazyModule = (spec) => {
     case "./host-tools.js": return import("./host-tools.js");
     case "./runtime-self-check.js": return import("./runtime-self-check.js");
     case "./journal-markdown.js": return import("./journal-markdown.js");
+    case "./stats-engine.js": return import("./stats-engine.js");
     default: return Promise.reject(Error("Unknown lazy module: " + spec));
   }
 };
@@ -588,6 +589,7 @@ export class JournalUI {
       this.exportPrecheckData = null;
       this.exportStatusText = "";
       this.turnPage = 1;
+      this.inspectFloor = null;
       this.renderBook = this.j.db?.bookId;
       this.renderEpoch = this.j.epoch;
     }

@@ -1,7 +1,8 @@
 import { renderAliasMergeBar } from "./ui-v32-closures.js";
 import * as M from "./model.js";
 import { freezePrequelRecord } from "./prequel.js";
-import { aggregateEntityStatus } from "./entity-status.js";
+import { journalPresence } from "./group-presence.js";
+import { aggregateEntityStatus, aggregateEntityTimeline } from "./entity-status.js";
 import { formatDateLabel, validDate } from "./time.js";
 import { cleanPreviewSnippet } from "./new-date.js";
 import { searchMemoriesStructured, timelineItems } from "./reading.js";
@@ -278,11 +279,54 @@ export function renderHandbook(ui, parent) {
   if (db.entityRegistry && !ui.isReadonly()) renderAliasMergeBar(ui, growthSection);
 }
 
-function renderEntityStatus(ui, parent) {
+export function renderEntityStatus(ui, parent) {
+  const j = ui.j;
+  function scope() {
+    const c = j.context();
+    return [j.owner, j.epoch, c.chatId, c.groupId, M.activeBranchId(j.db), c.chat?.length ?? j.src?.length ?? 0];
+  }
+  let stamp = scope();
+  if (stamp.some((v,i) => v !== ui.inspectScope?.[i])) ui.inspectFloor = null;
+  ui.inspectScope = stamp;
+  let max = Math.max(0, stamp.at(-1) - 1);
+  const bar = E("div", null, "sj-floor-bar");
+  const label = E("span"), range = E("input");
+  Object.assign(range, { type: "range", min: "0", max: String(max) });
+  range.setAttribute("aria-label", "回看楼层");
+  const minus = E("button", "-"), plus = E("button", "+"), latest = E("button", "回最新");
+  minus.type = plus.type = latest.type = "button";
+  bar.append(label, range, minus, plus, latest);
+  let frame = null;
+  function sync() {
+    const x = ui.inspectFloor;
+    label.textContent = x == null ? "最新 #" + max : "回看 #" + x + "/#" + max;
+    range.value = String(x ?? max);
+    minus.disabled = (x ?? max) <= 0;
+    plus.disabled = (x ?? max) >= max;
+    latest.disabled = x == null;
+  }
+  function inspect(x) {
+    if (frame != null) cancelAnimationFrame(frame);
+    frame = null;
+    if (ui.inspectScope !== stamp) return;
+    ui.inspectFloor = x;
+    sync();
+    show(ui.entityTab ?? "people");
+  }
+  minus.onclick = () => inspect(Math.max(0, (ui.inspectFloor ?? max) - 1));
+  plus.onclick = () => inspect(Math.min(max, (ui.inspectFloor ?? max) + 1));
+  latest.onclick = () => inspect(null);
+  range.oninput = () => {
+    if (frame == null) frame = requestAnimationFrame(() => {
+      frame = null;
+      inspect(Number(range.value));
+    });
+  };
+  sync();
   const panel = disclosure(parent, "实体近况", false, "sj-entities", "entities");
   const tabs = E("div", undefined, "sj-entity-tabs");
   const list = E("div", undefined, "sj-entity-list");
-  panel.append(tabs, list);
+  panel.append(bar, tabs, list);
   const categories = [["people", "人物"], ["locations", "地点"], ["items", "物品"]];
   function chip(node, source) {
     if (!source) return;
@@ -290,15 +334,36 @@ function renderEntityStatus(ui, parent) {
     node.append(E("span", parts.filter(Boolean).join(" · "), "sj-prequel-chip"));
   }
   function show(key) {
+    if (ui.inspectScope !== stamp) return;
+    const now = scope();
+    if (stamp.some((v,i) => v !== now[i])) {
+      ui.inspectScope = stamp = now;
+      ui.inspectFloor = null;
+      max = Math.max(0, now.at(-1) - 1);
+      range.max = String(max);
+      sync();
+    }
     ui.entityTab = key;
     const { db } = ui.j;
-    const context = ui.j.context();
-    const group = Boolean(context.groupId || db.settings?.groupId);
+    const options = { ...journalPresence(j), branchId: M.activeBranchId(db) };
     const past = (db.prequelRecords ?? []).map(r => freezePrequelRecord(r));
-    const tables = aggregateEntityStatus(db.records, past, {
-      activeSpeaker: db.settings?.activeSpeaker ?? context.activeSpeaker ?? (group ? null : context.name2),
-      isGroupChat: group,
-    });
+    const atFloor = ui.inspectFloor;
+    // Timeline limits the snapshot only. Bound the ordinary cards as well.
+    const tables = atFloor == null ? aggregateEntityStatus(db.records, past, options)
+      : aggregateEntityTimeline(db.records.filter(r => {
+          const floor = r?.floorEnd ?? r?.index ?? r?.floor ?? r?.floorStart ?? r?.recordedAtFloor;
+          return Number.isInteger(floor) && floor >= 0 && floor <= atFloor &&
+            (r.branchId ?? options.branchId) === options.branchId;
+        }), past, { ...options, atFloor });
+    if (key === "people" && tables.snapshot) {
+      const people = new Map(tables.people.map(row => [row.name, row]));
+      for (const state of tables.snapshot) {
+        const row = people.get(state.entityId);
+        if (!row) continue;
+        if (state.predicate === "location") row.lastLocation = state.value;
+        if (state.predicate === "items" && Array.isArray(state.value)) row.relatedItems = state.value;
+      }
+    }
     for (const button of tabs.children)
       button.setAttribute("aria-pressed", String(button.dataset.key === key));
     list.replaceChildren();

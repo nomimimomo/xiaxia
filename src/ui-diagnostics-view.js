@@ -314,6 +314,54 @@ export function renderTransferView(ui, p) {
   }
 }
 
+export function createEmptyTelemetry() {
+  return { zoneATokens: 0, zoneBTokens: 0, prequelTokens: 0, budgetTokens: 0,
+    prefixHit: null, prefixStreak: 0, watermarkFloor: -1 };
+}
+
+export function readPreviewTelemetry(preview) {
+  const t = createEmptyTelemetry();
+  if (!preview || preview.emptyReason || preview.selected === false || preview.text === "") return t;
+  const split = preview.cacheSplit ?? preview;
+  const count = (n, fallback = 0) => Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+  // 3.6 只计整段 token，按字符占比分摊，前传从易变区单独扣出。
+  const a = typeof split.zoneAText === "string" ? split.zoneAText.length : 0;
+  const body = split.zoneBText ?? preview.text;
+  const b = typeof body === "string" ? body : "";
+  const start = b.lastIndexOf('<prequel_memories readonly="true">');
+  const end = start < 0 ? -1 : b.indexOf("</prequel_memories>", start);
+  const past = end < 0 ? 0 : end + "</prequel_memories>".length - start;
+  const total = count(preview.tokens);
+  const share = n => Math.round(total * n / (a + b.length || 1));
+  t.zoneATokens = count(split.zoneATokens ?? preview.zoneATokens, share(a));
+  t.prequelTokens = count(preview.prequelTokens ?? split.prequelTokens, share(a + past) - share(a));
+  t.zoneBTokens = count(split.zoneBTokens ?? preview.zoneBTokens,
+    Math.max(0, total - t.zoneATokens - t.prequelTokens));
+  t.budgetTokens = count(preview.budgetTokens ?? preview.capacity?.availableForMemory ?? preview.capacity?.configuredBudget);
+  if (typeof split.prefixHit === "boolean") t.prefixHit = split.prefixHit;
+  if (t.prefixHit) t.prefixStreak = count(split.prefixStreak);
+  t.watermarkFloor = count(split.watermark?.frozenUpToFloor ?? split.watermarkFloor, -1);
+  return t;
+}
+
+export function renderTelemetry(preview) {
+  const t = readPreviewTelemetry(preview);
+  const parts = [t.zoneATokens, t.zoneBTokens, t.prequelTokens];
+  const scale = Math.max(1, t.budgetTokens, parts.reduce((a,b) => a+b));
+  const line = ["稳定","召回","前传"].map((name,i) => name + " ~" + parts[i] + " tk");
+  line.push(t.prefixHit === null ? "待采样" : t.prefixHit ? "前缀命中 连续 " + t.prefixStreak + " 次" : "前缀已刷新");
+  if (t.watermarkFloor >= 0) line.push("冻结 #" + t.watermarkFloor);
+  const bar = E("div", null, "sj-budget-bar");
+  bar.setAttribute?.("role", "img");
+  bar.setAttribute?.("aria-label", "预算 " + t.budgetTokens + " tk · " + line.join(" · "));
+  for (const n of parts) {
+    const segment = E("span");
+    segment.style?.setProperty?.("--sj-w", n * 100 / scale + "%");
+    bar.append(segment);
+  }
+  return [bar, E("small", line.join(" · "))];
+}
+
 export function renderDiagnosticsView(ui, p) {
   p.append(
     E("h3", "健康检查"),
@@ -520,6 +568,7 @@ export function renderDiagnosticsView(ui, p) {
       ),
     ),
     E("h3", "最近上下文选材预览"),
+    ...renderTelemetry(ui.j.preview),
     ...(ui.j.preview?.emptyReason
       ? [E("small", `当前未注入原因：${ui.j.preview.emptyReason}`, "sj-save-ok")]
       : []),

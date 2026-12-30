@@ -2,20 +2,17 @@ import { canSpeakerKnowWithSources, cleanPlaceholder, isIsoDate } from "./episte
 import { claimKind } from "./prequel.js";
 import { blockedArchive } from "./epistemic-partition.js";
 import { scopedAccessAllowed } from "./prequel-bundle.js";
+import { segmentMixedTokens } from "./cjk-segment.js";
 
 const words = input => [...new Set((Array.isArray(input) ? input : [input])
   .flatMap(s => String(s ?? "").toLowerCase().split(/\s+/)).filter(Boolean))];
 
-export function tokenizeForSearch(input) {
-  const tokens = new Set();
-  for (const run of String(input).toLowerCase().match(/[a-z0-9]+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? []) {
-    if (/^[a-z0-9]/.test(run)) tokens.add(run);
-    else {
-      const chars = Array.from(run);
-      for (let i = 1; i < chars.length; i++) tokens.add(chars[i-1] + chars[i]);
-    }
+export function tokenizeForSearch(input, options = {}) {
+  const segmented = segmentMixedTokens(input, options);
+  if (options?.hybrid === true || options?.includeWordTokens === true || options?.protectedTerms) {
+    return segmented.allTokens;
   }
-  return [...tokens];
+  return segmented.bigramTokens;
 }
 
 // Half-open UTF-16 offsets in the original text, including after emoji.
@@ -42,21 +39,49 @@ function month(date) {
   return Number(s.slice(0,4) + s.slice(5,7));
 }
 
+function collectProtectedTerms(db) {
+  const raw = Array.isArray(db?.entityRegistry)
+    ? db.entityRegistry
+    : Array.isArray(db?.entityRegistry?.items)
+      ? db.entityRegistry.items
+      : [];
+  if (!raw.length) return [];
+  const terms = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    for (const field of [item.canonicalName, item.name, item.title, item.label]) {
+      const cleaned = cleanPlaceholder(field);
+      if (cleaned) terms.add(cleaned);
+    }
+    if (Array.isArray(item.aliases)) {
+      for (const alias of item.aliases) {
+        const cleaned = cleanPlaceholder(alias);
+        if (cleaned) terms.add(cleaned);
+      }
+    }
+  }
+  return [...terms];
+}
+
 // Short ASCII shingles retain substring semantics without scanning the vocabulary.
-function indexTokens(text) {
+function indexTokens(text, options) {
+  const lower = String(text ?? "").toLowerCase();
   const keys = new Set();
-  for (const token of tokenizeForSearch(text)) {
-    if (!/^[a-z0-9]/.test(token)) keys.add(token);
+  const { allTokens } = segmentMixedTokens(lower, options);
+  for (const token of allTokens) {
+    if (!/^[a-z0-9]+$/.test(token)) keys.add(token);
     else for (let i = 0; i < token.length; i++)
       for (let n = 1; n <= 3 && i+n <= token.length; n++) keys.add(token.slice(i,i+n));
   }
-  for (const pair of text.match(/\p{Script=Han}[a-z0-9]/gu) ?? []) keys.add(pair);
+  for (const pair of lower.match(/\p{Script=Han}[a-z0-9]/gu) ?? []) keys.add(pair);
   return keys;
 }
 
 export function buildReadingSearchIndex(db, sort = rows => rows) {
   const records = (db.records ?? db.entries ?? []).filter(r => r.valid !== false && !r.retired);
   const recordsById = new Map(records.map(r => [r.id,r]));
+  const protectedTerms = collectProtectedTerms(db);
+  const segOpts = protectedTerms.length ? { protectedTerms } : undefined;
   const floors = new Map();
   for (const r of records) {
     const floor = r.index ?? r.floor;
@@ -87,23 +112,46 @@ export function buildReadingSearchIndex(db, sort = rows => rows) {
     texts[i] = [r.text,date,s?.time,s?.location,s?.people,r.participants,r.epistemic?.participants,
       r.items,r.epistemic?.items,r.location].flat().filter(Boolean).join(" ").toLowerCase();
     const linked = events.get(r.id)?.map(e => e.text) ?? [];
-    for (const token of indexTokens([texts[i], ...linked].join(" "))) {
+    for (const token of indexTokens([texts[i], ...linked].join(" "), segOpts)) {
       if (!postings.has(token)) postings.set(token, []);
       postings.get(token).push(i);
     }
   });
   for (const [token,list] of postings) postings.set(token,Int32Array.from(list));
-  return {rows,recordsById,floors,events,postings,texts,ymCodes,kindBits,permissions:new Map(),intersections:new Map()};
+  return {rows,recordsById,floors,events,postings,texts,ymCodes,kindBits,protectedTerms,permissions:new Map(),intersections:new Map()};
 }
 
 function candidates(index, terms) {
   const lists = [];
-  for (const token of tokenizeForSearch(terms.join(" "))) {
-    const list = index.postings.get(/^[a-z0-9]/.test(token) ? token.slice(0,3) : token);
+  const joined = terms.join(" ");
+  const segOpts = index.protectedTerms?.length ? { protectedTerms: index.protectedTerms } : undefined;
+  const segmented = segmentMixedTokens(joined, segOpts);
+  const seenTokens = new Set();
+  for (const token of segmented.bigramTokens) {
+    const lookup = /^[a-z0-9]+$/.test(token) ? token.slice(0, 3) : token;
+    if (seenTokens.has(lookup)) continue;
+    seenTokens.add(lookup);
+    const list = index.postings.get(lookup);
     if (!list) return new Int32Array();
     lists.push(list);
   }
-  for (const pair of terms.join(" ").match(/\p{Script=Han}[a-z0-9]/gu) ?? []) {
+  for (const token of segmented.wordTokens) {
+    if (seenTokens.has(token)) continue;
+    // Exact whole-term match for protected multi-char/punctuation terms.
+    if (token.length >= 2 && !/^[a-z0-9]+$/.test(token)) {
+      const list = index.postings.get(token);
+      if (list) { seenTokens.add(token); lists.push(list); }
+      continue;
+    }
+    // Single-char CJK word tokens accelerate hits when present without breaking substring recall.
+    if (token.length === 1 && !/^[a-z0-9]$/.test(token)) {
+      const list = index.postings.get(token);
+      if (list) { seenTokens.add(token); lists.push(list); }
+    }
+  }
+  for (const pair of joined.match(/\p{Script=Han}[a-z0-9]/gu) ?? []) {
+    if (seenTokens.has(pair)) continue;
+    seenTokens.add(pair);
     const list = index.postings.get(pair);
     if (!list) return new Int32Array();
     lists.push(list);

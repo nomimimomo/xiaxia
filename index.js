@@ -102,7 +102,7 @@ async function initialize() {
     import("./src/native-delivery.js"), import("./src/automatic.js"),
   ]);
   const getContext = () => SillyTavern.getContext();
-  let switching = false;
+  let switching = false, toolsMod = null, toolsEpoch = 0;
   const journal = new Journal(() => {
     const ctx = getContext();
     return switching ? { ...ctx, readOnly: true } : ctx;
@@ -269,6 +269,25 @@ async function initialize() {
   function syncHost() {
     syncDrawerControls();
     annotations.update();
+    const want = !disposed && !switching && journal.hasChat !== false && !journal.isPluginDisabled?.() &&
+      journal.db?.settings?.enableReadonlyTools === true;
+    if (!want) {
+      ++toolsEpoch;
+      toolsMod?.unregisterReadonlyTools?.(getContext);
+      return;
+    }
+    const token = ++toolsEpoch;
+    const apply = mod => {
+      toolsMod = mod;
+      if (disposed || switching || token !== toolsEpoch || journal.isPluginDisabled?.() ||
+          journal.db?.settings?.enableReadonlyTools !== true) {
+        mod.unregisterReadonlyTools?.(getContext);
+        return;
+      }
+      mod.registerReadonlyTools?.(getContext, () => journal);
+    };
+    if (toolsMod) apply(toolsMod);
+    else import("./src/host-tools.js").then(apply).catch(() => {});
   }
   resetUI();
   const listen = (name, fn) => {
@@ -337,7 +356,10 @@ async function initialize() {
     },
   });
   listen("CHAT_CHANGED", async chatId => {
+    const hadSplit = journal.db?.settings?.cacheSplitMode === true || Boolean(journal.preview?.cacheSplit);
     ++loadId;
+    ++toolsEpoch;
+    toolsMod?.unregisterReadonlyTools?.(getContext);
     switching = true;
     ++journal.epoch;
     resetUI();
@@ -352,6 +374,9 @@ async function initialize() {
     journal.generation = false;
     journal.generationStartedAt = 0;
     try { getContext().setExtensionPrompt?.(KEY, "", 1, 0); } catch {}
+    if (hadSplit) {
+      try { getContext().setExtensionPrompt?.("storyJournal_z_recall", "", 1, 0); } catch {}
+    }
     await switchGuard.switchChat(chatId);
   });
   for (const name of [
@@ -502,6 +527,8 @@ async function initialize() {
     if (menuItem) menuItem.onclick = null;
     drawer.remove();
     menuItem?.remove();
+    ++toolsEpoch;
+    toolsMod?.unregisterReadonlyTools?.(getContext);
     unregisterReadonlySlashCommands(getContext);
     unregisterStoryMemoryMacro(getContext);
     delete globalThis.storyJournalHandoff;

@@ -28,6 +28,9 @@ export function classifySummaryError(err) {
   const message = [err?.name, err?.message, typeof err === "string" ? err : ""].join(" ");
   if (status === 401 || status === 403 || /\b(401|403|unauthorized|forbidden|secret[-_ ]id)\b/i.test(message))
     return result("AUTH_OR_SECRET_MISMATCH", false, false);
+  if (err?.code === "INVALID_CONFIG" || err?.customConnection === null || err?.custom_connection === null ||
+      (/custom_?connection/i.test(message) && /null|undefined|missing|not (?:set|found|configured|defined|available)|required|absent|does not exist|缺失|为空|未配置/i.test(message)))
+    return result("INVALID_CONFIG", false, false);
   if (status === 429 || /\b429\b|rate[ _-]?limit|too many requests/i.test(message))
     return result("RATE_LIMITED", true, true);
   if (/failed to fetch|network ?error|\bCORS\b/i.test(message))

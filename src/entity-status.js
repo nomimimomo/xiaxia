@@ -1,5 +1,6 @@
 import { canSpeakerKnowWithSources, cleanPlaceholder, isIsoDate } from "./epistemic.js";
 import { claimKind, visiblePrequels } from "./prequel.js";
+import { buildBiTemporalLedger, queryStatesAtFloor } from "./bitemporal-state.js";
 
 function label(value) {
   if (typeof value !== "string" || /unknown/i.test(value.normalize("NFKC"))) return null;
@@ -64,4 +65,45 @@ export function aggregateEntityStatus(currentRecords = [], prequelRecords = [], 
   }
   const rows = table => Array.from(table.values(), row => ({ ...row, relatedItems: [...row.relatedItems] }));
   return { people: rows(people), locations: rows(locations), items: rows(items) };
+}
+
+export function aggregateEntityTimeline(currentRecords = [], prequelRecords = [], opts = {}) {
+  const {
+    atFloor,
+    branchId = "main",
+    activeSpeaker,
+    isGroupChat = false,
+    groupId,
+    recordsById,
+  } = opts;
+  const isGroup = Boolean(isGroupChat) || (groupId !== undefined && groupId !== null && groupId !== "");
+  const cleanedSpeaker = label(activeSpeaker);
+  const validSpeaker = cleanedSpeaker && cleanedSpeaker !== "0" ? cleanedSpeaker : null;
+  if (isGroup && !validSpeaker) {
+    return { people: [], locations: [], items: [], entries: [], planned: [], conflicts: [], snapshot: [] };
+  }
+  const status = aggregateEntityStatus(currentRecords, prequelRecords, {
+    activeSpeaker: validSpeaker,
+    isGroupChat: isGroup,
+    recordsById,
+  });
+  const current = (Array.isArray(currentRecords) ? currentRecords : [])
+    .filter(r => r && r.valid !== false && r.origin !== "prequel");
+  const index = recordsById ?? new Map(current.map(r => [r.id, r]));
+  const ledger = buildBiTemporalLedger(current, { branchId });
+  const targetFloor = typeof atFloor === "number" && !Number.isNaN(atFloor) ? atFloor : Infinity;
+  const snapshot = queryStatesAtFloor(ledger, targetFloor, {
+    branchId,
+    activeSpeaker: validSpeaker,
+    isGroupChat: isGroup,
+    groupId,
+    recordsById: index,
+  });
+  return {
+    ...status,
+    entries: ledger.entries,
+    planned: ledger.planned,
+    conflicts: ledger.conflicts,
+    snapshot,
+  };
 }

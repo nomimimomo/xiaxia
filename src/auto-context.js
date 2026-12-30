@@ -6,6 +6,8 @@ import { canSpeakerKnowWithSources } from "./epistemic.js";
 import { recallNaturalMemories } from "./recall.js";
 import { journalPresence } from "./group-presence.js";
 
+import { RECALL_KEY, assembleDualZones, normalizeStablePrefix, splitCandidates, splitDualZoneBudget } from "./cache-split.js";
+
 const messageId = m => m?.extra?.storyJournalId;
 
 // coreChat may omit hidden messages, expand tools or rewrite prompt text.
@@ -245,8 +247,28 @@ export function planKey(j) {
     }
   }
   h = fnvMixInt(h, settings?.compactHandoff ? 1 : 0);
+  h = fnvMixInt(h, settings?.cacheSplitMode === true ? 1 : 0);
+  h = fnvMixStr(h, settings?.cacheFreezeStep);
   const src = Array.isArray(j.src) ? j.src : [];
   h = digestSources(h, src);
+  if (settings?.cacheSplitMode === true) {
+    // Recheck live bytes too when the host edits a floor while tokenization is pending.
+    const chat = j.context()?.chat ?? [];
+    h = fnvMixInt(h, chat.length);
+    for (const x of src) {
+      const live = chat[x?.index];
+      h = fnvMixStr(h, messageId(live));
+      if (live?.mes !== x?.raw) h = fnvMixStr(fnvMixInt(h, x?.index), live?.mes);
+    }
+    for (const r of records ?? []) {
+      h = fnvMixStr(h, r.text);
+      for (const ref of r.sourceRefs ?? []) h = fnvMixStr(fnvMixStr(h, ref.id), ref.hash);
+      h = fnvMixList(h, r.sourceIds);
+      h = fnvMixStr(h, r.branchId);
+      h = fnvMixStr(h, r.bookId);
+      h = fnvMixInt(h, r.pendingEvidence ? 1 : 0);
+    }
+  }
   const digestHex = (h >>> 0).toString(16).padStart(8, "0");
   return `${JSON.stringify([scope, settings])}|${digestHex}|r${records?.length ?? 0}a${archives?.length ?? 0}e${events?.length ?? 0}n${anniversaries?.length ?? 0}s${src.length}`;
 }
@@ -263,6 +285,10 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
   const scope = planScope(j);
   const status = {scope,registered:false,sent:null,selected:false,segments:[],
     coveredSourceIds:[],uncoveredSourceIds:[],reasons:[]};
+  const split = s.cacheSplitMode === true;
+  const splitInfo = data => ({ enabled: true, recallKey: RECALL_KEY,
+    zoneBDepth: Math.min(1, Math.max(0, Number(s.cacheRecallDepth ?? 1) || 0)),
+    ...assembleDualZones({ ...scope, prevState: j.preview?.cacheSplit, ...data }) });
   const denied = scope.isGroupChat && !scope.activeSpeaker;
   if (j.isPluginDisabled?.() || denied) {
     if (denied) await prequelWarmup.warmup(j);
@@ -273,6 +299,7 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
       if (!x.isTrueSystem) all.push(x.id);
     }
     return {
+      ...(split ? { cacheSplit: splitInfo({ watermark: null }) } : {}),
       ...status,uncoveredSourceIds:all,reasons:[reason],
       text: "", tokens: 0, chosen: [], omitted: [], sourceIds: [], capacity: null,
       emptyReason: s.inject ? reason : "注入关闭", ...placement,
@@ -284,7 +311,9 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
     ? configured : defaults.budget;
   // The host owns its preset/output budget. Never subtract estimates from the
   // user's memory allocation; only a known, smaller context limit can cap it.
-  const allowance = Number.isFinite(max) && max > 0 ? Math.min(budget, max) : budget;
+  const totalBudget = Number.isFinite(max) && max > 0 ? Math.min(budget, max) : budget;
+  const limits = split && splitDualZoneBudget(totalBudget);
+  const allowance = split ? limits.zoneB : totalBudget;
   const { activeSpeaker, isGroupChat } = scope;
   const warming = s.inject && allowance > 0 ? prequelWarmup.warmup(j) : null;
   const selected = {
@@ -303,15 +332,30 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
       anniversaryInject: true,
     },
   };
-  const plan = await chooseLayers(
-    selected, j.src, (t) => c.getTokenCountAsync(t), available, j.db,
-  );
+  const zones = split && splitCandidates(selected, j.src, { ...scope, chat: c.chat });
+  const count = t => c.getTokenCountAsync(t);
+  const empty = () => ({ text: "", tokens: 0, segments: [], chosen: [], sourceIds: [], omitted: [] });
+  let base;
+  if (split) {
+    zones.baseline.settings.budget = limits.zoneA;
+    base = limits.zoneA && zones.baseline.records.length
+      ? await chooseLayers(zones.baseline, j.src, count, available, zones.recallDb) : empty();
+    base.text = normalizeStablePrefix(base.text);
+    base.tokens = base.text ? await count(base.text) : 0;
+    if (!base.text || !Number.isFinite(base.tokens) || base.tokens < 0 || base.tokens > limits.zoneA)
+      base = empty();
+  }
+  let plan;
+  if (!split) plan = await chooseLayers(selected, j.src, count, available, j.db);
+  else if (limits.zoneB && (zones.dynamic.records.length || zones.dynamic.anniversaries.length))
+    plan = await chooseLayers(zones.dynamic, j.src, count, available, zones.recallDb);
+  else plan = empty();
   // 零浪费弹性自然回忆补充：兼容已有 entityRegistry 与内存只读合并的宿主角色/记录结构化实体
   let recalls = [];
   let recallTokens = 0;
   let finalText = plan.text;
   let finalTokens = plan.tokens;
-  if (s.compactHandoff === true && finalText) {
+  if (!split && s.compactHandoff === true && finalText) {
     const byId = new Map();
     for (const col of [j.db.records, j.db.archives, j.db.events, j.db.anniversaries]) {
       for (const item of col ?? []) if (item?.id) byId.set(item.id, item);
@@ -351,7 +395,7 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
   const registryItems = [...registryMap.values()];
   if (registryItems.length > 0 && allowance > 0 && s.inject) {
     const deliveredFloors = new Set();
-    for (const seg of plan.segments ?? []) {
+    for (const seg of split ? [...base.segments, ...(plan.segments ?? [])] : plan.segments ?? []) {
       for (const [a, b] of seg.ranges ?? []) {
         for (let f = a; f <= b; f++) deliveredFloors.add(f);
       }
@@ -361,7 +405,7 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
       if (rec?.id && !rec.displayOnly && rec.valid !== false) recordsById.set(rec.id, rec);
     }
     const rawHits = recallNaturalMemories({
-      db: j.db,
+      db: split ? zones.recallDb : j.db,
       chat: Array.isArray(c.chat) ? c.chat : [],
       alreadyDeliveredFloors: deliveredFloors,
       maxResults: 3,
@@ -376,7 +420,7 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
       });
     });
     const remBudget = Math.max(0, allowance - plan.tokens);
-    const recallCap = Math.min(Math.floor(allowance * 0.25), remBudget);
+    const recallCap = Math.min(Math.floor(totalBudget * 0.25), remBudget);
     const chosenLines = [];
     for (const hit of rawHits) {
       const line = String(hit.item?.text ?? "").trim();
@@ -400,7 +444,7 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
   }
   const past = warming && await warming;
   if (past?.length) {
-    const chosen = new Set(plan.chosen);
+    const chosen = new Set(split ? [...base.chosen, ...plan.chosen] : plan.chosen);
     const currentLayers = [j.db.records, j.db.archives, j.db.events]
       .flatMap(rows => (rows ?? []).filter(r => r.factHash && chosen.has(r.id)));
     const section = await buildPrequelPromptSection({
@@ -420,6 +464,24 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
         finalTokens = total;
       }
     }
+  }
+  if (split) {
+    // The host counts two prompts separately. Check the joined preview as well.
+    const joined = [base.text, finalText].filter(Boolean).join("\n");
+    const cost = finalText ? await count(finalText) : 0;
+    const merged = base.text && finalText ? await count(joined) : base.tokens + cost;
+    if (!Number.isFinite(cost) || cost < 0 || cost > limits.zoneB ||
+        !Number.isFinite(merged) || merged < 0 || merged > totalBudget) {
+      plan = empty();
+      recalls = [];
+      recallTokens = 0;
+      finalText = "";
+      finalTokens = base.tokens;
+    } else finalTokens = Math.max(merged, base.tokens + cost);
+    plan.cacheSplit = splitInfo({ stableText: base.text, privateText: finalText, watermark: zones.watermark });
+    finalText = [base.text, plan.cacheSplit.zoneBText].filter(Boolean).join("\n");
+    for (const k of ["chosen", "segments", "sourceIds", "omitted"])
+      plan[k] = [...(base[k] ?? []), ...(plan[k] ?? [])];
   }
   const covered = new Set(plan.sourceIds);
   const uncoveredSourceIds = [];
@@ -442,8 +504,8 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
     capacity: {
       contextLimit: Number.isFinite(max) && max > 0 ? max : null,
       configuredBudget: budget,
-      availableForMemory: allowance,
-      label: allowance < budget ? "记忆预算受宿主上下文上限限制" : "使用显式记忆预算；不扣减预设估算",
+      availableForMemory: totalBudget,
+      label: totalBudget < budget ? "记忆预算受宿主上下文上限限制" : "使用显式记忆预算；不扣减预设估算",
     },
   };
 }

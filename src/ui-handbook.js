@@ -119,11 +119,12 @@ export function renderHandbook(ui, parent) {
       BROKEN_ARCHIVE_SOURCE:"归档来源失效", ORPHAN_TOMBSTONE:"孤立退役标记",
       DUPLICATE_COMPOSITE_KEY:"重复记忆", STALE_ENTITY_REGISTRY:"实体索引失效",
       OUT_OF_RANGE_DIRTY_FLOOR:"楼层越界", MISSING_PREQUEL_REF:"前传缺失",
-      SUMMARY_QUALITY:"摘要待核对",
+      SUMMARY_QUALITY:"摘要待核对", STATE_CONFLICT:"状态冲突",
     };
     const counts = new Map();
     for (const issue of issues) {
-      const delta = issue.code === "SUMMARY_QUALITY" ? (issue.flaggedCount ?? 1) : 1;
+      const delta = issue.code === "SUMMARY_QUALITY" ? (issue.flaggedCount ?? 1)
+        : issue.code === "STATE_CONFLICT" ? (issue.count ?? 1) : 1;
       counts.set(issue.code, (counts.get(issue.code) ?? 0) + delta);
     }
     const summary = [...counts].map(([code, n]) => (labels[code] ?? code) + " " + n);

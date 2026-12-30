@@ -2,7 +2,8 @@ const protocols = ["http/1.0", "http/1.1", "h2", "h3"];
 const counts = ["mesCount", "withDetailsTag", "withStyleTag", "withIframe", "withCustomStatusClass"];
 const methods = ["saveMetadata", "saveChatConditional", "setExtensionPrompt", "saveWorldInfo",
   "loadWorldInfo", "generateRaw", "generateQuietPrompt"];
-const apiKeys = ["getContext", "event_types", "ConnectionManagerRequestService", ...methods];
+const apiKeys = ["getContext", "event_types", "ConnectionManagerRequestService", ...methods,
+  "macros2", "toolManager", "toolCallingEnabled", "mediaArrayPresent"];
 const flags = ["isSecureContext", "navigatorLocks", "cryptoSubtle", "broadcastChannel", "visualViewport"];
 const integer = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
 const safe = fn => { try { return fn(); } catch { return undefined; } };
@@ -129,6 +130,15 @@ function resourceStats(perf, marker) {
   return stats;
 }
 
+function hasMediaArray(ctx) {
+  if (!ctx || typeof ctx !== "object") return false;
+  const desc = Object.getOwnPropertyDescriptor(ctx, "chat");
+  if (!desc || !("value" in desc)) return false;
+  const chat = desc.value;
+  if (!Array.isArray(chat)) return false;
+  return chat.some((m) => safe(() => Array.isArray(m?.extra?.media)) === true);
+}
+
 export async function runHostContractProbe({
   win = globalThis, doc = safe(() => win.document), idb = safe(() => win.indexedDB),
   getContext = safe(() => win.SillyTavern?.getContext), perf = safe(() => win.performance), extMarker,
@@ -138,6 +148,10 @@ export async function runHostContractProbe({
     getContext: !!ctx,
     event_types: !!safe(() => ctx.event_types),
     ConnectionManagerRequestService: safe(() => typeof ctx.ConnectionManagerRequestService?.sendRequest === "function"),
+    macros2: safe(() => typeof ctx.macros?.register === "function"),
+    toolManager: safe(() => typeof ctx.registerFunctionTool === "function"),
+    toolCallingEnabled: safe(() => Boolean(ctx.isToolCallingSupported?.())),
+    mediaArrayPresent: hasMediaArray(ctx),
   };
   for (const key of methods) hostApi[key] = safe(() => typeof ctx[key] === "function");
   const runtime = {

@@ -1,3 +1,5 @@
+import { clearPrompts, enqueuePromptWrite, writePrompts } from "./handoff.js";
+import { journalPresence } from "./group-presence.js";
 import { beginNative, readWorld, removeNote, mirrorNote, defaultWorldEditorHooks } from "./mirrors.js";
 import { resolveChatId } from "./host-bridge.js";
 import { clone, fingerprint, KEY, exportBook } from "./model.js";
@@ -11,17 +13,23 @@ export async function deliver(
   worldSync = hostHooks?.worldSync ?? j.tabCoord?.worldSync,
 ) {
   tx.check();
-  if (tx.disabled) return;
+  if (tx.disabled || j.isPluginDisabled?.() || j.db.settings.pluginDisabled || j.db.settings.summaryMode === "disabled") {
+    plan.registered = false;
+    return enqueuePromptWrite(j, () => clearPrompts(j.context()));
+  }
   j.assertWritable?.();
   if (plan.scope && ["epoch","owner","bookId","branchId","revision"].some(key =>
     plan.scope[key] !== undefined && plan.scope[key] !== (key === "branchId" ? tx.branch : tx[key])))
     throw Error("原生投递计划已过期");
-  if (plan.scope?.activeSpeaker !== undefined) {
-    const currentSpeaker = j.db?.settings?.activeSpeaker ?? j.context?.()?.name2 ?? null;
-    if (plan.scope.activeSpeaker !== currentSpeaker)
-      throw Error("原生投递计划已过期");
-    if (plan.scope.isGroupChat && !currentSpeaker && plan.scope.activeSpeaker)
-      throw Error("原生投递计划已过期");
+  const matchesSpeaker = () => {
+    if (plan.scope?.activeSpeaker === undefined) return true;
+    const presence = journalPresence(j);
+    return ["activeSpeaker", "isGroupChat", "groupId"].every(k =>
+      plan.scope[k] === undefined || plan.scope[k] === presence[k]);
+  };
+  if (!matchesSpeaker()) {
+    if (plan.cacheSplit?.enabled) await enqueuePromptWrite(j, () => clearPrompts(j.context()));
+    throw Error("原生投递计划已过期");
   }
   const s = j.db.settings,
     c = j.context(),
@@ -29,20 +37,20 @@ export async function deliver(
   if (mode !== "note" && j.db.noteMirrorHash) await removeNote(j,tx);
   tx.check();
   if (plan.scope && plan.scope.epoch !== j.epoch) return;
-  const result = c.setExtensionPrompt(
-    KEY,
-    s.inject && mode === "independent" && s.injectMode !== "macro"
-      ? plan.text
-      : "",
-    s.position,
-    s.depth,
-    false,
-    s.role,
-  );
-  const registered = await result;
-  tx.check();
-  plan.registered = registered !== false && !!plan.text && !!s.inject &&
-    mode === "independent" && s.injectMode !== "macro";
+  const enabled = s.inject && mode === "independent" && s.injectMode !== "macro";
+  const split = s.cacheSplitMode === true, injectMode = s.injectMode;
+  const current = () => {
+    tx.check();
+    if (split !== (s.cacheSplitMode === true) || s.injectMode !== injectMode ||
+        j.isPluginDisabled?.() || s.pluginDisabled || s.summaryMode === "disabled" ||
+        !matchesSpeaker())
+      throw Error("原生投递计划已过期");
+    return true;
+  };
+  plan.registered = false;
+  const registered = await enqueuePromptWrite(j, () => writePrompts(j, c, plan, s, enabled, split, current));
+  current();
+  plan.registered = registered && !!plan.text && !!enabled;
   if (plan.scope && plan.scope.epoch !== j.epoch) return;
   if (mode === "note" && s.inject) await mirrorNote(j, plan, tx);
   tx.check();

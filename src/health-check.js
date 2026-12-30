@@ -1,6 +1,7 @@
 import { auditSummaryQuality } from "./summary-quality.js";
 import { BoundedUndoStack, MAX_UNDO_PATCH_BYTES } from "./undo-stack.js";
 import { blockedArchive } from "./epistemic-partition.js";
+import { detectStateConflicts } from "./bitemporal-state.js";
 
 const locked = r => r.manual || r.protected || r.manualLock || r.locked;
 const rowsKey = db => Array.isArray(db.records) ? "records" : "entries";
@@ -122,6 +123,17 @@ export function runJournalHealthCheck(db, srcLen, prequelStatusMap, src = []) {
     code: "SUMMARY_QUALITY", collection: key, index: -1, revision: db.revision ?? 0,
     autoFixable: false, total, score, flaggedCount, countsByCode,
   });
+  const hasExplicitStateData = Boolean(db.stateLedger) ||
+    rows.some(r => Array.isArray(r?.stateChanges) && r.stateChanges.length > 0);
+  if (hasExplicitStateData) {
+    for (const conflict of detectStateConflicts(db)) {
+      issues.push({
+        code: "STATE_CONFLICT", collection: key, index: -1, revision: db.revision ?? 0,
+        autoFixable: false, branchId: conflict.branchId, floor: conflict.floor,
+        predicate: conflict.predicate, count: conflict.count,
+      });
+    }
+  }
   return issues;
 }
 

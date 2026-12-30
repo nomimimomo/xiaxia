@@ -11,6 +11,7 @@ import * as M from "./model.js";
 import {baselineOf, commitJournal, saveGuard} from "./journal-save.js";
 import {createCrossTabCoordinator, normalizeChatLockKey} from "./cross-tab.js";
 import { verifyPromiseEvidence } from "./pov-promises.js";
+import { hasSecrets, invalidateEvidencesForSources } from "./secrets.js";
 import {propagateFloorCorrection} from "./correction.js";
 import { bumpDerivedCacheEpoch } from "./derived-cache.js";
 import { sha256Hex } from "./env-compat.js";
@@ -70,6 +71,46 @@ function idleTaskState() {
     message: "",
     updatedAt: 0,
   };
+}
+
+function reconcileSecretEvidences(db, src, preferredReason = "") {
+  if (!hasSecrets(db)) return 0;
+  const activeBranch = M.activeBranchId(db);
+  const byId = new Map((Array.isArray(src) ? src : []).map((x) => [x.id, x]));
+  const items = db.secrets?.items ?? {};
+  const missing = [];
+  const changed = [];
+  for (const ev of Object.values(db.secrets?.evidences ?? {})) {
+    if (!ev || ev.manual === true || ev.invalidated || !ev.sourceId) continue;
+    const item = items[ev.secretId];
+    if (item?.branchId && item.branchId !== activeBranch) continue;
+    const live = byId.get(ev.sourceId);
+    if (!live) {
+      missing.push({ sourceId: ev.sourceId, deleted: true });
+    } else if (ev.contentFingerprint && live.hash !== ev.contentFingerprint) {
+      changed.push({ sourceId: ev.sourceId, contentFingerprint: live.hash });
+    }
+  }
+  let total = 0;
+  if (missing.length) {
+    const r = invalidateEvidencesForSources(
+      db,
+      missing,
+      preferredReason === "branch_diverged" ? "branch_diverged" : "deleted",
+      { branchId: activeBranch },
+    );
+    total += r.changed ?? 0;
+  }
+  if (changed.length) {
+    const r = invalidateEvidencesForSources(
+      db,
+      changed,
+      preferredReason === "swiped" ? "swiped" : "edited",
+      { branchId: activeBranch },
+    );
+    total += r.changed ?? 0;
+  }
+  return total;
 }
 
 function canRestoreMeta(c, metaRef, prevEntry, error, pendingCommit) {
@@ -800,6 +841,7 @@ export class Journal {
     this.hydratePreset();
     M.reconcile(this.db, this.src);
     verifyPromiseEvidence(this.db, c.chat, this.src, M.activeBranchId(this.db));
+    if (!c.readOnly) reconcileSecretEvidences(this.db, this.src);
     M.pruneRecovery(this.db);
     this.saved = false;
     if (!c.readOnly && this.db.records.some(r=>r.sourceState === "pending")) {
@@ -842,6 +884,8 @@ export class Journal {
   async refresh() {
     this.assert();
     const epoch = this.epoch, c = this.context();
+    const secretReason = this._pendingSecretReason || "";
+    this._pendingSecretReason = "";
     const { visibilitySources, ownedNow, markCurrent } = await loadCold("visibility");
     if (epoch !== this.epoch) throw Error("读取期间聊天已切换");
     const src = await visibilitySources(c);
@@ -878,6 +922,13 @@ export class Journal {
         message: `检测到回退后产生新剧情，已自动建立新记忆分支「${forked.name}」并完整保留旧分支历史摘要，避免旧剧情污染新分支。`,
         at: Date.now(),
       };
+    }
+    if (!c.readOnly) {
+      reconcileSecretEvidences(
+        this.db,
+        this.src,
+        this.db.branchAlert?.kind === "forked" ? "branch_diverged" : secretReason,
+      );
     }
     bumpDerivedCacheEpoch(this.db, "refresh");
     return this.src;

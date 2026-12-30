@@ -2,6 +2,7 @@ import { activeBranchId, DEFAULT_BRANCH_ID } from "./model-core.js";
 import { canSpeakerKnowWithSources, cleanPlaceholder } from "./epistemic.js";
 import { journalPresence } from "./group-presence.js";
 import { aggregateEntityStatus } from "./entity-status.js";
+import { hasSecrets, evaluateSecretAccess, isItemBlockedBySecrets } from "./secrets.js";
 
 export const READONLY_TOOL_NAMES = Object.freeze([
   "sj_search_archive",
@@ -159,6 +160,19 @@ function eligibleBranchRecords(db, branchId, maxFloor) {
   return { eligible, recordsById };
 }
 
+function evaluateToolSecrets(db, branchId, maxFloor, presence) {
+  if (!hasSecrets(db)) return null;
+  return evaluateSecretAccess(db, {
+    viewerEntityId: presence.activeSpeaker,
+    atFloor: maxFloor >= 0 ? maxFloor : Infinity,
+    branchId,
+    channel: "tool_read",
+    isGroupChat: presence.isGroupChat,
+    groupId: presence.groupId,
+    disabledMembers: presence.mutedMembers ?? [],
+  });
+}
+
 function runSearchArchive(rawArgs, getContext, getJournal) {
   const guard = checkGuardsAndCircuit("sj_search_archive", rawArgs, getContext, getJournal);
   if (guard.blocked) return STOP_TEXT;
@@ -171,6 +185,7 @@ function runSearchArchive(rawArgs, getContext, getJournal) {
 
   const { eligible, recordsById } = eligibleBranchRecords(db, branchId, maxFloor);
   const aclOpts = { failClosedOnMissingSpeaker: presence.isGroupChat };
+  const secEval = evaluateToolSecrets(db, branchId, maxFloor, presence);
 
   const matches = [];
   for (const r of eligible) {
@@ -178,6 +193,7 @@ function runSearchArchive(rawArgs, getContext, getJournal) {
     if (fromFloor !== null && (f === null || f < fromFloor)) continue;
     if (toFloor !== null && (f === null || f > toFloor)) continue;
     if (!canSpeakerKnowWithSources(r, presence.activeSpeaker, recordsById, aclOpts)) continue;
+    if (secEval && isItemBlockedBySecrets(r, db, secEval)) continue;
 
     if (query) {
       const hay = [
@@ -221,11 +237,21 @@ function runEntityTimeline(rawArgs, getContext, getJournal) {
   const target = cleanPlaceholder(args.entity ?? args.name ?? args.query ?? "")?.toLowerCase() ?? "";
 
   const { eligible, recordsById } = eligibleBranchRecords(db, branchId, maxFloor);
+  const secEval = evaluateToolSecrets(db, branchId, maxFloor, presence);
+  const safeEligible = secEval
+    ? eligible.filter((r) => !isItemBlockedBySecrets(r, db, secEval))
+    : eligible;
   const prequels = Array.isArray(db.prequels)
-    ? db.prequels.filter((p) => p && p.valid !== false && (p.branchId ?? DEFAULT_BRANCH_ID) === branchId)
+    ? db.prequels.filter(
+        (p) =>
+          p &&
+          p.valid !== false &&
+          (p.branchId ?? DEFAULT_BRANCH_ID) === branchId &&
+          (!secEval || !isItemBlockedBySecrets(p, db, secEval)),
+      )
     : [];
 
-  const status = aggregateEntityStatus(eligible, prequels, {
+  const status = aggregateEntityStatus(safeEligible, prequels, {
     activeSpeaker: presence.activeSpeaker,
     isGroupChat: presence.isGroupChat,
     recordsById,

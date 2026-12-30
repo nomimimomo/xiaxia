@@ -6,8 +6,13 @@ import { setFloatingPromptDom, canonicalJson } from "./host-bridge.js";
 import { blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
 import { buildCompactHandoff } from "./handoff-format.js";
 import { canSpeakerKnow } from "./epistemic.js";
+import { hasSecrets, evaluateSecretAccess, isItemBlockedBySecrets } from "./secrets.js";
 import { planWorldInfoDelta, hashProjContent } from "./world-delta.js";
 export { planWorldInfoDelta, hashProjContent };
+
+export function filterForMirror(db, opts = {}) {
+  return evaluateSecretAccess(db, { ...opts, channel: "mirror" });
+}
 
 // One generation per journal. Never rebind a pending operation to the live chat.
 export function invalidateNative(j) {
@@ -321,7 +326,36 @@ async function writeNote(j, tx, projection, cleanup) {
   const preview = j.preview;
   const parts = await noteParts(tx, !cleanup);
   tx.check();
-  const text = String(projection?.text ?? "").trim();
+  let text = String(projection?.text ?? "").trim();
+  if (text && hasSecrets(db)) {
+    const groupId = tx.c?.groupId ?? db.settings?.groupId ?? null;
+    const isGroup = groupId === 0 || (groupId != null && groupId !== "") || Boolean(db.isGroupChat || db.settings?.isGroupChat);
+    const secMirror = filterForMirror(db, {
+      viewerEntityId: db.settings?.activeSpeaker ?? tx.c?.name2 ?? null,
+      branchId: tx.branch,
+      isGroupChat: isGroup,
+      groupId,
+    });
+    if (secMirror.filteredCount > 0) {
+      const restrictedNeedles = [];
+      for (const secret of Object.values(db.secrets?.items ?? {})) {
+        if (!secret) continue;
+        for (const fact of secret.facts ?? []) {
+          if (fact?.restricted !== false && fact?.text) {
+            const needle = String(fact.text).trim();
+            if (needle) restrictedNeedles.push(needle);
+          }
+        }
+      }
+      if (restrictedNeedles.length > 0) {
+        text = text
+          .split(/\r?\n/)
+          .filter((line) => !restrictedNeedles.some((needle) => line.includes(needle)))
+          .join("\n")
+          .trim();
+      }
+    }
+  }
   if (!text && !parts.region) return;
   if (text && tx.disabled) throw Error("插件已停用");
   if (text.includes(begin) || text.includes(end)) throw Error("摘要包含作者注释区域标记");
@@ -394,10 +428,20 @@ export function buildWorldProjectionItems(db, plan) {
   const entries = new Map(records);
   for (const list of [db.archives, db.events, db.anniversaries])
     for (const entry of list ?? []) entries.set(entry.id, entry);
+  const secMirror = hasSecrets(db)
+    ? filterForMirror(db, {
+        viewerEntityId: speaker,
+        atFloor: Infinity,
+        branchId: activeBranchId(db),
+        isGroupChat: isGroup,
+        groupId: groupId ?? null,
+      })
+    : null;
   const items = new Map();
   for (const seg of plan?.segments ?? []) {
     const entry = entries.get(seg.id) ?? seg;
     if (blockedArchive(entry)) continue;
+    if (secMirror && (isItemBlockedBySecrets(entry, db, secMirror) || isItemBlockedBySecrets(seg, db, secMirror))) continue;
     if (archives.has(entry) && (isGroup || entry.scopeKind || speaker) &&
         !filterConsolidatedForSpeaker([entry], { speaker, isGroup: isGroup || !!entry.scopeKind, recordsById: records }).length) continue;
     if (isGroup && records.has(seg.id) && !visibleFloor(entry, speaker)) continue;

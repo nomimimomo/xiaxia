@@ -5,6 +5,7 @@ import { estimateTokensConservative } from "./entity-registry.js";
 import { canSpeakerKnowWithSources } from "./epistemic.js";
 import { recallNaturalMemories } from "./recall.js";
 import { journalPresence } from "./group-presence.js";
+import { hasSecrets, evaluateSecretAccess, computeSecretScopeHash, collectAllRestrictedSourceIds, isItemBlockedBySecrets } from "./secrets.js";
 
 import { RECALL_KEY, assembleDualZones, normalizeStablePrefix, splitCandidates, splitDualZoneBudget } from "./cache-split.js";
 
@@ -269,8 +270,15 @@ export function planKey(j) {
       h = fnvMixInt(h, r.pendingEvidence ? 1 : 0);
     }
   }
+  const secHash = computeSecretScopeHash(j.db, scope.activeSpeaker, {
+    isGroupChat: scope.isGroupChat,
+    groupId: scope.groupId,
+    branchId: scope.branchId,
+  });
+  if (secHash !== "s0") h = fnvMixStr(h, secHash);
   const digestHex = (h >>> 0).toString(16).padStart(8, "0");
-  return `${JSON.stringify([scope, settings])}|${digestHex}|r${records?.length ?? 0}a${archives?.length ?? 0}e${events?.length ?? 0}n${anniversaries?.length ?? 0}s${src.length}`;
+  const baseKey = `${JSON.stringify([scope, settings])}|${digestHex}|r${records?.length ?? 0}a${archives?.length ?? 0}e${events?.length ?? 0}n${anniversaries?.length ?? 0}s${src.length}`;
+  return secHash === "s0" ? baseKey : `${baseKey}|${secHash}`;
 }
 
 export async function contextPlan(j, available = null, explainPrequels = null) {
@@ -315,9 +323,46 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
   const limits = split && splitDualZoneBudget(totalBudget);
   const allowance = split ? limits.zoneB : totalBudget;
   const { activeSpeaker, isGroupChat } = scope;
+  const secretsActive = hasSecrets(j.db);
+  let secZoneA = null;
+  let secZoneB = null;
+  let filteredSecretSources = null;
+  let restrictedSecretSources = null;
+  if (secretsActive) {
+    const liveSourceIds = new Set();
+    const liveHashes = new Map();
+    for (let i = 0; i < j.src.length; i++) {
+      const x = j.src[i];
+      if (!x?.id) continue;
+      liveSourceIds.add(x.id);
+      if (x.hash !== undefined) liveHashes.set(x.id, x.hash);
+    }
+    const disabledMembers = journalPresence(j, c).mutedMembers ?? [];
+    const atFloor = Array.isArray(c.chat) && c.chat.length ? c.chat.length - 1 : Infinity;
+    const secBaseOpts = {
+      viewerEntityId: activeSpeaker,
+      atFloor,
+      branchId: scope.branchId,
+      isGroupChat,
+      groupId: scope.groupId,
+      disabledMembers,
+      liveSourceIds,
+      liveHashes,
+    };
+    secZoneA = evaluateSecretAccess(j.db, { ...secBaseOpts, channel: "prompt_zone_a" });
+    secZoneB = evaluateSecretAccess(j.db, { ...secBaseOpts, channel: "prompt_zone_b" });
+    filteredSecretSources = new Set([
+      ...secZoneA.filteredSourceIds,
+      ...secZoneB.filteredSourceIds,
+    ]);
+    restrictedSecretSources = collectAllRestrictedSourceIds(j.db);
+  }
   const warming = s.inject && allowance > 0 ? prequelWarmup.warmup(j) : null;
   const selected = {
     ...j.db,
+    ...(secretsActive && Array.isArray(j.db.records)
+      ? { records: j.db.records.filter(r => !isItemBlockedBySecrets(r, j.db, secZoneB)) }
+      : {}),
     activeSpeaker,
     failClosedOnMissingSpeaker: isGroupChat,
     // A legacy standalone month may be read in a local selection preview only.
@@ -333,6 +378,15 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
     },
   };
   const zones = split && splitCandidates(selected, j.src, { ...scope, chat: c.chat });
+  if (split && secretsActive && restrictedSecretSources.size > 0) {
+    zones.baseline.records = zones.baseline.records.filter(r => {
+      if (r?.secretId || (Array.isArray(r?.secretIds) && r.secretIds.length)) return false;
+      if (r?.sourceId && restrictedSecretSources.has(r.sourceId)) return false;
+      if (Array.isArray(r?.sourceIds) && r.sourceIds.some(id => restrictedSecretSources.has(id))) return false;
+      if (Array.isArray(r?.sourceRefs) && r.sourceRefs.some(ref => ref?.id && restrictedSecretSources.has(ref.id))) return false;
+      return true;
+    });
+  }
   const count = t => c.getTokenCountAsync(t);
   const empty = () => ({ text: "", tokens: 0, segments: [], chosen: [], sourceIds: [], omitted: [] });
   let base;
@@ -415,6 +469,7 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
     }).filter((hit) => {
       const target = hit.item?.raw ?? hit.item;
       if (target?.displayOnly === true) return false;
+      if (secretsActive && isItemBlockedBySecrets(target, j.db, secZoneB)) return false;
       return canSpeakerKnowWithSources(target, activeSpeaker, recordsById, {
         failClosedOnMissingSpeaker: isGroupChat,
       });
@@ -440,6 +495,18 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
       finalText = nextFull;
       finalTokens = measuredTotal;
       recallTokens = Math.max(0, measuredTotal - plan.tokens);
+    }
+  }
+  if (secretsActive && s.inject && allowance > 0 && secZoneB?.allowed?.length) {
+    for (const item of secZoneB.allowed) {
+      if (item?.restricted === false) continue;
+      const line = String(item?.text ?? "").trim();
+      if (!line) continue;
+      const nextText = finalText ? `${finalText}\n${line}` : line;
+      const measured = await count(nextText);
+      if (!Number.isFinite(measured) || measured > allowance) continue;
+      finalText = nextText;
+      finalTokens = measured;
     }
   }
   const past = warming && await warming;
@@ -483,7 +550,10 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
     for (const k of ["chosen", "segments", "sourceIds", "omitted"])
       plan[k] = [...(base[k] ?? []), ...(plan[k] ?? [])];
   }
-  const covered = new Set(plan.sourceIds);
+  const coveredSourceIds = filteredSecretSources && filteredSecretSources.size > 0
+    ? (plan.sourceIds ?? []).filter(id => !filteredSecretSources.has(id))
+    : plan.sourceIds;
+  const covered = new Set(coveredSourceIds);
   const uncoveredSourceIds = [];
   for (let i = 0; i < j.src.length; i++) {
     const x = j.src[i];
@@ -496,8 +566,13 @@ export async function contextPlan(j, available = null, explainPrequels = null) {
   if (j.db.records.some(r=>r.sourceState !== "complete")) reasons.add("来源未核实");
   return {
     ...status,...plan, text: finalText, tokens: finalTokens, recalls, recallTokens, ...placement,selected:!!finalText,
-    coveredSourceIds:plan.sourceIds,
+    coveredSourceIds,
     uncoveredSourceIds,
+    ...(secretsActive ? {
+      secretFilteredCount: secZoneB?.filteredCount ?? 0,
+      secretFilteredSourceIds: [...filteredSecretSources],
+      secretScopeHash: secZoneB?.scopeHash ?? "s0",
+    } : {}),
     reasons:[...reasons],
     emptyReason: finalText ? "" : allowance === 0
       ? "记忆预算设为 0，请在设置中增加预算" : plan.emptyReason || "没有可用的记忆文本",

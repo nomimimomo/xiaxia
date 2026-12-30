@@ -3,6 +3,8 @@ import { getOrBuildDerived } from "./derived-cache.js";
 import { buildRecallIndex, queryRecallIndex } from "./recall-index.js";
 import { sha256Fallback } from "./crypto.js";
 import { normalizeText, canSpeakerKnowWithSources } from "./epistemic.js";
+import { activeBranchId } from "./model-core.js";
+import { hasSecrets, evaluateSecretAccess, isItemBlockedBySecrets } from "./secrets.js";
 
 const SINGLE_CJK_RE = /^[\u4e00-\u9fff]$/;
 const AMBIGUOUS_MARGIN = 0.25;
@@ -314,6 +316,20 @@ export function recallNaturalMemories({
   }
   const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker || store.isGroup || store.failClosedOnMissingSpeaker || context?.isGroupChat || (store.groupId != null && store.groupId !== "") || (context?.groupId != null && context.groupId !== "")) };
   const currentFloor = chat.length - 1;
+  const secretsActive = hasSecrets(store);
+  let secEvals = null;
+  if (secretsActive) {
+    const speakers = Array.isArray(activeSpeakers) && activeSpeakers.length > 0 ? activeSpeakers : [null];
+    const secBase = {
+      atFloor: currentFloor,
+      branchId: activeBranchId(store),
+      channel: "retrieval",
+      isGroupChat: epOpts.failClosedOnMissingSpeaker,
+      groupId: context?.groupId ?? store.groupId ?? null,
+      disabledMembers: context?.disabledMembers ?? [],
+    };
+    secEvals = speakers.map((who) => evaluateSecretAccess(store, { ...secBase, viewerEntityId: who }));
+  }
   const delivered = alreadyDeliveredFloors instanceof Set
     ? alreadyDeliveredFloors
     : new Set(alreadyDeliveredFloors ?? []);
@@ -324,6 +340,7 @@ export function recallNaturalMemories({
     if (item.maxFloor >= 0 && item.maxFloor >= currentFloor - minActiveGap) return;
     if (item.tier === "floor" && delivered.has(item.floor) && !item.hasPendingErrata) return;
     if (!respectsEpistemicVisibility(item, activeSpeakers, recordsById, epOpts)) return;
+    if (secEvals && secEvals.some((ev) => isItemBlockedBySecrets(item, store, ev))) return;
     if (!verifyBranchAncestry(item, chat)) return;
     const age = Math.max(1, currentFloor - Math.max(0, item.maxFloor));
     const decay = 1 / (1 + Math.log1p(age / 120));
@@ -356,10 +373,22 @@ export function recallNaturalMemories({
 /**
  * 手动搜索：绕过时间衰减与 minScore 门限，同时过分支血缘校验防止鬼魂条目。
  */
-export function manualSearchMemories(dbOrJournal, chat, query) {
+export function manualSearchMemories(dbOrJournal, chat, query, opts = {}) {
   const store = dbOrJournal?.db ?? dbOrJournal;
   const term = normalizeText(query);
   if (!store || !term) return [];
+
+  const secEval = hasSecrets(store)
+    ? evaluateSecretAccess(store, {
+        viewerEntityId: opts.viewerEntityId ?? opts.activeSpeaker ?? null,
+        atFloor: Array.isArray(chat) && chat.length ? chat.length - 1 : Infinity,
+        branchId: opts.branchId ?? activeBranchId(store),
+        channel: "retrieval",
+        isGroupChat: Boolean(opts.isGroupChat || (opts.groupId === 0) || (opts.groupId != null && opts.groupId !== "")),
+        groupId: opts.groupId ?? null,
+        disabledMembers: opts.disabledMembers ?? [],
+      })
+    : null;
 
   const items = Array.isArray(store.allRecallableItems)
     ? store.allRecallableItems
@@ -368,6 +397,7 @@ export function manualSearchMemories(dbOrJournal, chat, query) {
   const hits = [];
   for (const item of items) {
     if (!verifyBranchAncestry(item, chat)) continue;
+    if (secEval && isItemBlockedBySecrets(item, store, secEval)) continue;
     const hay = normalizeText(
       [
         item.text,

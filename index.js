@@ -386,7 +386,12 @@ async function initialize() {
     "MESSAGE_DELETED",
     "MESSAGE_SWIPED",
   ])
-    listen(name, sync);
+    listen(name, () => {
+      if (name === "MESSAGE_SWIPED") journal._pendingSecretReason = "swiped";
+      else if (name === "MESSAGE_DELETED") journal._pendingSecretReason = "deleted";
+      else if (name === "MESSAGE_EDITED" || name === "MESSAGE_UPDATED") journal._pendingSecretReason = "edited";
+      sync();
+    });
   let completedIds = new Set(),
     normalGeneration = false;
   listen("MESSAGE_RECEIVED", async (index) => {

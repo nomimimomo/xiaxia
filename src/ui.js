@@ -24,6 +24,8 @@ const loadLazyModule = (spec) => {
     case "./runtime-self-check.js": return import("./runtime-self-check.js");
     case "./journal-markdown.js": return import("./journal-markdown.js");
     case "./stats-engine.js": return import("./stats-engine.js");
+    case "./ui-stats-view.js": return import("./ui-stats-view.js");
+    case "./ui-characters-view.js": return import("./ui-characters-view.js");
     default: return Promise.reject(Error("Unknown lazy module: " + spec));
   }
 };
@@ -143,7 +145,14 @@ export class JournalUI {
     for (const observer of this.observers.splice(0)) observer.disconnect();
   }
 
+  disposeViews() {
+    this.statsModule?.disposeStatsView(this);
+    this.charactersModule?.disposeCharactersView(this);
+    this.statsModule = this.charactersModule = null;
+  }
+
   releasePanel() {
+    this.disposeViews();
     this.panelGeneration++;
     this.viewport = null;
     this.loadingShelf = this.pendingRender = this.composing = false;
@@ -548,6 +557,32 @@ export class JournalUI {
     return renderDiagnosticsView(this, p);
   }
 
+  async renderLazyView(main) {
+    const { j, view, panelGeneration } = this;
+    const { epoch, db } = j;
+    const current = () => !this.destroyed && this.j === j && j.epoch === epoch &&
+      j.db === db && this.view === view && this.panelGeneration === panelGeneration &&
+      this.root.querySelector("main") === main;
+    main.append(E("p", "加载中…", "sj-empty"));
+    try {
+      const stats = view === "stats";
+      const result = await (stats ? this.lazy.load("./ui-stats-view.js")
+        : this.lazy.load("./ui-characters-view.js"));
+      if (!current() || result.stale) return;
+      if (!result.ok) throw result.error;
+      main.replaceChildren();
+      if (stats) {
+        this.statsModule = result.mod;
+        result.mod.renderStatsView(this, main);
+      } else {
+        this.charactersModule = result.mod;
+        result.mod.renderCharactersView(this, main);
+      }
+    } catch {
+      if (current()) main.replaceChildren(E("p", "加载失败，请切页重试", "sj-error"));
+    }
+  }
+
   render() {
     if (this.destroyed || (this.panelGeneration && !this.root.open)) return;
     this.syncHost?.();
@@ -580,6 +615,7 @@ export class JournalUI {
       this.renderBook !== this.j.db?.bookId ||
       this.renderEpoch !== this.j.epoch
     ) {
+      this.disposeViews();
       this.drafts.clear();
       this.openEditors.clear();
       this.floorDrafts.clear();
@@ -638,16 +674,23 @@ export class JournalUI {
       for (const [view, label] of [
         ["memories", "记忆"],
         ["handbook", "手账"],
+        ["characters", "人物"],
         ["tasks", "整理"],
-        ["settings", "设置"],
+        ["stats", "统计"],
+        ["settings", "⚙"],
       ]) {
         const b = this.button(nav, label, () => {
           this.view = view;
         });
+        if (view === "settings") {
+          b.className = "sj-nav-gear";
+          b.setAttribute("aria-label", "设置");
+          b.title = "设置";
+        }
         b.classList.toggle("sj-active", view === this.view);
         if (this.isReadonly() && ["tasks", "settings"].includes(view)) {
           b.disabled = true;
-          b.title = "只读翻阅模式，请先打开对应聊天再整理或设置";
+          if (view === "tasks") b.title = "只读翻阅模式，请先打开对应聊天再整理";
         }
       }
       r.append(nav);
@@ -742,6 +785,7 @@ export class JournalUI {
     if (this.view === "shelf") renderShelf(this, main);
     else if (this.view === "memories") renderMemories(this, main);
     else if (this.view === "handbook") renderHandbook(this, main);
+    else if (this.view === "stats" || this.view === "characters") this.renderLazyView(main);
     else if (this.view === "tasks") taskView(this, main);
     else if (this.view === "settings") configuration(this, main);
 

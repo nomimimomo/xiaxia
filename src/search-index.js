@@ -3,6 +3,7 @@ import { claimKind } from "./prequel.js";
 import { blockedArchive } from "./epistemic-partition.js";
 import { scopedAccessAllowed } from "./prequel-bundle.js";
 import { segmentMixedTokens } from "./cjk-segment.js";
+import { hasSecrets, evaluateSecretAccess, isItemBlockedBySecrets } from "./secrets.js";
 
 const words = input => [...new Set((Array.isArray(input) ? input : [input])
   .flatMap(s => String(s ?? "").toLowerCase().split(/\s+/)).filter(Boolean))];
@@ -118,7 +119,7 @@ export function buildReadingSearchIndex(db, sort = rows => rows) {
     }
   });
   for (const [token,list] of postings) postings.set(token,Int32Array.from(list));
-  return {rows,recordsById,floors,events,postings,texts,ymCodes,kindBits,protectedTerms,permissions:new Map(),intersections:new Map()};
+  return {rows,recordsById,floors,events,postings,texts,ymCodes,kindBits,protectedTerms,permissions:new Map(),intersections:new Map(),dbRef:db};
 }
 
 function candidates(index, terms) {
@@ -227,7 +228,30 @@ export function searchMemoriesFast(index, opts = {}, ctx = {}) {
   }
   const allowed = perspective(speaker || filter);
   const narrower = filter && speaker && filter !== speaker && perspective(filter);
-  const visible = item => allowed(item) && (!narrower || narrower(item));
+  const secDb = ctx.db ?? index.dbRef;
+  const secretsActive = secDb ? hasSecrets(secDb) : false;
+  let secEval = null;
+  let secNarrowEval = null;
+  if (secretsActive) {
+    const secBase = {
+      atFloor: Number.isFinite(ctx.atFloor) ? ctx.atFloor : Infinity,
+      branchId: ctx.branchId,
+      channel: "retrieval",
+      isGroupChat: Boolean(group),
+      groupId: ctx.groupId ?? null,
+      disabledMembers: ctx.disabledMembers ?? [],
+    };
+    secEval = evaluateSecretAccess(secDb, { ...secBase, viewerEntityId: speaker || filter });
+    if (filter && speaker && filter !== speaker) {
+      secNarrowEval = evaluateSecretAccess(secDb, { ...secBase, viewerEntityId: filter });
+    }
+  }
+  const visible = item => {
+    if (!allowed(item) || (narrower && !narrower(item))) return false;
+    if (secretsActive && (isItemBlockedBySecrets(item, secDb, secEval) ||
+        (secNarrowEval && isItemBlockedBySecrets(item, secDb, secNarrowEval)))) return false;
+    return true;
+  };
   const from = month(opts.fromYm), to = month(opts.toYm);
   const bit = {fact:1,pending:2}[opts.factFilter];
   const ids = candidates(index,terms);

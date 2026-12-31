@@ -1,9 +1,10 @@
 import { canonicalJson } from "./host-bridge.js";
 import { sha256Fallback } from "./crypto.js";
 import { computeFloorFingerprint } from "./recall.js";
+import { sanitizeExportPayload, previewSecretsMergeV2, applySecretsMergeAndRevalidate } from "./sanitize-export.js";
+export { previewSecretsMergeV2, applySecretsMergeAndRevalidate };
 
 export const CURRENT_SCHEMA_VERSION = 2;
-const SECRET_KEY_RE = /(api[_-]?key|secret|password|cookie|access[_-]?token|auth[_-]?token)/i;
 
 function computeRevisionHash(doc) {
   return sha256Fallback(canonicalJson(doc ?? {})).slice(0, 32);
@@ -11,17 +12,6 @@ function computeRevisionHash(doc) {
 
 function utf8ByteLength(str) {
   return new TextEncoder().encode(String(str ?? "")).byteLength;
-}
-
-function stripSecretsDeep(value) {
-  if (Array.isArray(value)) return value.map(stripSecretsDeep);
-  if (!value || typeof value !== "object") return value;
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (SECRET_KEY_RE.test(k)) continue;
-    out[k] = stripSecretsDeep(v);
-  }
-  return out;
 }
 
 /**
@@ -46,7 +36,7 @@ export function sanitizeAndValidateImport(rawImport) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     throw new Error("导入数据格式无效");
   }
-  const clean = stripSecretsDeep(structuredClone(obj));
+  const clean = sanitizeExportPayload(obj, "backup");
   const sourceFormat =
     clean.sourceFormat === "wi_projection" || clean.entries
       ? "wi_projection"
@@ -180,8 +170,11 @@ export function previewImportDiff(localJournal, rawImport, chatFloors = []) {
     });
   }
 
+  const incomingSecrets = parsed.secrets ?? parsed.db?.secrets;
   return {
     blocked: false,
+    secrets: previewSecretsMergeV2(localJournal?.secrets, incomingSecrets),
+    incomingSecrets,
     baseRevisionHash: computeRevisionHash(localJournal),
     sourceFormat: parsed.sourceFormat,
     items,
@@ -246,7 +239,7 @@ function applyDecisionsPure(snapshotBefore, diffPreview, decisionsMap) {
 /**
  * 阶段 3：原子提交导入（持锁 -> 校验乐观锁 -> clone 应用 -> 写盘 -> 读回核验 -> 失败诚实区分回滚结果）。
  */
-export async function commitImportAtomic({ diffPreview, decisionsMap, hostIO }) {
+export async function commitImportAtomic({ diffPreview, decisionsMap, hostIO, secretsResolutions, sourceIndex }) {
   const lock = await hostIO.acquireLock("story_journal_commit");
   if (!lock?.acquired) return { ok: false, status: "lock_busy", error: "LOCK_BUSY", rolledBack: false };
 
@@ -258,6 +251,17 @@ export async function commitImportAtomic({ diffPreview, decisionsMap, hostIO }) 
     }
 
     const { next: nextState, appliedCount } = applyDecisionsPure(snapshotBefore, diffPreview, decisionsMap);
+    let secretsStats;
+    if (diffPreview.incomingSecrets) {
+      const choices = secretsResolutions ?? decisionsMap?.secrets ?? new Map(
+        [...diffPreview.secrets.items, ...diffPreview.secrets.evidences].map(({ key }) =>
+          [key, decisionsMap instanceof Map ? decisionsMap.get(key) : decisionsMap?.[key]]));
+      const merged = applySecretsMergeAndRevalidate(snapshotBefore.secrets, diffPreview.incomingSecrets,
+        choices, sourceIndex ?? hostIO.sourceIndex);
+      nextState.secrets = merged.secrets;
+      secretsStats = merged.stats;
+    }
+    const total = appliedCount + (secretsStats?.mergedItems ?? 0) + (secretsStats?.mergedEvidences ?? 0);
     nextState.checksum = computeRevisionHash(nextState);
 
     hostIO.setJournal(nextState);
@@ -268,8 +272,9 @@ export async function commitImportAtomic({ diffPreview, decisionsMap, hostIO }) 
     return {
       ok: true,
       status: "verified",
-      appliedCount,
-      committedCount: appliedCount,
+      ...(secretsStats && { secretsStats }),
+      appliedCount: total,
+      committedCount: total,
       checksum: nextState.checksum,
     };
   } catch (err) {
@@ -312,6 +317,7 @@ export async function commitImportAtomic({ diffPreview, decisionsMap, hostIO }) 
 }
 
 const KNOWN_V2_KEYS = new Set([
+  "secrets",
   "schemaVersion",
   "schema",
   "stateVersion",

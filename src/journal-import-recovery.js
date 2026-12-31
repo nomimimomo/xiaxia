@@ -39,7 +39,7 @@ function memoryPatch(before, after, kind, entryId) {
   }
   const list = Array.isArray(before.summaries) ? "summaries" : "records";
   if (kind === "import_commit") {
-    for (const key of [list, "legacyHistory", "checksum", "entityRegistry"]) {
+    for (const key of [list, "legacyHistory", "checksum", "entityRegistry", "secrets"]) {
       if (!Object.hasOwn(before, key) && Object.hasOwn(after, key)) patch.changes.push([[key]]);
       else diff(before[key], after[key], [key]);
     }
@@ -124,6 +124,10 @@ export async function commitV2Import({ loadCold, importLock }, diffPreview, deci
     return commitImportAtomic({
       diffPreview,
       decisionsMap,
+      sourceIndex: {
+        liveSourceIds: new Set((this.src ?? []).map((s) => s.id)),
+        liveHashes: new Map((this.src ?? []).map((s) => [s.id, s.hash])),
+      },
       hostIO: {
         acquireLock: async () => ({ acquired: true, token: "journal-tx" }),
         releaseLock: async () => {},

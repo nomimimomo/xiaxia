@@ -1493,6 +1493,7 @@ export function exportBook(db) {
     archiveDrafts: (db.archiveDrafts ?? []).filter((a) => a.valid).map(safe),
     events,
     anniversaries,
+    ...(db?.secrets && typeof db.secrets === "object" ? { secrets: clone(db.secrets) } : {}),
   };
 }
 export function importBook(db, p) {

@@ -22,21 +22,34 @@ export function renderTransferView(ui, p) {
   ui.button(exportRow, "直接导出已有手账", () =>
     ui.download("story-journal.json", M.exportBook(j.db)),
   );
+  const mdAuthorLabel = E("label", undefined, "sj-check-row");
+  const mdAuthorInput = E("input");
+  mdAuthorInput.type = "checkbox";
+  mdAuthorInput.checked = !!ui.mdIncludeSecrets;
+  mdAuthorInput.onchange = () => {
+    ui.mdIncludeSecrets = !!mdAuthorInput.checked;
+  };
+  mdAuthorLabel.append(mdAuthorInput, E("span", "含秘密（作者视图）"));
   ui.button(exportRow, "导出 Markdown 手账", async () => {
     const loaded = await getLazy(ui).load("./journal-markdown.js");
     if (!loaded.ok || loaded.stale) return;
-    const md = loaded.mod.exportJournalMarkdown(j.db, {
+    const opts = {
       title: j.context?.()?.name2 || "今日说法",
       exportedAt: new Date().toISOString().slice(0, 10),
       includeQuotes: true,
-    });
-    const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
+      includeSecrets: !!ui.mdIncludeSecrets,
+    };
+    const blob = typeof loaded.mod.buildJournalMarkdownBlob === "function"
+      ? loaded.mod.buildJournalMarkdownBlob(j.db, opts)
+      : new Blob([loaded.mod.exportJournalMarkdown(j.db, opts)], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
     const a = E("a");
     a.href = url;
-    a.download = "story-journal.md";
+    a.download = opts.includeSecrets ? "story-journal-author.md" : "story-journal.md";
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
+  exportRow.append(mdAuthorLabel);
   p.append(exportRow);
 
   if (ui.exportPrecheckData) {
@@ -140,9 +153,13 @@ export function renderTransferView(ui, p) {
         return;
       }
       ui.v2ImportPreview = preview;
-      ui.v2ImportDecisions = new Map(
-        preview.items.map((item) => [item.key, item.defaultDecision]),
-      );
+      const secretRows = preview.secrets && preview.secrets.status !== "ABSENT"
+        ? [...(preview.secrets.items ?? []), ...(preview.secrets.evidences ?? [])]
+        : [];
+      ui.v2ImportDecisions = new Map([
+        ...preview.items.map((item) => [item.key, item.defaultDecision]),
+        ...secretRows.map((row) => [row.key, row.defaultDecision]),
+      ]);
       ui.render();
       return;
     }
@@ -258,6 +275,40 @@ export function renderTransferView(ui, p) {
       li.append(seg);
       list.append(li);
     }
+    const secretConflicts = preview.secrets && preview.secrets.status !== "ABSENT"
+      ? [...(preview.secrets.items ?? []), ...(preview.secrets.evidences ?? [])].filter(
+          (row) => row.status === "CONFLICT_MANUAL_PROTECTED" || row.status === "CONFLICT_AUTO_DIVERGED",
+        )
+      : [];
+    for (const sRow of secretConflicts) {
+      const li = E("li", undefined, "sj-diff-card");
+      li.dataset.key = sRow.key;
+      const row = E("div", undefined, "sj-row");
+      const label = sRow.secretId ? `秘密 ${sRow.secretId}` : `知情 ${sRow.evidenceId}`;
+      row.append(E("span", label, "sj-key"));
+      if (sRow.status === "CONFLICT_MANUAL_PROTECTED") {
+        const tag = E("span", "人工锁定", "sj-tag sj-tag--warn");
+        tag.dataset.tag = "locked";
+        row.append(tag);
+      }
+      li.append(row);
+      const seg = E("div", undefined, "sj-seg");
+      seg.setAttribute("role", "radiogroup");
+      const currentDec = ui.v2ImportDecisions.get(sRow.key) ?? sRow.defaultDecision;
+      for (const [dec, text] of [
+        ["keep_local", "保留本地"],
+        ["take_import", "采用导入"],
+      ]) {
+        const b = E("button", text);
+        b.type = "button";
+        b.setAttribute("role", "radio");
+        b.dataset.dec = dec;
+        b.setAttribute("aria-checked", String(currentDec === dec));
+        seg.append(b);
+      }
+      li.append(seg);
+      list.append(li);
+    }
     sheet.append(list);
 
     const foot = E("div", undefined, "sj-bar sj-bar--sticky");
@@ -304,7 +355,11 @@ export function renderTransferView(ui, p) {
         } else {
           ui.v2ImportPreview = null;
           ui.v2ImportDecisions = new Map();
-          ui.exportStatusText = `已应用 ${res.appliedCount ?? res.committedCount} 项合并`;
+          const ss = res.secretsStats;
+          const sNote = ss
+            ? `（秘密 ${ss.mergedItems} 项、证据 ${ss.mergedEvidences} 条${ss.downgradedUnverified ? `，${ss.downgradedUnverified} 条待核对` : ""}）`
+            : "";
+          ui.exportStatusText = `已应用 ${res.appliedCount ?? res.committedCount} 项合并${sNote}`;
         }
         ui.render();
       }

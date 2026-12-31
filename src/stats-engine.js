@@ -61,18 +61,51 @@ async function readBranch(source, id, signal, progress) {
   }
 }
 
+function createIndex(label) {
+  return { label, totals: bucket(), dailyBuckets: {}, firstNode: null, lastNode: null, thresholds: [] };
+}
+
+function record(view, sig, id, floor, key, fresh = true) {
+  const b = view.totals;
+  addRange(b, id, floor);
+  if (fresh) {
+    count(b, sig);
+    const n = b.totalFloors;
+    const target = { branchId: id, rawFloor: floor };
+    view.firstNode ??= target;
+    view.lastNode = target;
+    if (n === 100 || n === 500 || n % 1000 === 0) view.thresholds.push({ ...target, floors: n });
+  }
+  if (!key) return;
+  const day = view.dailyBuckets[key] ??= bucket();
+  if (fresh) count(day, sig);
+  addRange(day, id, floor);
+}
+
+function finish(view, now) {
+  rank(view.totals);
+  for (const b of Object.values(view.dailyBuckets)) rank(b);
+  view.companionDays = computeCompanionDays(view.totals.minTs, now);
+  view.streak = computeStreak(Object.keys(view.dailyBuckets), now);
+}
+
 async function calculate(sources, options, signal) {
-  const failedFiles = [], branches = [], dailyBuckets = {};
+  const failedFiles = [], branches = [];
   const progress = { scanned: 0, onProgress: options.onProgress };
-  const totals = bucket();
+  const merged = createIndex("合并"), perBranch = Object.create(null), originals = new Map();
   let excludedCount = 0, undatedCount = 0;
   for (const [index, source] of sources.entries()) {
     signal.throwIfAborted();
     const raw = source?.id ?? source?.branchId ?? source?.fileName;
-    const id = typeof raw === "string" && raw.trim() && !/^unknown$/i.test(raw.trim())
+    const base = typeof raw === "string" && raw.trim() && !/^unknown$/i.test(raw.trim())
       ? raw : Number.isSafeInteger(raw) ? String(raw) : `#${index + 1}`;
+    let id = base;
+    for (let suffix = 2; id === "MERGED" || Object.hasOwn(perBranch, id); suffix++) id = `${base} (${suffix})`;
     try {
       const branch = await readBranch(source, id, signal, progress);
+      const label = typeof source.label === "string" ? source.label.trim() : "";
+      perBranch[id] = createIndex(label && !/^unknown$/i.test(label) ? label : id);
+      originals.set(id, branch.floors.values());
       branches.push(branch);
       excludedCount += branch.excludedCount;
     } catch {
@@ -84,16 +117,12 @@ async function calculate(sources, options, signal) {
   const scan = scanBranches(branches, {
     onSuspectedDuplicate: options.onSuspectedDuplicate,
     onFloor(sig, fresh, id, floor) {
-      if (fresh) count(totals, sig);
-      addRange(totals, id, floor);
+      // Dedupe returns the canonical node. A copied floor may have a different local date.
+      const original = originals.get(id).next().value;
       const key = localDateKey(sig.tsMs);
-      if (!key) {
-        if (fresh) undatedCount++;
-        return;
-      }
-      const b = dailyBuckets[key] ??= bucket();
-      if (fresh) count(b, sig);
-      addRange(b, id, floor);
+      record(perBranch[id], original, id, floor, original.tsMs === sig.tsMs ? key : localDateKey(original.tsMs));
+      record(merged, sig, id, floor, key, fresh);
+      if (!key && fresh) undatedCount++;
     },
   });
   let step, processed = 0;
@@ -103,12 +132,13 @@ async function calculate(sources, options, signal) {
     if (step.done) break;
     if (++processed % BATCH_SIZE === 0) await pause();
   }
-  rank(totals);
-  for (const b of Object.values(dailyBuckets)) rank(b);
   const now = options.nowMs ?? Date.now();
+  finish(merged, now);
+  for (const view of Object.values(perBranch)) finish(view, now);
+  const { totals, firstNode, lastNode, thresholds, companionDays, streak } = merged;
   return { ...totals, status: failedFiles.length ? "partial" : "complete", failedFiles,
-    excludedCount, undatedCount, dailyBuckets, suspectedDuplicates: step.value.suspectedDuplicates,
-    companionDays: computeCompanionDays(totals.minTs, now), streak: computeStreak(Object.keys(dailyBuckets), now) };
+    excludedCount, undatedCount, dailyBuckets: merged.dailyBuckets, suspectedDuplicates: step.value.suspectedDuplicates,
+    companionDays, streak, firstNode, lastNode, thresholds, perBranch };
 }
 
 // Pass one character/group's archives per run, including group 0.

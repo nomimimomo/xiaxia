@@ -1,11 +1,12 @@
 import { validDate } from "./time.js";
+import { redactExportText } from "./sanitize-export.js";
+import { collectAllRestrictedSourceIds } from "./secrets.js";
 import { activeBranchId, DEFAULT_BRANCH_ID } from "./model-core.js";
 import { canEntitySeeEntry, resolveCanonicalEntityId } from "./alias-merge.js";
 
 const list = value => Array.isArray(value) ? value : [];
-const safeText = value => typeof value === "string" ? value
+const safeText = value => typeof value === "string" ? redactExportText(value)
   .replace(/unknown/gi, "")
-  .replace(/(?:file:\/\/|(?<![a-z])[a-z]:[\\/]|\\\\[^\\\s]+\\|\/(?:home|Users|mnt|tmp)\/)[^\r\n]*/gi, "〔路径已省略〕")
   .trim() : "";
 
 export function escapeYamlScalar(val) {
@@ -84,14 +85,42 @@ function renderRows(rows, prequel = false) {
       if (day.length === 10) out.push("#### " + day);
     }
     const [facts, followups] = groups.get(day);
-    if (facts.length) out.push("**已发生事实**", facts.join("\n"));
-    if (followups.length) out.push("**待跟进约定与伏笔**", followups.join("\n"));
+    if (facts.length) out.push("**已发生事实**", facts);
+    if (followups.length) out.push("**待跟进约定与伏笔**", followups);
     previous = day;
   }
   return out;
 }
 
-export function exportJournalMarkdown(db, options = {}) {
+function appendAuthorTables(chunks, secrets, entities) {
+  const names = new Map(entities.map(e => [e?.id, e?.name]));
+  const titles = new Map();
+  chunks.push("\n\n## 剧情秘密目录");
+  for (const [id, item] of Object.entries(secrets?.items ?? {})) {
+    if (!item) continue;
+    const title = escapeMdLine(item.title) || "未命名秘密";
+    titles.set(item.secretId ?? id, title);
+    const verified = item.truthStatus === "verified" && (!item.factKind || item.factKind === "fact");
+    chunks.push("\n\n### " + title + (verified ? "" : "（待核实）"));
+    for (const fact of list(item.facts)) {
+      const text = escapeMdLine(fact?.text);
+      if (text) chunks.push("\n- " + text);
+    }
+  }
+  chunks.push("\n\n## 人物知情状态表\n\n| 人物 | 秘密 | 知情状态 | 依据 |\n| --- | --- | --- | --- |");
+  const labels = new Map([["known", "知情"], ["heard", "听闻"], ["unaware", "不知情"]]);
+  for (const ev of Object.values(secrets?.evidences ?? {})) {
+    if (!ev || !titles.has(ev.secretId)) continue;
+    const who = escapeMdLine(names.get(ev.entityId) ?? ev.entityId) || "未具名";
+    const state = ev.invalidated ? "待核实" : labels.get(ev.kind) ?? "待核实";
+    chunks.push("\n| " + who + " | " + titles.get(ev.secretId) + " | " + state +
+      " | " + (ev.manual === true ? "人工裁定" : "来源证据") + " |");
+  }
+}
+
+function markdownChunks(db, options) {
+  const author = options.includeSecrets === true;
+  const restricted = author ? new Set() : collectAllRestrictedSourceIds(db);
   const branch = options.branchId ?? activeBranchId(db);
   const registry = db.entityRegistry;
   const scoped = options.viewerEntityId != null;
@@ -114,6 +143,9 @@ export function exportJournalMarkdown(db, options = {}) {
     }
     const result = [];
     for (const row of rows) {
+      if (!author && [row, row.epistemic].some(r => r && (r.secretId || r.secretIds?.length ||
+          restricted.has(r.sourceId) || list(r.sourceIds).some(id => restricted.has(id)) ||
+          [...list(r.sources), ...list(r.sourceRefs)].some(s => restricted.has(s?.id ?? s))))) continue;
       if ([row, row.epistemic].some(r => Array.isArray(r?.knownBy) && !r.knownBy.length)) continue;
       if (scoped) {
         if (!viewer || !canEntitySeeEntry(row, viewer, registry, { recordsById })) continue;
@@ -139,6 +171,26 @@ export function exportJournalMarkdown(db, options = {}) {
     "record_count: " + (current.length + prior.length),
     "---",
   ];
-  return [header.join("\n"), ...(prior.length ? ["## 前篇", ...renderRows(prior, true)] : []),
-    ...renderRows(current)].join("\n\n") + "\n";
+  const chunks = [header.join("\n")];
+  if (author) chunks.push("\n\n> **剧透警示：作者全量导出，包含剧情秘密与人物知情状态，请勿公开分享。**");
+  function append(blocks) {
+    for (const block of blocks) {
+      if (Array.isArray(block)) {
+        for (const [i, line] of block.entries()) chunks.push((i ? "\n" : "\n\n") + line);
+      } else chunks.push("\n\n" + block);
+    }
+  }
+  if (prior.length) append(["## 前篇", ...renderRows(prior, true)]);
+  append(renderRows(current));
+  if (author) appendAuthorTables(chunks, db.secrets, entities);
+  chunks.push("\n");
+  return chunks;
+}
+
+export function exportJournalMarkdown(db, options = {}) {
+  return markdownChunks(db, options).join("");
+}
+
+export function buildJournalMarkdownBlob(db, options = {}) {
+  return new Blob(markdownChunks(db, options), { type: "text/markdown;charset=utf-8" });
 }

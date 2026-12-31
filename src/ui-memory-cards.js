@@ -9,6 +9,7 @@ import { applyPromiseResolution, PROMISE_ACTIONS_BY_KIND, getPromiseFactKind } f
 import { resolveEntryToFloor } from "./jump-resolver.js";
 import { bindLongPress } from "./ui-gestures.js";
 import { E, inlineConfirmButton } from "./ui-dom.js";
+import { createSecretsFromMemoryCard, splitSummaryFactDrafts } from "./secrets-tx.js";
 
 const expandedEntries = new WeakMap();
 
@@ -461,6 +462,9 @@ export function renderRecordCard(ui, parent, r) {
     if (r.valid && !r.retired && !r.imported) attachmentButton(ui, card, r);
     if (!r.displayOnly) ui.button(card, "关联事件", () => renderEventEditor(ui, card, r));
     if (!r.displayOnly) ui.button(card, "加入重要日期", () => ui.seedImportant(r));
+    if (r.valid && !r.retired) {
+      ui.button(card, "标为秘密", () => renderSecretMarkForm(ui, card, r));
+    }
   } else {
     ui.button(card, "原文来源", () => renderSourceReader(ui, card, r));
   }
@@ -790,4 +794,102 @@ export function renderSplitEvent(ui, parent, event) {
   ui.button(row, "取消", () => form.remove());
   form.append(row);
   parent.append(form);
+}
+
+function renderSecretMarkForm(ui, card, r) {
+  const existing = card.querySelector("[data-secret-mark-form]");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  const form = E("section");
+  form.dataset.secretMarkForm = "1";
+  const reg = ui.j.db?.entityRegistry?.items ?? ui.j.db?.entityRegistry;
+  const people = (Array.isArray(reg) ? reg : []).filter((p) => {
+    if (!p || (p.kind && p.kind !== "person")) return false;
+    const raw = p.id == null ? "" : String(p.id).trim();
+    return Boolean(raw) && !/^(?:0|nan|匿名|无|未指定|未设置)$|\bunknown\b/i.test(raw);
+  });
+  const initialDrafts = splitSummaryFactDrafts(r.text ?? "");
+  const rows = (initialDrafts.length ? initialDrafts : [String(r.text ?? "").trim()]).map((text) => ({
+    text,
+    knownBy: new Set(),
+  }));
+  const listEl = E("div");
+  const errEl = E("p", "", "sj-error");
+  errEl.hidden = true;
+
+  function renderRows() {
+    listEl.replaceChildren();
+    rows.forEach((draft, idx) => {
+      const item = E("div");
+      const inputRow = E("div", null, "sj-inline-row");
+      const input = E("input");
+      input.type = "text";
+      input.value = draft.text;
+      input.placeholder = "事实内容";
+      input.oninput = () => {
+        draft.text = input.value;
+      };
+      inputRow.append(input);
+      if (rows.length > 1) {
+        const rm = E("button", "移除", "sj-mini-btn");
+        rm.type = "button";
+        rm.onclick = () => {
+          rows.splice(idx, 1);
+          renderRows();
+        };
+        inputRow.append(rm);
+      }
+      item.append(inputRow);
+      if (people.length) {
+        const whoRow = E("div", null, "sj-inline-row");
+        for (const p of people) {
+          const lbl = E("label");
+          const cb = E("input");
+          cb.type = "checkbox";
+          cb.checked = draft.knownBy.has(p.id);
+          cb.onchange = () => {
+            if (cb.checked) draft.knownBy.add(p.id);
+            else draft.knownBy.delete(p.id);
+          };
+          lbl.append(cb, " " + (p.name || p.id));
+          whoRow.append(lbl);
+        }
+        item.append(whoRow);
+      }
+      listEl.append(item);
+    });
+  }
+
+  renderRows();
+  const actRow = E("div", null, "sj-inline-row");
+  const addBtn = E("button", "加一条", "sj-mini-btn");
+  addBtn.type = "button";
+  addBtn.onclick = () => {
+    rows.push({ text: "", knownBy: new Set() });
+    renderRows();
+  };
+  const submitBtn = ui.button(actRow, "提交秘密", async () => {
+    errEl.hidden = true;
+    const payload = rows
+      .map((d) => ({ text: d.text.trim(), knownBy: [...d.knownBy] }))
+      .filter((d) => d.text);
+    const res = await createSecretsFromMemoryCard(ui.j, r, payload);
+    if (!res?.ok) {
+      errEl.textContent = res?.message || res?.reason || "创建失败";
+      errEl.hidden = false;
+      return;
+    }
+    form.remove();
+    ui.render();
+  });
+  submitBtn.className = "sj-btn-accent";
+  const cancelBtn = E("button", "取消", "sj-mini-btn");
+  cancelBtn.type = "button";
+  cancelBtn.onclick = () => form.remove();
+  actRow.prepend(addBtn);
+  actRow.append(cancelBtn);
+  form.append(listEl, errEl, actRow);
+  card.append(form);
 }

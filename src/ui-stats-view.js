@@ -1,4 +1,5 @@
 import { E, disclosure } from "./ui-dom.js";
+import { deriveDailyRows, deriveFactMilestones, jumpToBranchFloor } from "./stats-milestones.js";
 import { createStatsRunner as defaultCreateStatsRunner } from "./stats-engine.js";
 import {
   localDateKey,
@@ -99,6 +100,10 @@ function createViewState(nowMs) {
   return {
     state: "IDLE",
     committedReport: null,
+    branchId: "MERGED",
+    sortBy: "date",
+    order: "desc",
+    includeZeroDays: false,
     runId: 0,
     controller: null,
     runner: null,
@@ -144,47 +149,6 @@ function ensureState(ui, deps) {
   return st;
 }
 
-function projectMessage(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const extraIn = raw.extra && typeof raw.extra === "object" ? raw.extra : null;
-  const isSystem = raw.is_system === true;
-  const sjHidden = extraIn?.storyJournalHidden === true;
-  if (isSystem && !sjHidden) {
-    return {
-      is_user: raw.is_user === true,
-      is_system: true,
-      name: raw.name,
-      send_date: raw.send_date,
-    };
-  }
-  const out = {
-    is_user: raw.is_user === true,
-    is_system: isSystem,
-    name: raw.name,
-    send_date: raw.send_date,
-    mes: raw.mes,
-  };
-  if (extraIn) {
-    const extra = {};
-    if (extraIn.storyJournalId !== undefined) extra.storyJournalId = extraIn.storyJournalId;
-    if (extraIn.storyJournalHidden !== undefined) extra.storyJournalHidden = extraIn.storyJournalHidden;
-    if (extraIn.reasoning !== undefined) extra.reasoning = extraIn.reasoning;
-    if (extraIn.media !== undefined) extra.media = extraIn.media;
-    if (extraIn.files !== undefined) extra.files = extraIn.files;
-    if (Object.keys(extra).length > 0) out.extra = extra;
-  }
-  return out;
-}
-
-function projectMessages(messages) {
-  if (!Array.isArray(messages)) throw new TypeError("Invalid archive");
-  const projected = new Array(messages.length);
-  for (let i = 0; i < messages.length; i++) {
-    projected[i] = projectMessage(messages[i]);
-  }
-  return projected;
-}
-
 function buildSourceId(book, usedIds, fallbackIndex) {
   const raw = book?.title || book?.fileName || book?.chatId || book?.id || `#${fallbackIndex + 1}`;
   let base = String(raw).trim();
@@ -213,7 +177,7 @@ function collectSelectedBooks(st) {
 }
 
 function buildSources(ctx, books, fetchBookRowsFn) {
-  const usedIds = new Set();
+  const usedIds = new Set(["MERGED"]);
   return books.map((book, idx) => {
     const id = buildSourceId(book, usedIds, idx);
     if (book.isCurrent) {
@@ -224,7 +188,8 @@ function buildSources(ctx, books, fetchBookRowsFn) {
         async loadMessages({ signal }) {
           signal?.throwIfAborted?.();
           const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
-          return projectMessages(chat);
+          // extractFloorSig projects only the current batch, skipping external hidden messages.
+          return chat;
         },
       };
     }
@@ -238,7 +203,7 @@ function buildSources(ctx, books, fetchBookRowsFn) {
         const { chatMetadata, messages } = splitChatFile(raw);
         const mainChat = chatMetadata?.main_chat ?? raw[0]?.main_chat;
         if (mainChat) this.header = { main_chat: String(mainChat) };
-        return projectMessages(messages);
+        return messages;
       },
     };
   });
@@ -300,6 +265,7 @@ function formatStreak(report, activeDays) {
 }
 
 function cancelInFlight(st) {
+  st.jump?.abort();
   st.runId++;
   const ctrl = st.controller;
   st.controller = null;
@@ -441,6 +407,11 @@ function startStatsRun(ui, st, container, deps) {
       }
       if (report?.status === "complete") {
         st.committedReport = report;
+        st.branchId = "MERGED";
+        st.targets = new Map(sources.map(({ id }, i) => {
+          const book = books[i];
+          return [id, { chatFile: book.chatId || book.fileName, groupId: book.groupId, characterId: book.characterId }];
+        }));
         st.failedFiles = [];
         st.state = "DONE";
         if (!st.monthPinned && report.maxTs != null) {
@@ -477,6 +448,7 @@ function clearSessionReport(ui, st, container, deps) {
     /* ignore */
   }
   st.committedReport = null;
+  st.targets = null;
   st.failedFiles = [];
   st.progress = 0;
   st.selectedDate = null;
@@ -544,9 +516,9 @@ function renderMetricGrid(report) {
   return grid;
 }
 
-function renderReceipt(st) {
+function renderReceipt(st, report) {
   if (!st.selectedDate) return null;
-  const buckets = st.committedReport?.dailyBuckets ?? {};
+  const buckets = report?.dailyBuckets ?? {};
   const bucket = Object.prototype.hasOwnProperty.call(buckets, st.selectedDate)
     ? buckets[st.selectedDate]
     : undefined;
@@ -589,7 +561,7 @@ function renderReceipt(st) {
   return wrap;
 }
 
-function renderHeatmap(ui, st, container, deps) {
+function renderHeatmap(ui, st, container, deps, report) {
   const wrap = E("div", undefined, "sj-heatmap");
   const nav = E("div");
   const prevBtn = E("button", "上一月");
@@ -640,7 +612,7 @@ function renderHeatmap(ui, st, container, deps) {
   }
   grid.append(headerRow);
 
-  const buckets = st.committedReport?.dailyBuckets ?? {};
+  const buckets = report?.dailyBuckets ?? {};
   const matrix = buildHeatmapMonthMatrix(buckets, st.year, st.month, {
     weekStartsMonday: st.weekStartsMonday,
   });
@@ -691,6 +663,7 @@ function renderHeatmap(ui, st, container, deps) {
       btn.type = "button";
       btn.setAttribute("role", "gridcell");
       btn.dataset.lvl = String(lvl);
+      btn.style?.setProperty("--sj-hm-o", [".12", ".34", ".58", ".80", "1"][lvl]);
       btn.dataset.date = cell.dateKey;
       btn.setAttribute(
         "aria-label",
@@ -784,6 +757,90 @@ function renderPicker(ui, st, container, deps) {
   return details;
 }
 
+function selector(label, options, value, change) {
+  const el = E("select");
+  el.setAttribute("aria-label", label);
+  for (const [key, text] of options) {
+    const option = E("option", text);
+    option.value = key;
+    el.append(option);
+  }
+  el.value = value;
+  el.onchange = () => change(el.value);
+  return el;
+}
+
+function renderFacts(ui, st, container) {
+  const report = st.committedReport;
+  const daily = disclosure(container, "每日明细", true);
+  const controls = E("div", undefined, "sj-daily");
+  const list = E("div");
+  const draw = () => {
+    const rows = deriveDailyRows(report, st);
+    list.replaceChildren?.();
+    if (!rows.length) list.append(E("span", "暂无数据"));
+    let offset = 0;
+    const more = E("button", "更多日期");
+    more.type = "button";
+    const batch = () => {
+      more.remove?.();
+      for (const row of rows.slice(offset, offset + 31)) {
+        list.append(E("div", `${row.dateKey} · ${row.totalFloors} 楼 · ${row.visibleChars} 字`));
+      }
+      offset += 31;
+      if (offset < rows.length) list.append(more);
+    };
+    more.onclick = batch;
+    batch();
+  };
+  const label = E("label");
+  const zero = E("input");
+  zero.type = "checkbox";
+  zero.checked = st.includeZeroDays;
+  zero.onchange = () => { st.includeZeroDays = zero.checked; draw(); };
+  label.append(zero, "显示零聊天日");
+  controls.append(
+    selector("排序", [["date", "日期"], ["floors", "楼层"], ["chars", "字数"]], st.sortBy,
+      value => { st.sortBy = value; draw(); }),
+    selector("顺序", [["asc", "升序"], ["desc", "降序"]], st.order,
+      value => { st.order = value; draw(); }), label);
+  daily.append(controls, list);
+  draw();
+
+  const facts = disclosure(container, "客观里程碑", true);
+  const notice = E("div");
+  notice.setAttribute("role", "status");
+  facts.append(notice);
+  const items = deriveFactMilestones(report, st.branchId);
+  if (!items.length) notice.textContent = "暂无数据";
+  for (const item of items) {
+    const title = {
+      first: "首条有效对话",
+      floors: `第 ${item.floors} 楼`,
+      peak: `最活跃单日 ${item.dateKey} · ${item.floors} 楼`,
+      streak: `最长连续活跃 ${item.start} 至 ${item.end} · ${item.days} 天`,
+    }[item.type];
+    const name = safeBranchLabel(report.perBranch[item.branchId].label);
+    const button = E("button", `${title} · ${name} · #${item.rawFloor}`);
+    button.type = "button";
+    button.onclick = async () => {
+      st.jump?.abort();
+      const ctrl = st.jump = new AbortController();
+      notice.textContent = "正在定位…";
+      try {
+        await jumpToBranchFloor(resolveContext(ui), {
+          ...st.targets.get(item.branchId), rawFloor: item.rawFloor,
+        }, { signal: ctrl.signal });
+        notice.textContent = "";
+        if (!ctrl.signal.aborted) ui.close?.();
+      } catch {
+        if (!ctrl.signal.aborted) notice.textContent = "无法定位，请打开对应存档后重试。";
+      }
+    };
+    facts.append(button);
+  }
+}
+
 function renderStatsInto(ui, st, container, deps) {
   st.lastContainer = container;
   st.lastDeps = deps;
@@ -838,15 +895,30 @@ function renderStatsInto(ui, st, container, deps) {
   renderPicker(ui, st, container, deps);
 
   // Hero & 4-metric grid
-  container.append(renderHero(st.committedReport));
-  container.append(renderMetricGrid(st.committedReport));
+  const merged = st.committedReport;
+  const branch = merged?.perBranch?.[st.branchId];
+  const report = branch ? { ...branch.totals, ...branch } : merged;
+  if (merged?.perBranch) {
+    const choices = Object.entries(merged.perBranch).map(([id, b]) => [id, "逐档 · " + safeBranchLabel(b.label)]);
+    container.append(selector("合并 / 逐档", [["MERGED", "合并"], ...choices], st.branchId, id => {
+      st.branchId = id;
+      st.selectedDate = st.focusedDate = null;
+      const ts = id === "MERGED" ? merged.maxTs : merged.perBranch[id].totals.maxTs;
+      const date = parseDateKey(localDateKey(ts));
+      if (date) { st.year = date.year; st.month = date.month; }
+      renderStatsInto(ui, st, container, deps);
+    }));
+  }
+  container.append(renderHero(report));
+  container.append(renderMetricGrid(report));
 
   // 7-column accessible heatmap
-  container.append(renderHeatmap(ui, st, container, deps));
+  container.append(renderHeatmap(ui, st, container, deps, report));
 
   // Daily zero-body receipt
-  const receipt = renderReceipt(st);
+  const receipt = renderReceipt(st, report);
   if (receipt) container.append(receipt);
+  if (merged?.perBranch) renderFacts(ui, st, container);
 }
 
 export function renderStatsView(ui, container, deps = {}) {

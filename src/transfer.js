@@ -1,6 +1,6 @@
 import * as M from "./model.js";
-import { exportJournalMarkdown } from "./journal-markdown.js";
-export { exportJournalMarkdown };
+export { exportJournalMarkdown, buildJournalMarkdownBlob } from "./journal-markdown.js";
+export { sanitizeExportPayload, previewSecretsMergeV2, applySecretsMergeAndRevalidate } from "./sanitize-export.js";
 import { stalePeriods, pendingBuckets } from "./organize.js";
 import { runSummaryTask } from "./tasks.js";
 import { archiveInput } from "./archive.js";

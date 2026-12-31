@@ -1,4 +1,5 @@
 import { sanitizeHostProbeReport } from "./host-probe.js";
+import { sanitizeExportPayload } from "./sanitize-export.js";
 import { classifyHiddenFloorOwner, classifyThirdPartyMounts } from "./third-party-probe.js";
 
 function ownershipCounts(host, stats) {
@@ -54,6 +55,22 @@ const REPORT_SCHEMA_TOKENS = new Set([
  */
 export function collectLeakProbes(journal, hostMeta = {}) {
   const probes = new Set();
+  function addProbe(value) {
+    if (typeof value !== "string") return;
+    const text = value.trim();
+    if (text.length >= 2 && !REPORT_SCHEMA_TOKENS.has(text.toLowerCase())) {
+      probes.add(text.slice(0, 12));
+    }
+  }
+  for (const secrets of [journal?.secrets, journal?.db?.secrets, journal?.journal?.secrets]) {
+    for (const item of Object.values(secrets?.items ?? {})) {
+      for (const value of [item?.title, item?.text, item?.body, item?.content, item?.note, item?.notes]) addProbe(value);
+      if (Array.isArray(item?.facts)) for (const fact of item.facts) addProbe(fact?.text);
+    }
+    for (const ev of Object.values(secrets?.evidences ?? {})) {
+      for (const value of [ev?.entityId, ev?.entityName, ev?.relayedBy, ev?.note, ev?.notes]) addProbe(value);
+    }
+  }
   for (const name of hostMeta?.entityNames ?? []) {
     const s = String(name ?? "").trim();
     if (s.length >= 2 && !REPORT_SCHEMA_TOKENS.has(s.toLowerCase())) {
@@ -133,7 +150,8 @@ export function buildSanitizedDiagnosticReport(journal, hostMeta = {}, runtimeSt
   const persistedBytes = Number(runtimeStats?.persistedBytes ?? 0);
   const report = {
     reportVersion: 1,
-    pluginVersion: String(hostMeta?.pluginVersion ?? "0.0").slice(0, 24),
+    pluginVersion: /^\d+(?:\.\d+){1,2}$/.test(String(hostMeta?.pluginVersion))
+      ? String(hostMeta.pluginVersion).slice(0, 24) : "0.0",
     schemaVersion: Number(journal?.schemaVersion ?? journal?.schema ?? 0),
     generatedAt: new Date(hostMeta?.nowMs ?? Date.now()).toISOString().slice(0, 19) + "Z",
     env: {
@@ -207,6 +225,9 @@ export function buildSanitizedDiagnosticReport(journal, hostMeta = {}, runtimeSt
     })),
   };
 
+  const summary = sanitizeExportPayload(journal, "diagnostic");
+  const secrets = summary.secrets ?? summary.db?.secrets ?? summary.journal?.secrets;
+  if (secrets) report.secrets = secrets;
   const hostProbe = runtimeStats?.hostProbe ?? hostMeta?.hostProbe;
   if (hostProbe != null) report.hostProbe = sanitizeHostProbeReport(hostProbe);
   const json = JSON.stringify(report, null, 2);

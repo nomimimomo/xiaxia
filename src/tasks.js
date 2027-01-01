@@ -1,13 +1,12 @@
 import { evaluateCommitGate } from "./commit-gate.js";
 import {
-  canAutoDispatch, classifyBatchError, createBatchControllerState, isSkippedTarget,
-  stepBatchController, transitionQueueState, decideBatchRecovery,
-  sleepWithAbort,
+  canAutoDispatch, isSkippedTarget,
+  transitionQueueState,
 } from "./batch-resilience.js";
 import { resumeAutomatic, blockAutomaticConnection } from "./automatic.js";
-import { classifySummaryError } from "./summary-channel.js";
-import { advanceBackfillBudget } from "./backfill-planner.js";
-import { stripReasoningAndFences } from "./summary-parser-v2.js";
+import { isolateGroup, smallerGroup, createBudget, spendCall, decideBatchAction, waitBackoff, prepareBatches,
+  batchProgress, interruptedProgress, resetPending, finishBatch, finishQueue, finalProgress, createFailureRecorder } from "./batch-scheduler.js";
+import { classifyParseOutcome, stripReasoningAndFences } from "./summary-parser-v2.js";
 import {
   KEY, DEFAULT_BRANCH_ID, activeBranchId, findTurnRecord, isTurnArchived, makeCompositeKey,
   parseStructuredSummary, clone, upsert, validateBatch, fingerprint,
@@ -56,7 +55,8 @@ function batchPaused() {
 function isCancelError(err, j, runToken) {
   if (!j) return false;
   if (j.stopped || (runToken !== undefined && j.runToken !== runToken)) return true;
-  if (err?.isCancelled || err?.name === "AbortError") return true;
+  if (err?.uncertain || err?.summaryError?.uncertain) return false;
+  if (err?.code === "ABORTED" || err?.isCancelled || err?.name === "AbortError") return true;
   const msg = String(err?.message ?? "");
   return /clicked stop button|aborted|已取消/i.test(msg);
 }
@@ -162,16 +162,7 @@ async function runSummaryTaskInner(
       if (!retryItem && task.uncertainBatches?.length) throw Error("请先确认在途请求");
       if (!task.targets.some(t => eligible(t) && !isTargetDone(task, t))) return { status: "done" };
     }
-    task.requeueFloorIds = [];
-    task.failed = (task.failed ?? []).filter(f => retryItem ? !retryItem.keys.includes(f.compositeKey) :
-      task.backfill && isolated.some(item => item.keys.includes(f.compositeKey)));
-    task.paused = false;
-    for (const b of task.batches ?? []) {
-      if (b.status !== "done") {
-        b.status = "pending";
-        b.error = "";
-      }
-    }
+    resetPending(task, retryItem, isolated);
   } else {
     task = planSummaryTask(j, {
       start, end, ranges, single, batchSize, externalHiddenFingerprint, includeExternalHidden,
@@ -186,9 +177,7 @@ async function runSummaryTaskInner(
     }
   }
 
-  const cap = scheduling.maxCallsPerRun ?? task.backfill?.maxCallsPerRun;
-  let budget = task.backfill && cap != null
-    ? { callsRemaining: Number.isSafeInteger(cap) && cap > 0 ? cap : 0 } : null;
+  let budget = createBudget(task, scheduling.maxCallsPerRun);
   delete task.pausedReason;
   const runToken = executionToken;
   const assert = () => {
@@ -215,41 +204,10 @@ async function runSummaryTaskInner(
     j.paused = false;
     j.context().deactivateSendButtons?.();
 
-    if (!Array.isArray(task.batches) || !task.batches.length) {
-      const bSize = task.single ? 1 : Math.max(1, Math.min(50, Number(s.batch) || 1));
-      const remaining = task.targets.filter((t) => eligible(t) && !isTargetDone(task, t));
-      task.batches = [];
-      for (let i = 0; i < remaining.length; i += bSize) {
-        const slice = remaining.slice(i, i + bSize);
-        task.batches.push({
-          batchIndex: task.batches.length,
-          startIndex: slice[0].startIndex ?? slice[0].index,
-          endIndex: slice.at(-1).endIndex ?? slice.at(-1).index,
-          targetKeys: slice.map(
-            (x) => x.compositeKey ?? makeCompositeKey(x.id, x.hash, branchId),
-          ),
-          status: "pending",
-          doneCount: 0,
-          failedCount: 0,
-          error: "",
-        });
-      }
-    }
-
+    prepareBatches(task, eligible, branchId, s);
     const totalBatches = task.batches.length;
-    j.setTaskState?.({
-      running: true,
-      kind: resolvedTrigger === "auto" ? "summary" : "manual_summary",
-      batchCurrent: 0,
-      batchTotal: totalBatches,
-      floorRange: "",
-      phase: `正在准备${modeLabel}（共 ${totalBatches} 批，${task.targets.length} 回合）…`,
-      done: task.done.length,
-      total: task.targets.length,
-      failed: task.failed.length,
-      outcome: "running",
-      message: `正在准备处理 ${task.targets.length} 个回合（共 ${totalBatches} 批）…`,
-    });
+    const progress = (...args) => j.setTaskState?.(batchProgress(task, resolvedTrigger, modeLabel, ...args));
+    progress("prepare", 0);
 
     const targetByKey = new Map(
       task.targets.map((t) => [
@@ -258,40 +216,7 @@ async function runSummaryTaskInner(
       ]),
     );
 
-    const fail = (targetOrId, reason, rawOutput = "") => {
-      const id = typeof targetOrId === "string" ? targetOrId : targetOrId.id;
-      const hash = typeof targetOrId === "object" ? targetOrId.hash : "";
-      const targetObj =
-        typeof targetOrId === "object"
-          ? targetOrId
-          : task.targets.find((x) => x.id === id);
-      const index = targetObj?.index ?? null;
-      const floorRange =
-        targetObj?.startIndex != null && targetObj?.endIndex != null
-          ? [targetObj.startIndex, targetObj.endIndex]
-          : index != null
-            ? [index, index]
-            : null;
-      const compositeKey = makeCompositeKey(id, hash, branchId);
-      task.failed = task.failed.filter((x) => x.id !== id);
-      task.failed.push({ id, hash, branchId, compositeKey, index, reason });
-      upsertDetail(task, {
-        compositeKey,
-        sourceId: id,
-        index,
-        floorRange,
-        turnIndex: targetObj?.turnIndex,
-        isOpening: !!targetObj?.isOpening,
-        status: "failed",
-        time: "",
-        location: "",
-        people: [],
-        text: "",
-        reason,
-        rawOutput: rawOutput ? String(rawOutput).slice(0, 12000) : "",
-      });
-    };
-
+    const fail = createFailureRecorder(task, branchId);
     const beforeTask = clone(j.db);
     const initialDoneCount = task.done.length;
     let limit = 50;
@@ -409,19 +334,7 @@ async function runSummaryTaskInner(
         const lastFloor = group.at(-1).endIndex;
         const rangeLabel =
           firstFloor === lastFloor ? `${firstFloor}` : `${firstFloor}–${lastFloor}`;
-        j.setTaskState?.({
-          running: true,
-          kind: resolvedTrigger === "auto" ? "summary" : "manual_summary",
-          batchCurrent: bIdx + 1,
-          batchTotal: totalBatches,
-          floorRange: rangeLabel,
-          phase: `正在${modeLabel}第 ${bIdx + 1}/${totalBatches} 批（第 ${rangeLabel} 楼）…`,
-          done: task.done.length,
-          total: task.targets.length,
-          failed: task.failed.length,
-          outcome: "running",
-          message: `正在请求模型处理第 ${bIdx + 1}/${totalBatches} 批（第 ${rangeLabel} 楼，已完成 ${task.done.length}/${task.targets.length} 回合）…`,
-        });
+        progress("request", bIdx + 1, rangeLabel);
 
         let lastRaw = "";
         let dispatched = false;
@@ -429,15 +342,11 @@ async function runSummaryTaskInner(
         const attempt = recovery?.key === keys[0] ? recovery : {};
         recovery = undefined;
         const isolate = (reason, uncertain = false) => {
-          const list = uncertain ? (task.uncertainBatches ??= []) : (task.quarantinedDrafts ??= []);
-          list.push({ keys, floorRange: [firstFloor, lastFloor],
-            floorIds: group.flatMap(g => g.sources.map(s => s.index)), reason, raw: lastRaw });
-          for (const x of group) fail(x.target, reason, lastRaw);
+          isolateGroup(task, group, reason, uncertain, lastRaw, fail);
           batchHadError = true;
         };
         const shrink = () => {
-          const next = stepBatchController(createBatchControllerState({ batchSize: group.length }),
-            { type: "BATCH_TRUNCATED_OR_OVERFLOW" });
+          const next = smallerGroup(group.length);
           limit = next.batchSize;
           if (next.quarantine) isolate("单回合超限");
           else pendingInBatch.unshift(...group.map(x => x.target));
@@ -445,13 +354,7 @@ async function runSummaryTaskInner(
         try {
           const systemPrompt = input.slice(0, input.lastIndexOf("\n"));
           if (attempt.delayMs) {
-            const controller = new AbortController();
-            try {
-              const wait = sleepWithAbort(attempt.delayMs, controller.signal);
-              await (j.raceCancel ? j.raceCancel(wait) : wait);
-            } finally {
-              controller.abort();
-            }
+            await waitBackoff(attempt.delayMs, p => j.raceCancel ? j.raceCancel(p) : p);
             pendingInBatch.unshift(...group.map(x => x.target));
             recovery = { ...attempt, delayMs: 0 };
             continue;
@@ -465,6 +368,7 @@ async function runSummaryTaskInner(
           }
           if (j.stopped || j.paused || j.runToken !== runToken) break;
           if (suspended) {
+            recovery = attempt;
             pendingInBatch.unshift(...group.map(x => x.target));
             continue;
           }
@@ -474,17 +378,19 @@ async function runSummaryTaskInner(
             break;
           }
           const previousResponse = j.lastResponse;
-          if (budget) budget = advanceBackfillBudget(budget);
+          budget = spendCall(budget);
           dispatched = true;
-          const requestSettings = attempt.action === "RETRY_BOOSTED"
-            ? { ...s, outputBudget: attempt.effectiveMaxTokens } : s;
+          const requestSettings = attempt.boosted
+            ? { ...s, outputBudget: attempt.nextMaxTokens } : s;
           const pending = j.request(input, requestSettings, systemPrompt);
           const response = await (j.raceCancel ? j.raceCancel(pending) : pending);
           assert();
-          dispatched = false;
           const raw = typeof response === "string" ? response : response?.text;
-          const finishReason = response?.finishReason ??
+          const finishReason = response?.finishReason ?? response?.finish_reason ??
             (previousResponse !== j.lastResponse ? j.lastResponse?.finishReason : undefined);
+          if (classifyParseOutcome(response, { finishReason }) === "REASONING_EXHAUSTED")
+            throw Object.assign(Error("思考预算耗尽"), { code: "REASONING_EXHAUSTED" });
+          dispatched = false;
           if (/^(length|max_tokens)$/i.test(finishReason)) {
             lastRaw = String(raw ?? "").slice(0, 12000);
             shrink();
@@ -497,27 +403,8 @@ async function runSummaryTaskInner(
             ? (() => {
                 const parsed = parseStructuredSummary(raw.trim());
                 return {
-                  good: [
-                    {
-                      id: group[0].primary.id,
-                      text: parsed.text || raw.trim(),
-                      time: parsed.time,
-                      location: parsed.location,
-                      people: parsed.people,
-                      structured: {
-                        time: parsed.time,
-                        location: parsed.location,
-                        people: parsed.people,
-                      },
-                      toldDate: parsed.toldDate,
-                      occurredDate: parsed.occurredDate,
-                      factKind: parsed.factKind,
-                      targetDateText: parsed.targetDateText,
-                      items: parsed.items,
-                      quotes: parsed.quotes,
-                      epistemic: parsed.epistemic,
-                    },
-                  ],
+                  good: [{ ...parsed, id: group[0].primary.id, text: parsed.text || raw.trim(),
+                    structured: { time: parsed.time, location: parsed.location, people: parsed.people } }],
                   errors: [],
                   unknown: [],
                 };
@@ -696,50 +583,33 @@ async function runSummaryTaskInner(
             break;
           }
           assert();
-          const info = classifyBatchError(e, { wasDispatched: dispatched });
           if (dispatched) {
-            const summary = e.summaryError ?? classifySummaryError(e);
-            const managed = ["RATE_LIMITED", "REASONING_EXHAUSTED", "NETWORK_OR_CORS"].includes(summary.code);
-            const next = decideBatchRecovery({ ...attempt, batchSize: group.length, outputBudget: s.outputBudget },
-              { ...e, summaryError: summary, message: e.message, nowMs: Date.now(),
-                timeout: e.code === "ETIMEDOUT" || e.timeout },
-              budget ? { callsUsed: cap - budget.callsRemaining, maxCallsPerRun: cap } : {});
-            if (next.action === "TRIP_CIRCUIT") {
-              blockAutomaticConnection(j, s);
+            const next = decideBatchAction({ ...attempt, auto: resolvedTrigger === "auto",
+              batchSize: group.length, outputBudget: s.outputBudget }, e, budget, Date.now());
+            if (next.action === "TRIP_CIRCUIT") blockAutomaticConnection(j, s);
+            if (next.pausedReason) {
               j.paused = true;
-              task.pausedReason = "connection_blocked";
-            } else if (managed && !e.pendingSave && e.executed !== true &&
-                (info.kind !== "uncertain_in_flight" || e.executed === false || next.reasonTag === "CORS") &&
-                !(resolvedTrigger === "auto" && (summary.code === "RATE_LIMITED" || info.kind === "rate_limit"))) {
-              if (next.action === "STOP_BUDGET_EXHAUSTED" || next.action === "DEFER_RUN") {
-                task.pausedReason = next.action === "DEFER_RUN" ? "rate_limited" : "budget_cap";
-                j.paused = true;
-                break;
-              }
-              if (next.action === "QUARANTINE") {
-                isolate(next.reasonTag);
-                continue;
-              }
-              if (["RETRY_BOOSTED", "SPLIT_AND_RETRY", "RETRY_BACKOFF"].includes(next.action)) {
-                if (next.batchSize < group.length) limit = next.batchSize;
-                recovery = { ...next, key: keys[0] };
-                pendingInBatch.unshift(...group.map(x => x.target));
-                continue;
-              }
+              task.pausedReason = next.pausedReason;
+            }
+            if (next.action === "UNCERTAIN" || next.action === "FINAL") {
+              const uncertain = next.action === "UNCERTAIN";
+              isolate(uncertain ? "请求结果待确认" : "思考预算耗尽", uncertain);
+              requestError = uncertain ? e : Object.assign(Error("思考预算耗尽"), {
+                code: next.pausedReason, cause: e, summaryError: { code: next.pausedReason, retryable: false },
+              });
+              break;
+            }
+            if (next.action === "PAUSE") break;
+            if (next.action === "SHRINK") { shrink(); continue; }
+            if (next.action === "QUARANTINE") { isolate(next.reasonTag); continue; }
+            if (["RETRY_BOOSTED", "RETRY_BACKOFF"].includes(next.action)) {
+              limit = Math.min(limit, next.batchSize);
+              recovery = { ...next, key: keys[0] };
+              pendingInBatch.unshift(...group.map(x => x.target));
+              continue;
             }
           }
           batchHadError = true;
-          if (dispatched && !j.paused && info.kind === "uncertain_in_flight") {
-            isolate("请求结果待确认", true);
-            requestError = e;
-            j.paused = true;
-            break;
-          }
-          if (dispatched && !j.paused && (info.shouldHalveBatch || /^(length|max_tokens)$/i.test(e.finishReason))) {
-            shrink();
-            continue;
-          }
-          if (info.kind === "auth_fatal" && resolvedTrigger !== "auto") j.paused = true;
           requestError = e;
           batch.error = e.message;
           for (const x of group) fail(x.target, e.message, lastRaw);
@@ -750,42 +620,13 @@ async function runSummaryTaskInner(
         if (!batchHadError || task.done.length > prevDoneCount) {
           for (const g of group) processedKeys.add(g.target.compositeKey);
         }
-        j.setTaskState?.({
-          running: true,
-          kind: resolvedTrigger === "auto" ? "summary" : "manual_summary",
-          batchCurrent: bIdx + 1,
-          batchTotal: totalBatches,
-          floorRange: rangeLabel,
-          phase: `已完成第 ${bIdx + 1}/${totalBatches} 批（${task.done.length}/${task.targets.length}），待结束统一保存…`,
-          done: task.done.length,
-          total: task.targets.length,
-          failed: task.failed.length,
-          outcome: "running",
-        });
+        progress("complete", bIdx + 1, rangeLabel);
         j.onUpdate?.();
       }
 
       if (j.runToken !== runToken) break;
 
-      const batchDone = batch.targetKeys.filter((k) => {
-        const t = targetByKey.get(k);
-        return t && isTargetDone(task, t);
-      }).length;
-      batch.doneCount = batchDone;
-      batch.failedCount = batch.targetKeys.length - batchDone;
-      if (task.pausedReason) {
-        batch.status = "paused";
-        batch.failedCount = batch.targetKeys.filter(k => task.failed.some(f => f.compositeKey === k)).length;
-      } else if (batchDone === batch.targetKeys.length) {
-        batch.status = "done";
-      } else if (j.stopped) {
-        batch.status = "paused";
-      } else if (batchHadError || batch.failedCount > 0) {
-        batch.status = "failed";
-      } else {
-        batch.status = "paused";
-      }
-
+      finishBatch(task, batch, targetByKey, j.stopped, batchHadError);
       if (j.paused && !j.stopped) {
         task.paused = true;
         break;
@@ -794,28 +635,7 @@ async function runSummaryTaskInner(
 
     if (j.runToken !== runToken) return;
 
-    // A cancelled or rejected retry must not erase an earlier uncertain request.
-    if (isolated.length && !j.stopped) {
-      const replaced = new Set(task.doneKeys);
-      for (const item of [...(task.uncertainBatches ?? []), ...(task.quarantinedDrafts ?? [])]) {
-        if (!isolated.includes(item)) for (const key of item.keys) replaced.add(key);
-      }
-      for (const name of ["uncertainBatches", "quarantinedDrafts"]) {
-        if (!task[name]?.length) continue;
-        task[name] = task[name].filter(item => !isolated.includes(item) ||
-          (retryItem && item !== retryItem) || !item.keys.every(key => replaced.has(key)));
-      }
-    }
-    const completedBatches = task.batches.filter((b) => b.status === "done").length;
-    task.status = j.stopped
-      ? "stopped"
-      : j.paused
-        ? "paused"
-        : task.failed.length || task.uncertainBatches?.length || task.quarantinedDrafts?.length ||
-          task.targets.some(t => !isTargetDone(task, t) && !isSkippedTarget(j.db, branchId, t))
-          ? "partial"
-          : "done";
-
+    const completedBatches = finishQueue(task, isolated, retryItem, j.db, branchId, j.stopped, j.paused);
     if (j.runToken !== runToken) return {status:"stopped"};
     if (j.stopped) {
       j.setTaskState?.({running:false,phase:"",outcome:"stopped"});
@@ -824,18 +644,7 @@ async function runSummaryTaskInner(
     assert();
     const attempt = expectedKey && j.db.settings.autoAttempts?.[expectedKey];
     if (attempt && typeof attempt === "object") attempt.state = requestError ? "review" : task.status;
-    j.setTaskState?.({
-      running: true,
-      kind: resolvedTrigger === "auto" ? "summary" : "manual_summary",
-      batchCurrent: completedBatches,
-      batchTotal: totalBatches,
-      floorRange: "",
-      phase: `正在保存并读回核验（${task.done.length}/${task.targets.length}）…`,
-      done: task.done.length,
-      total: task.targets.length,
-      failed: task.failed.length,
-      outcome: "running",
-    });
+    progress("save", completedBatches);
     const saveCtx = j.context();
     const metaRef = saveCtx?.chatMetadata;
     const prevMetaEntry = metaRef?.[KEY];
@@ -861,68 +670,17 @@ async function runSummaryTaskInner(
     assert();
     await j.inject();
 
-    const failSummary = task.failed.length
-      ? [...new Set(task.failed.map((f) => f.reason))].join("；")
-      : "";
-    j.setTaskState?.({
-      running: false,
-      kind: resolvedTrigger === "auto" ? "summary" : "manual_summary",
-      batchCurrent: completedBatches,
-      batchTotal: totalBatches,
-      floorRange: "",
-      phase: "",
-      done: task.done.length,
-      total: task.targets.length,
-      failed: task.failed.length,
-      outcome:
-        task.status === "done"
-          ? "success"
-          : task.status === "paused"
-            ? "paused"
-            : task.status === "stopped"
-              ? "stopped"
-              : task.done.length > 0
-                ? "partial"
-                : "error",
-      message:
-        task.status === "done"
-          ? task.regenerate
-            ? `重新摘完成：已生成 ${task.done.length} 份摘要草稿，请在下方审阅并确认采用。`
-            : `${modeLabel}完成：共完成 ${completedBatches}/${totalBatches} 批（${task.done.length} 回合），已通过保存读回核验。`
-          : task.status === "paused"
-            ? `已暂停批量任务：已完成 ${completedBatches}/${totalBatches} 批（${task.done.length}/${task.targets.length} 回合），结果已保存，可随时从下一批继续。`
-            : task.status === "stopped"
-              ? `已取消/停止${modeLabel}：本次已完成 ${task.done.length}/${task.targets.length} 回合，任务锁已释放。`
-              : `${modeLabel}结束：成功 ${task.done.length} 回合，失败 ${task.failed.length} 回合（${failSummary || "请查看处理详情"}），可直接从失败批次断点续跑。`,
-    });
+    j.setTaskState?.(finalProgress(task, completedBatches, totalBatches, resolvedTrigger, modeLabel));
     return {status:task.status,requestError, ...(task.pausedReason ? { pausedReason: task.pausedReason } : {})};
   } catch (e) {
     if (epoch === j.epoch && owner === j.owner && j.runToken === runToken) {
       if (isCancelError(e, j, runToken)) {
         task.status = "stopped";
-        j.setTaskState?.({
-          running: false,
-          kind: resolvedTrigger === "auto" ? "summary" : "manual_summary",
-          phase: "",
-          done: task.done.length,
-          total: task.targets.length,
-          failed: task.failed.length,
-          outcome: "stopped",
-          message: `已取消当前${modeLabel}任务并释放锁定（已完成 ${task.done.length}/${task.targets.length} 回合）。`,
-        });
+        j.setTaskState?.(interruptedProgress(task, resolvedTrigger, modeLabel));
         return;
       }
       task.status = "interrupted";
-      j.setTaskState?.({
-        running: false,
-        kind: resolvedTrigger === "auto" ? "summary" : "manual_summary",
-        phase: "",
-        done: task.done.length,
-        total: task.targets.length,
-        failed: task.failed.length,
-        outcome: "error",
-        message: `${modeLabel}中断：` + e.message,
-      });
+      j.setTaskState?.(interruptedProgress(task, resolvedTrigger, modeLabel, e));
     }
     throw e;
   } finally {

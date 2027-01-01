@@ -267,10 +267,7 @@
 html.sj-modal-open,html.sj-modal-open body,#sj-journal,#sj-journal .sj-scroll{overscroll-behavior-y:contain;touch-action:pan-y}
 #sj-journal :is(input,textarea,[contenteditable="true"]){scroll-margin-bottom:calc(3 * 24px + 8px)}
 #sj-journal.sj-viewport-bound .sj-sheet{--sj-kb-inset:0px}
-@media (max-width:480px){#sj-journal .sj-icon-btn{min-height:40px;min-width:40px}
-#sj-journal :is(.sj-chip,.sj-crumb-btn){position:relative;min-height:32px;z-index:1;overflow:visible;white-space:normal;overflow-wrap:anywhere}
-#sj-journal :is(.sj-chip,.sj-crumb-btn)::before{content:"";position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);height:100%;min-height:40px;background:transparent}
-}
+@media (max-width:480px){#sj-journal .sj-icon-btn{min-height:40px;min-width:40px}}
 #sj-journal.sj-compact-keyboard>:is(nav,footer){display:none}
 #sj-journal .sj-env-badge{display:inline-flex;align-items:center;padding:0 8px;min-height:24px;border:1px solid var(--SmartThemeBorderColor);border-radius:999px;color:var(--SmartThemeQuoteColor);font-size:12px;margin-bottom:8px}
 #sj-journal .sj-self-check-out{margin-top:8px;overflow:auto;max-height:220px}
@@ -348,3 +345,12 @@ dialog#sj-journal.sj-book,dialog#sj-journal.sj-book>main{overscroll-behavior:con
 
 :is(#sj-journal,#chat) .is-sj-jump-target{scroll-margin-top:16px;outline:2px solid var(--SmartThemeQuoteColor);outline-offset:-4px}
 #sj-journal .sj-status-note{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;padding:4px 0;color:var(--SmartThemeBodyColor)}
+@media (pointer: coarse){
+#sj-journal :is(.sj-entry-actions,.sj-floor-bar,.sj-calendar-bar){gap:8px}
+#sj-journal .sj-floor-bar{margin:8px 0;grid-template-columns:minmax(0,auto) minmax(32px,1fr) auto auto auto}
+#sj-journal .sj-calendar-bar{margin-bottom:8px}
+#sj-journal :is(.sj-chip,.sj-crumb-btn,.sj-entry-actions>button,.sj-floor-bar button,.sj-calendar-toggle,button.sj-pill,.sj-mini-btn,.sj-nav-gear){min-height:36px;min-width:42px;overflow:visible;white-space:normal;overflow-wrap:anywhere}
+#sj-journal :is(.sj-chip,.sj-crumb-btn,.sj-entry-actions>button,.sj-floor-bar button,.sj-calendar-toggle,button.sj-pill,.sj-mini-btn,.sj-nav-gear)::before{content:"";position:absolute;z-index:1;min-width:44px;min-height:44px}
+#sj-journal :is(button.sj-chip,.sj-crumb-btn){position:relative;min-width:46px}
+#sj-journal :is(.sj-chip,.sj-crumb-btn)::before{left:0;right:0;top:50%;transform:translateY(-50%)}
+}

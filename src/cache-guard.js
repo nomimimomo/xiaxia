@@ -40,6 +40,25 @@ export function computeSafeChunkCut(promptMessages, {
   return { cutIdx, toolPairAdjusted: cutIdx !== proposed, droppedCount: cutIdx };
 }
 
+// Prefer dropping a complete tool block. If the protected tail overlaps
+// the block, retain the caller and every parallel response instead.
+export function alignCutBeyondOrphanTools(messages, rawCut, cachingAtDepth = -1, minKeep = 4) {
+  const keep = Number.isSafeInteger(minKeep) && minKeep >= 0 ? minKeep : 4;
+  const depth = Number.isSafeInteger(cachingAtDepth) && cachingAtDepth >= 0 ? cachingAtDepth + 2 : 0;
+  const limit = Math.max(0, messages.length - Math.max(keep, depth));
+  let cut = Number.isSafeInteger(rawCut) ? Math.max(0, Math.min(rawCut, limit)) : 0;
+  if (!cut) return 0;
+  const caller = i => messages[i]?.role === "assistant" && messages[i].tool_calls?.length;
+  if (messages[cut]?.role === "tool") {
+    let end = cut;
+    while (end < limit && messages[end]?.role === "tool") end++;
+    if (messages[end]?.role !== "tool") return end;
+    while (cut && messages[cut]?.role === "tool") cut--;
+  }
+  while (cut && caller(cut - 1)) cut--;
+  return cut;
+}
+
 export function outletPosition(context) {
   const key = context?.world_info_position?.outlet;
   return Number.isSafeInteger(key) && key >= 0 ? key : null;

@@ -21,11 +21,113 @@ const PLACEHOLDER_RE =
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+
+const tagNames = new Set(["think", "thinking", "thought", "reasoning", "seed:think", "milktea", "reflection", "analysis"]);
+
+// Both searches advance monotonically, even for malformed or interleaved tags.
+export function stripReasoningBlocksLinear(rawText) {
+  const raw = typeof rawText === "string" ? rawText : "";
+  const stack = [], parts = [];
+  let start = 0, hadReasoning = false;
+  let angle = raw.indexOf("<"), bracket = raw.indexOf("[");
+  while (angle >= 0 || bracket >= 0) {
+    const pos = bracket < 0 || angle >= 0 && angle < bracket ? angle : bracket;
+    const square = pos === bracket;
+    const close = raw[pos + 1] === "/";
+    let end = pos + (close ? 2 : 1);
+    const delimiter = square ? "]" : ">";
+    let name;
+    if (raw.startsWith("<seed:think>", pos)) {
+      name = "seed:think";
+      end = pos + 12;
+    } else if (square) {
+      if (raw.slice(end, end + 8).toLowerCase() === "thought]") {
+        name = "[thought]";
+        end += 8;
+      }
+    } else {
+      while (end < raw.length && /\s/.test(raw[end])) end++;
+      const first = end;
+      while (end < raw.length && end - first < 10) {
+        const c = raw.charCodeAt(end) | 32;
+        if ((c < 97 || c > 122) && c !== 58) break;
+        end++;
+      }
+      const token = raw.slice(first, end).toLowerCase();
+      if (tagNames.has(token) && (end === raw.length || /[\s>]/.test(raw[end]))) {
+        name = token;
+        while (end < raw.length && raw[end] !== "<" && raw[end] !== ">") end++;
+        if (raw[end] === ">") end++;
+      }
+    }
+    if (name) {
+      hadReasoning = true;
+      if (!stack.length) parts.push(raw.slice(start, pos));
+      if (!close) stack.push(name);
+      else if (stack.at(-1) === name && raw[end - 1] === delimiter) stack.pop();
+      else if (!stack.length) parts.length = 0;
+      start = end;
+    }
+    if (angle >= 0 && angle < end) angle = raw.indexOf("<", end);
+    if (bracket >= 0 && bracket < end) bracket = raw.indexOf("[", end);
+  }
+  if (!stack.length) parts.push(raw.slice(start));
+  return { text: parts.join("").trim(), hadReasoning, unclosedReasoning: stack.length > 0 };
+}
+
+function visibleContent(value, state) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(item => visibleContent(item, state)).join("");
+  if (!value || typeof value !== "object") return "";
+  if (value.thought === true || /^(reasoning|thinking|reasoning_text)$/i.test(value.type)) {
+    state.stripped = true;
+    return "";
+  }
+  return visibleContent(value.text ?? value.content ?? value.parts ?? "", state);
+}
+
+export function summaryEnvelope(response) {
+  const raw = response?.response?.data ?? response?.data ?? response?.response ?? response;
+  const choice = raw?.choices?.[0];
+  const message = choice?.message ?? raw;
+  const state = { stripped: false };
+  const body = visibleContent(raw?.candidates?.[0]?.content ?? message?.content ?? choice?.text ?? message, state);
+  const visible = stripReasoningBlocksLinear(body);
+  return { ...visible, finishReason: choice?.finish_reason ?? raw?.finish_reason ?? raw?.finishReason,
+    hadReasoning: visible.hadReasoning || state.stripped ||
+      Boolean(message?.reasoning || message?.reasoning_content || raw?.reasoning || raw?.reasoning_content) };
+}
+
+export function classifyParseOutcome(response, parsed = {}) {
+  const visible = parsed?.unclosedReasoning != null && typeof parsed.text === "string"
+    ? parsed : summaryEnvelope(response);
+  const finish = visible.finishReason ?? parsed?.finishReason ?? response?.finish_reason;
+  const onlyThought = !visible.text && (visible.hadReasoning || parsed?.hadReasoning || parsed?.reasoning);
+  if (!onlyThought && !visible.unclosedReasoning && !parsed?.unclosedReasoning && !/^length$/i.test(finish))
+    return "OK";
+  const text = splitModelEnvelope(visible.text).text;
+  if (text) {
+    try {
+      const data = JSON.parse(text);
+      if (data && typeof data === "object") return "OK";
+    } catch {
+      if (extractAndRepairModelJson(text).ok) return "OK";
+    }
+  }
+  return "REASONING_EXHAUSTED";
+}
+
+function envelopeOf(source) {
+  const visible = stripReasoningBlocksLinear(String(source ?? ""));
+  const envelope = splitModelEnvelope(visible.text);
+  return { text: envelope.text, unclosed: visible.unclosedReasoning || envelope.unclosed };
+}
+
 /**
  * 剥离 <think>/<thinking>/<milktea>/<reasoning>/<analysis>（含未闭合截断尾块）与 Markdown 代码围栏。
  */
 export function stripReasoningAndFences(raw) {
-  return splitModelEnvelope(raw).text;
+  return envelopeOf(raw).text;
 }
 
 function cleanScalar(val) {
@@ -155,11 +257,11 @@ export function parseStructuredSummaryV2(raw, fallback = {}) {
 
   const direct = raw && typeof raw === "object" && !Array.isArray(raw);
   const source = direct ? raw.summary ?? raw.text ?? raw.content : raw;
-  const envelope = splitModelEnvelope(source);
+  const envelope = envelopeOf(source);
   const cleaned = envelope.text;
   // Legacy prose and balanced [label] lines have no JSON envelope.
   const prose = !/[{}\[\]]/.test(cleaned.replace(/\[[^\[\]{}\r\n]*\]/g, ""));
-  const result = direct || (prose && !envelope.unclosed) ? null : extractAndRepairModelJson(raw);
+  const result = direct || (prose && !envelope.unclosed) ? null : extractAndRepairModelJson(cleaned);
   // Preview a complete prefix, but never commit through an open reasoning tail.
   const prefix = !direct && envelope.unclosed ? extractAndRepairModelJson(cleaned) : result;
   let truncated = envelope.unclosed || Boolean(result?.truncated);

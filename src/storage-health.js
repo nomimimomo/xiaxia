@@ -1,5 +1,34 @@
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 
+export function scanOrphanPrequels(metaList, activeRefSet, { graceMs = 7 * 86400_000, now = Date.now() } = {}) {
+  const candidates = [];
+  if (!Number.isFinite(now) || !Number.isFinite(graceMs) || graceMs < 0) return candidates;
+  for (const { bundleId, byteSize, lastAccessedAt, wiBackupUid } of metaList) {
+    if (!bundleId || activeRefSet.has(bundleId) || !Number.isSafeInteger(lastAccessedAt) ||
+        lastAccessedAt < 0 || now - lastAccessedAt <= graceMs) continue;
+    const hasWiBackup = Number.isSafeInteger(wiBackupUid) && wiBackupUid >= 0 ||
+      typeof wiBackupUid === "string" && wiBackupUid.trim().length > 0;
+    candidates.push({ bundleId, byteSize: count(byteSize), lastAccessedAt, hasWiBackup, defaultChecked: hasWiBackup });
+  }
+  return candidates;
+}
+
+export async function purgeOrphanPrequels(bundleIds, { getLatestActiveRefSet, deleteBundle, metaById }) {
+  let deleted = 0, skippedActive = 0, freedBytes = 0;
+  for (const id of new Set(bundleIds)) {
+    const meta = metaById instanceof Map ? metaById.get(id) : Object.hasOwn(metaById, id) && metaById[id];
+    if (!meta || (meta.bundleId != null && meta.bundleId !== id)) continue;
+    if ((await getLatestActiveRefSet()).has(id)) {
+      skippedActive++;
+      continue;
+    }
+    if (await deleteBundle(id) === false) continue;
+    deleted++;
+    freedBytes += count(meta.byteSize);
+  }
+  return { deleted, skippedActive, freedBytes };
+}
+
 function backupCounts(value) {
   const total = count(value?.total);
   const backedUp = Math.min(total, count(value?.backedUp));

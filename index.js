@@ -457,6 +457,23 @@ async function initialize() {
     await journal.inject();
   });
   listen("WORLDINFO_ENTRIES_LOADED", (data) => filterWorldEntries(journal, data));
+  let chunkCutHandler = null;
+  listen("GENERATE_BEFORE_COMBINE_PROMPTS", async (payload) => {
+    if (journal.isPluginDisabled() || journal.db?.settings?.chunkCutEnabled !== true) return;
+    if (!chunkCutHandler) {
+      const mod = await import("./src/chunk-cut-hook.js");
+      chunkCutHandler = mod.createChunkCutHandler({
+        getSettings: () => journal.db?.settings,
+        getWatermark: () => journal.preview?.cacheSplit?.watermark,
+        probeCachingDepth: () => {
+          const c = getContext();
+          const d = c?.chatCompletionSettings?.claude_caching_at_depth ?? c?.oai_settings?.cachingAtDepth ?? -1;
+          return Number.isSafeInteger(Number(d)) ? Number(d) : -1;
+        },
+      });
+    }
+    await chunkCutHandler(payload);
+  });
   try {
     await journal.load();
     if (!loadId) {
@@ -533,6 +550,7 @@ async function initialize() {
     drawer.remove();
     menuItem?.remove();
     ++toolsEpoch;
+    chunkCutHandler = null;
     toolsMod?.unregisterReadonlyTools?.(getContext);
     unregisterReadonlySlashCommands(getContext);
     unregisterStoryMemoryMacro(getContext);

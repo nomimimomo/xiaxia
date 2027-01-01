@@ -1,7 +1,9 @@
 import { groupSpeaker } from "./cache-guard.js";
 import { auditSummaryQuality } from "./summary-quality.js";
-import { DEFAULT_BRANCH_ID, activeBranchId, buildRpTurns, stripThinkAndReasoning } from "./model-core.js";
-import { getOrBuildDerived, invalidateDerivedCache, estimateFastTokenBounds, lruValue } from "./derived-cache.js";
+import { DEFAULT_BRANCH_ID, activeBranchId, buildRpTurns, stripThinkAndReasoning,
+  isManualSummaryFloor, makeCompositeKey } from "./model-core.js";
+import { isUserInputSource } from "./new-date.js";
+import { getOrBuildDerived, invalidateDerivedCache, computeLightweightStamp, estimateFastTokenBounds, lruValue } from "./derived-cache.js";
 import { buildTailWindowTurns } from "./tail-turns.js";
 import { blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
 import { formatClaimPrefix, canSpeakerKnow, canSpeakerKnowWithSources } from "./epistemic.js";
@@ -218,14 +220,105 @@ function copyFloorSegment(row) {
 // representation fits the budget, so a rejected year falls back to month/floor.
 // Inject the journal mutation hooks once, keeping the dependency graph one-way.
 export function createSelection({ reconcileSources, reconcile, pending }) {
-  function selectionIndex(db, src) {
-    let fresh = false;
-    const read = () => getOrBuildDerived(db, src, () => {
-      fresh = true;
+  // A complete prefix cannot depend on later turns. Keep the full reconciliation
+  // path for edits, multi-source history, anchors and missing/duplicate evidence.
+  // Only selection can use this projection. Explicit reconcile/active must
+  // still register every unarchived turn for subsequent upserts.
+  function project(db, src, old) {
+    const n = db.records.length;
+    if (!n || src.length < n * 2 || db.settings.excludedSourceIds?.length ||
+        db.settings.excluded?.length || db.archives.length || db.archiveDrafts?.length ||
+        db.events.length || db.anniversaries.length || db.tasks?.length || !db.bookId)
       return reconcileSources(db, src);
+    if (old?.extend?.(src)) return old;
+    const branchId = activeBranchId(db), by = new Map(), recordIds = new Set();
+    const hashes = new Array(n), raw = new Array(n), keys = new Array(n), ids = new Array(n);
+    const rows = db.records.slice();
+    for (let i = 0; i < n; i++) {
+      const r = db.records[i], s = src[i];
+      if (!s?.id || !s.hash || s.ambiguous || s.index !== i || s.isTrueSystem ||
+          isManualSummaryFloor(s) || s.user || isUserInputSource(s) ||
+          r.imported || r.date?.anchor || r.branchUnverified || r.pendingEvidence ||
+          r.primaryHash !== s.hash || r.bookId !== db.bookId || r.displayOnly == null ||
+          r.branchId !== branchId || r.sourceId !== s.id || by.has(s.id) || recordIds.has(r.id) ||
+          (r.structured && (r.structured.time !== "" || r.structured.location !== "" ||
+            !Array.isArray(r.structured.people) || r.structured.people.length)) ||
+          r.sourceIds?.length !== 1 || r.sourceIds[0] !== s.id ||
+          r.sourceRefs?.length !== 1 || r.sourceRefs[0]?.id !== s.id ||
+          r.sourceRefs[0]?.hash !== s.hash || r.contentVersion !== s.hash)
+        return reconcileSources(db, src);
+      by.set(s.id, s);
+      recordIds.add(r.id);
+      hashes[i] = s.hash;
+      ids[i] = s.id;
+      raw[i] = s.raw;
+      keys[i] = r.id;
+    }
+    const prefix = src.slice(0, n);
+    let end = n, tail = new Array(Math.ceil((src.length - n) * 1.25));
+    function append() {
+      if (src.length - n > tail.length) tail.length = Math.ceil((src.length - n) * 1.25);
+      for (let i = end; i < src.length; i++) {
+        const id = src[i].id;
+        if (by.has(id)) return false;
+        tail[i - n] = id;
+      }
+      end = src.length;
+      return true;
+    }
+    if (!append()) return reconcileSources(db, src);
+    // Commit only after every row and the disjoint suffix have been verified.
+    const branch = db.branches?.find(b => b.id === branchId);
+    const signature = branch && n >= (branch.archivedSignature?.length ?? 0) ? new Array(n) : null;
+    for (let i = 0; i < n; i++) {
+      const r = rows[i];
+      if (typeof r.text === "string") r.text = stripThinkAndReasoning(r.text);
+      if (typeof r.rawOutput === "string") r.rawOutput = stripThinkAndReasoning(r.rawOutput);
+      r.index = i;
+      if (r.floorRange?.length !== 2 || r.floorRange[0] !== i || r.floorRange[1] !== i)
+        r.floorRange = [i,i];
+      r.valid = true;
+      r.sourceState = "complete";
+      r.compositeKey = makeCompositeKey(r.sourceId, hashes[i], branchId);
+      if (signature) signature[i] = { sourceId:r.sourceId, hash:r.hash, index:i };
+    }
+    db.branchAlert = null;
+    if (signature) {
+      branch.archivedSignature = signature;
+      branch.archivedHeadIndex = n - 1;
+    }
+    const index = { by, lines:new WeakMap(), scopes:new Map(), counters:new WeakMap(), fills:new WeakMap() };
+    const stamp = computeLightweightStamp(db, prefix);
+    function unchanged() {
+      if (db.records.length !== n) return false;
+      for (let i = 0; i < n; i++) {
+        const s = src[i], r = db.records[i];
+        if (s !== prefix[i] || ids[i] !== s.id || hashes[i] !== s.hash || raw[i] !== s.raw ||
+            s.index !== i || s.isTrueSystem || s.manualSummary || s.user || s.is_user || s.ambiguous ||
+            r !== rows[i] || keys[i] !== r.id || r.branchId !== branchId || r.bookId !== db.bookId ||
+            r.sourceId !== s.id || r.contentVersion !== s.hash || r.primaryHash !== s.hash ||
+            r.imported || r.pendingEvidence || r.branchUnverified || r.date?.anchor ||
+            r.sourceIds?.length !== 1 || r.sourceIds[0] !== s.id ||
+            r.sourceRefs?.length !== 1 || r.sourceRefs[0]?.id !== s.id || r.sourceRefs[0]?.hash !== s.hash)
+          return false;
+      }
+      for (let i = n; i < end; i++) if (src[i].id !== tail[i - n]) return false;
+      return true;
+    }
+    index.current = () => end === src.length && unchanged();
+    index.extend = next => next === src && src.length > end && stamp === computeLightweightStamp(db, prefix) &&
+      unchanged() && append();
+    return index;
+  }
+
+  function selectionIndex(db, src, layersOnly = false) {
+    let fresh = false;
+    const read = () => getOrBuildDerived(db, src, old => {
+      fresh = true;
+      return layersOnly ? project(db, src, old) : reconcileSources(db, src);
     }, "selection");
     const index = read();
-    if (fresh || index.current()) return index;
+    if (fresh || ((layersOnly || !index.extend) && index.current())) return index;
     invalidateDerivedCache(db);
     return read();
   }
@@ -270,7 +363,7 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
   }
 
   async function fillLayers(db, src, count, available, owner, speculate) {
-    const index = selectionIndex(owner, src);
+    const index = selectionIndex(owner, src, db === owner);
     const { by: indices, lines } = index;
     const rawWindow = Number(db?.settings?.window ?? 5);
     const windowSize = Number.isFinite(rawWindow) ? Math.max(0, Math.trunc(rawWindow)) : 5;
@@ -283,10 +376,15 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
       for (const s of tail.trailingUsers ?? []) recent.add(s.id);
     }
 
-    const {sortTimeline} = await import("./reading.js");
     const epOpts = { failClosedOnMissingSpeaker: Boolean(db.failClosedOnMissingSpeaker || db.isGroupChat || db.isGroup || (db.groupId != null && db.groupId !== "")) };
     const activeSpeaker = epOpts.failClosedOnMissingSpeaker
       ? groupSpeaker(db, null, db.activeSpeaker) : db.activeSpeaker ?? null;
+    if (db.groupId != null && db.groupId !== "" && !activeSpeaker) {
+      return { text: "", tokens: 0, segments: [], chosen: [], sourceIds: [],
+        omitted: db.records.filter(r => r.valid).map(r => ({ id:r.id, reason:"当前角色不知情" })),
+        emptyReason: "没有可用的群聊发言人", position: db.settings.position,
+        depth: db.settings.depth, role: db.settings.role };
+    }
     const checkSpeaker = Boolean(activeSpeaker || epOpts.failClosedOnMissingSpeaker);
     const excludedSet = new Set(db.settings.excludedSourceIds ?? []);
 
@@ -324,13 +422,21 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
       index.counters.delete(count);
       index.fills.delete(count);
     }
-    const rs = [], rsById = db.events.length ? new Map() : null;
+    // Fully authorized singletons are already in strict source order. For
+    // undated rows this is also the final timeline order, including ties
+    // (there are none). Fall through on any partial coverage or live edit.
+    const projected = plain && !!index.extend && db.records.every((r,i) =>
+      r.index === i && !r.sources && !r.reminder && !r.date?.value && !r.period &&
+      contextEligible(db, r) && allowed(r) && !recent.has(r.sourceId) &&
+      !excludedSet.has(r.sourceId) && (available === null || available.has(r.sourceId)));
+    const sortTimeline = projected ? null : (await import("./reading.js")).sortTimeline;
+    const rs = projected ? db.records : [], rsById = db.events.length ? new Map() : null;
     // Store the single-source lookup alongside membership. Multi-source rows
     // and duplicate ids always use the full coverage path below.
-    const eligibleIds = new Map();
-    const records = new Map();
+    const eligibleIds = projected ? null : new Map();
+    const records = projected ? null : new Map();
     const epistemicBlocked = [];
-    for (const r of db.records) {
+    if (!projected) for (const r of db.records) {
       records.set(r.id, r);
       if (r.valid && !r.retired) {
         rs.push(r);
@@ -352,9 +458,9 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
       }
     }
     // Reuse the descending stable order for the date anchor and candidate priority.
-    const eligible = [];
+    const eligible = projected ? rs.slice().reverse() : [];
     let now = "";
-    for (const r of orderedFloors(index, rs)) {
+    if (!projected) for (const r of orderedFloors(index, rs)) {
       if (!now && !r.imported && r.date.value) now = r.date.value;
       if (eligibleIds.has(r.id) ||
           (r.imported && !r.displayOnly && (!checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts))))
@@ -423,8 +529,9 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
         return prefix + row.line + "\n";
       }).join("");
     }
-    const simple = plain && candidates.length === db.records.length && records.size === db.records.length &&
+    const simple = projected || plain && candidates.length === db.records.length && records.size === db.records.length &&
       candidates.every(r => !r.imported && !r.sources && !r.reminder && r.sourceIds?.length === 1);
+    const floorIndex = r => projected ? r.index : eligibleIds.get(r.id);
     const snapshot = simple && db.records.map(r => ({
       record: r, id: r.id, revision: r.revision, source: r.sourceIds[0], text: r.text,
       index: r.index, order: r.orderKey, date: r.date?.value ?? r.period, conflict: r.date?.conflict,
@@ -450,7 +557,7 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
     function floorBody(r, date) {
       let body = stripThinkAndReasoning(r.text).trim();
       if (date && body.startsWith(date)) body = body.slice(date.length).trimStart();
-      if (r.epistemic) {
+      if (r.epistemic && r.epistemic.factKind !== "fact") {
         const claimPrefix = formatClaimPrefix(r.epistemic);
         if (claimPrefix && !body.startsWith(claimPrefix)) body = claimPrefix + body;
       }
@@ -496,23 +603,26 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
         omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
         continue;
       }
-      const isArchive = archivesSet.has(r);
-      const isEvent = eventsSet.has(r);
+      const isArchive = !projected && archivesSet.has(r);
+      const isEvent = !projected && eventsSet.has(r);
       const supplemental = (isArchive && standalone(r) && r.sources.some(x=>!eligibleIds.has(x.id))) || isEvent || r.reminder || r.imported;
       // Replay only the cheap budget probe. Recheck permissions above and
       // always ask the current tokenizer before skipping a candidate.
       const probing = tokens > 0 && budgetLimit - tokens <= 64;
-      const cached = probing && lines.get(r);
+      const cached = probing && !projected && lines.get(r);
       const date = r.date?.conflict || r.date?.anchorInvalid ? "" : r.date?.value ?? r.period ?? "";
       let probed = false;
       // In a descending single-floor run the next undated floor is
       // prepended. Probe the exact chronological block before allocating
       // ranges, revision arrays and segments for thousands of rejected rows.
-      const floor = simple && probing && !date ? eligibleIds.get(r.id) : null;
+      const floor = simple && probing && !date ? floorIndex(r) : null;
       if (Number.isInteger(floor) && floor < segments[0]?.index && !segments[0].date) {
         const body = floorBody(r, date);
         if (!body) continue;
-        const n = await probe("【" + floor + "楼】" + body + "\n", true);
+        const line = "【" + floor + "楼】" + body + "\n";
+        // The complete plain fill is cached below. Avoid a second cache of
+        // rejected strings and an extra promise chain on the first pass.
+        const n = projected && !previous ? await count(line + text) : await probe(line, true);
         if (!Number.isFinite(n) || n < 0 || n > budgetLimit) {
           omitted.push({id:r.id,reason:"预算不足，下级记录仍可候选"});
           continue;
@@ -537,7 +647,7 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
       }
       const refs = simple ? [r] : ids.map(id => records.get(id)).filter(Boolean);
       const sourceIds = simple ? [r.sourceIds[0]] : supplemental ? [] : [...new Set(refs.flatMap(x => x.sourceIds))];
-      const floors = simple ? [eligibleIds.get(r.id)] : sourceIds.map(id => indices.get(id)?.index).sort((a,b)=>a-b);
+      const floors = simple ? [floorIndex(r)] : sourceIds.map(id => indices.get(id)?.index).sort((a,b)=>a-b);
       const ranges = [];
       for (const floor of floors) {
         if (ranges.at(-1)?.[1]+1 === floor) ranges.at(-1)[1] = floor;
@@ -622,7 +732,7 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
     // including labels, date prefixes and newlines, even on a warm cache hit.
     const priority = segments.slice();
     while (segments.length) {
-      segments = sortTimeline(segments);
+      if (!projected) segments = sortTimeline(segments);
       text = render(segments);
       tokens = await count(text);
       if (Number.isFinite(tokens) && tokens >= 0 && tokens <= budgetLimit) break;

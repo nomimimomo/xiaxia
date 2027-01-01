@@ -1,30 +1,25 @@
-// Track nesting so an inner closing tag cannot expose the outer reasoning.
-export function stripReasoningBlocks(rawText) {
-  const raw = typeof rawText === "string" ? rawText : "";
-  const stack = [];
-  const visible = [];
-  let cursor = 0, hadReasoning = false;
-  for (const tag of raw.matchAll(/<(\/?)\s*(think(?:ing)?|milktea)(?=[\s>]|$)[^>]*(?:>|$)/gi)) {
-    const name = tag[2].toLowerCase();
-    hadReasoning = true;
-    if (!stack.length) visible.push(raw.slice(cursor, tag.index));
-    if (!tag[1]) stack.push(name);
-    else if (stack.at(-1) === name) stack.pop();
-    else if (!stack.length) visible.length = 0; // orphan close: discard ambiguous prefix
-    cursor = tag.index + tag[0].length;
-  }
-  if (!stack.length) visible.push(raw.slice(cursor));
-  return { text: visible.join("").trim(), hadReasoning, unclosedReasoning: stack.length > 0 };
+import { summaryEnvelope, classifyParseOutcome, stripReasoningBlocksLinear } from "./summary-parser-v2.js";
+
+export const stripReasoningBlocks = stripReasoningBlocksLinear;
+
+function statusOf(err) {
+  return Number(err?.status ?? err?.response?.status ?? err?.statusCode ?? err?.httpStatus ?? err?.code);
 }
 
 export function classifySummaryError(err) {
   const result = (code, retryable, downgradeBatch) => ({ code, retryable, downgradeBatch });
+  if (err?.code === "ABORTED") return { ...result("ABORTED", false, false), uncertain: false };
+  if (err?.code === "TIMEOUT_CLIENT" || err?.name === "TimeoutError")
+    return { ...result("TIMEOUT_CLIENT", false, false), uncertain: true };
+  if (err?.code === "TIMEOUT_GATEWAY" || [408,504,524].includes(statusOf(err)))
+    return { ...result("TIMEOUT_GATEWAY", false, false), uncertain: true };
   if (err?.name === "AbortError" || err?.isCancelled || err?.code === "ABORT_ERR")
-    return result("ABORTED", false, false);
+    return Object.defineProperty(result("ABORTED", false, false), "uncertain", { value: false }); // legacy enumerable shape
+  if (err?.code === "REASONING_EXHAUSTED_FINAL") return result(err.code, false, false);
   if (err?.code === "REASONING_EXHAUSTED" || err?.message === "REASONING_EXHAUSTED")
     return { ...result("REASONING_EXHAUSTED", true, true), suggestBumpMaxTokens: true };
 
-  const status = Number(err?.status ?? err?.response?.status ?? err?.statusCode ?? err?.httpStatus ?? err?.code);
+  const status = statusOf(err);
   const message = [err?.name, err?.message, typeof err === "string" ? err : ""].join(" ");
   if (status === 401 || status === 403 || /\b(401|403|unauthorized|forbidden|secret[-_ ]id)\b/i.test(message))
     return result("AUTH_OR_SECRET_MISMATCH", false, false);
@@ -38,21 +33,11 @@ export function classifySummaryError(err) {
   return result("UPSTREAM_ERROR", true, true);
 }
 
-function visibleContent(value, state) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(item => visibleContent(item, state)).join("");
-  if (!value || typeof value !== "object") return "";
-  if (value.thought === true || /^(reasoning|thinking|reasoning_text)$/i.test(value.type)) {
-    state.stripped = true;
-    return "";
-  }
-  return visibleContent(value.text ?? value.content ?? value.parts ?? "", state);
-}
-
-export async function requestIsolatedSummary({
-  ctx, profileId, useProfile, systemPrompt, userPrompt, maxTokens = 1200, signal, wrapPromise,
-}) {
+function dispatch({
+  ctx, profileId, useProfile, systemPrompt, userPrompt, maxTokens = 1200,
+}, signal, payload) {
   const cancel = signal ? { signal } : {};
+  if (Object.keys(payload).length) cancel.overridePayload = payload;
   let pending;
   if (useProfile || profileId) {
     const service = ctx?.ConnectionManagerRequestService;
@@ -72,13 +57,13 @@ export async function requestIsolatedSummary({
       instructOverride: true, responseLength: maxTokens, trimNames: false, ...cancel,
     });
   }
-  const response = await (wrapPromise ? wrapPromise(Promise.resolve(pending)) : pending);
-  const raw = response?.response?.data ?? response?.data ?? response?.response ?? response;
-  const choice = raw?.choices?.[0];
-  const state = { stripped: false };
-  const body = visibleContent(raw?.candidates?.[0]?.content ?? choice?.message?.content ?? choice?.text ?? raw, state);
-  const { text } = stripReasoningBlocks(body);
-  if (!text && (body || state.stripped || raw?.reasoning || raw?.reasoning_content || choice?.message?.reasoning_content)) {
+  return pending;
+}
+
+function readSummary(response, maxTokens) {
+  const visible = summaryEnvelope(response);
+  const { text } = visible;
+  if (classifyParseOutcome(response, visible) === "REASONING_EXHAUSTED") {
     throw Object.assign(Error("思考耗尽输出预算"), {
       code: "REASONING_EXHAUSTED",
       suggestedMaxTokens: Math.min(4096, Math.max(2048, Math.round(maxTokens * 2))),
@@ -86,3 +71,108 @@ export async function requestIsolatedSummary({
   }
   return text;
 }
+
+const capabilities = new Map();
+const formats = ["off", "json_object", "json_schema"];
+const defaultSchema = { name: "summary", schema: { type: "object",
+  properties: { summary: { type: "string" } }, required: ["summary"] } };
+
+function payloadFor(options, caps) {
+  const { structuredOutputMode = "off", reasoningEffortOverride = "inherit" } = options;
+  const payload = {};
+  const level = Math.min(formats.indexOf(structuredOutputMode), caps.level);
+  if (level === 2) payload.response_format = { type: formats[level], json_schema: options.jsonSchema ?? defaultSchema };
+  if (level === 1) payload.response_format = { type: formats[level] };
+  if (caps.allowReasoningOverride && reasoningEffortOverride && reasoningEffortOverride !== "inherit")
+    payload.reasoning_effort = reasoningEffortOverride;
+  return payload;
+}
+
+function downgrade(err, sent, caps) {
+  const status = statusOf(err);
+  if (![400, 422].includes(status) || err.executed || err.uncertain) return false;
+  const data = err.response?.data ?? err.data ?? err.body ?? err.response;
+  const message = [err, err.error, data, data?.error, data?.error?.error].map(x =>
+    typeof x === "string" ? x : [x?.message, x?.param, x?.code, x?.type].join(" ")).join(" ");
+  if (/context_length_exceeded|maximum context length/i.test(message) ||
+      !/unsupported|not[_ ](?:supported|allowed|permitted)|does not support|unknown[_ ](?:parameter|argument|field)|unrecognized|不支持/i.test(message))
+    return false;
+  if (sent.reasoning_effort && /reasoning_effort/i.test(message) && caps.allowReasoningOverride) {
+    caps.allowReasoningOverride = false;
+    return true;
+  }
+  const level = formats.indexOf(sent.response_format?.type);
+  if (level > 0 && (/response_format/i.test(message) || message.toLowerCase().includes(formats[level])) && caps.level >= level) {
+    caps.level = level - 1;
+    return true;
+  }
+  return false;
+}
+
+function failure(code) {
+  return Object.assign(Error(code === "ABORTED" ? "已取消" : "摘要请求超时"), {
+    code, uncertain: code !== "ABORTED", isCancelled: code === "ABORTED",
+  });
+}
+
+async function guarded(options, payload) {
+  const { userSignal = options.signal, timeoutMs = 90000, wrapPromise } = options;
+  if (userSignal?.aborted) throw failure("ABORTED");
+  // Legacy callers own the signal and require the original transport promise.
+  const legacy = options.signal && !options.userSignal && options.timeoutMs == null;
+  const controller = !legacy && typeof AbortController === "function" ? new AbortController() : null;
+  let timer, cancelTimer, abort;
+  const stop = new Promise((_, reject) => {
+    abort = () => {
+      // Give the host wrapper's own timeout error precedence over its synthetic abort.
+      if (legacy && wrapPromise) cancelTimer = setTimeout(() => reject(failure("ABORTED")), 0);
+      else reject(failure("ABORTED"));
+      controller?.abort();
+    };
+    userSignal?.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(() => {
+      reject(failure(userSignal?.aborted ? "ABORTED" : "TIMEOUT_CLIENT"));
+      controller?.abort();
+    }, timeoutMs);
+  });
+  try {
+    const pending = Promise.resolve(dispatch(options, controller?.signal ?? userSignal, payload));
+    const response = await Promise.race([wrapPromise ? wrapPromise(pending) : pending, stop]);
+    if (userSignal?.aborted) throw failure("ABORTED");
+    if (statusOf(response) >= 400) throw Object.assign(Error(response.message ?? response.statusText ?? "HTTP " + statusOf(response)), { response, status: statusOf(response) });
+    return response;
+  } catch (err) {
+    if (legacy && wrapPromise && /摘要请求超时/.test(err?.message))
+      throw Object.assign(err, { code: "TIMEOUT_CLIENT", uncertain: true });
+    if (userSignal?.aborted) throw failure("ABORTED");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(cancelTimer);
+    userSignal?.removeEventListener("abort", abort);
+  }
+}
+
+// Returns visible text. Only a rejected preflight can spend the one immediate replay.
+export async function sendSummaryRequest(options) {
+  const key = JSON.stringify([options.profileId ?? "", options.modelId ?? ""]);
+  const caps = capabilities.get(key) ?? { level: 2, allowReasoningOverride: true };
+  capabilities.set(key, caps);
+  for (let attempt = 0; ; attempt++) {
+    const sent = payloadFor(options, caps);
+    try {
+      const response = await guarded(options, sent);
+      return readSummary(response, options.maxTokens ?? 1200);
+    } catch (cause) {
+      const err = cause instanceof Error ? cause : Object.assign(Error(cause?.message ?? String(cause)),
+        typeof cause === "object" ? cause : {});
+      const info = classifySummaryError(err);
+      if (info.uncertain || info.code === "ABORTED")
+        throw Object.assign(failure(info.code), { cause, status: statusOf(err), summaryError: info });
+      if (downgrade(err, sent, caps) && !attempt && statusOf(err) === 400) continue;
+      throw err;
+    }
+  }
+}
+
+export const requestIsolatedSummary = sendSummaryRequest;

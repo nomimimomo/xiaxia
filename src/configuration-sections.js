@@ -1,4 +1,6 @@
 import * as M from "./model.js";
+import { probeNamedOutlets } from "./cache-guard.js";
+import { resolveOutletPanelState } from "./chunk-cut-hook.js";
 import {
   presetEntries,
   loadPresetByName,
@@ -35,6 +37,70 @@ function clearSettingsDrafts(ui) {
   for (const key of [...ui.drafts.keys()]) {
     if (key.startsWith("settings:")) ui.drafts.delete(key);
   }
+}
+
+async function copyMacro(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const field = E("textarea");
+    const focus = document.activeElement;
+    field.style.cssText = "position:fixed;left:-9999px;opacity:0";
+    field.value = text;
+    try {
+      document.body.append(field);
+      field.select();
+      return document.execCommand("copy");
+    } catch { return false; }
+    finally {
+      field.remove();
+      focus?.focus?.({ preventScroll: true });
+    }
+  }
+}
+
+export function mountCacheOptions(ui, anchor, localSave) {
+  const j = ui.j, settings = j.db.settings;
+  const probe = () => {
+    try { return probeNamedOutlets(j.context(), settings.outletName); }
+    catch { return null; }
+  };
+  const state = resolveOutletPanelState(settings, probe());
+  const panel = E("div"), row = E("div", "", "sj-inline-row");
+  panel.append(row);
+  const named = ui.field(row, "Named Outlets", state.enabledPersisted, "checkbox");
+  named.disabled = !state.supported;
+  const copy = E("button", "复制宏");
+  copy.type = "button";
+  copy.title = state.macroText;
+  copy.onclick = async () => {
+    copy.textContent = await copyMacro(state.macroText) ? "已复制" : state.macroText;
+  };
+  row.append(copy);
+  const cut = ui.field(row, "块级滑窗裁剪", settings.chunkCutEnabled === true, "checkbox");
+  const status = E("small", "", "sj-cap-pill"), warning = E("small", "", "sj-help");
+  warning.setAttribute("role", "status");
+  row.append(status);
+  panel.append(warning);
+  function show(result) {
+    status.textContent = result.degradedReason;
+    status.hidden = !result.degradedReason;
+    warning.textContent = result.warnings.length ? "请移除误放的宏 · " + result.warnings.join(" / ") : "";
+    warning.hidden = !result.warnings.length;
+  }
+  show(state);
+  named.onchange = () => show(resolveOutletPanelState(j.db.settings, probe()));
+  localSave(panel, "保存缓存选项", async () => {
+    const live = probe();
+    await j.change(({ settings: next }) => {
+      if (state.supported && !named.disabled && live?.supported) next.namedOutlets = named.checked;
+      next.chunkCutEnabled = cut.checked;
+    }, "保存缓存选项");
+    show(resolveOutletPanelState(j.db.settings, live));
+  });
+  if (typeof anchor?.after === "function" && anchor.className === "sj-split-row") anchor.after(panel);
+  else anchor.append(panel);
 }
 
 export function presetSection(ui, apiSection, localSave, readConnection) {

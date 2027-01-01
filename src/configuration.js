@@ -2,7 +2,7 @@ import { prequelPanel } from "./ui-prequel-panel.js";
 import { detectEnvCapabilities } from "./env-compat.js";
 import * as M from "./model.js";
 import { rollbackMigrationSnapshot } from "./recovery-v2.js";
-import { presetSection } from "./configuration-sections.js";
+import { mountCacheOptions, presetSection } from "./configuration-sections.js";
 import { mirrorWorld, worldBackup } from "./mirrors.js";
 import { estimateFastTokenBounds } from "./derived-cache.js";
 import { E, disclosure, switchRow } from "./ui-dom.js";
@@ -325,6 +325,7 @@ export function configuration(ui, p) {
   }
 
   const applyCache = cacheControls(ui, deliverySection);
+  mountCacheOptions(ui, deliverySection, localSave);
   const independentBox = E("div", undefined, "sj-sub-panel");
   let chosenPosition = Number(s.position ?? 1);
   const posGroup = E("div", undefined, "sj-radio-group");

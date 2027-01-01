@@ -6,6 +6,8 @@ export function decideBatchRecovery(state = {}, errInfo = {}, budget = {}) {
   const code = errInfo.summaryError?.code ?? errInfo.code;
   const decision = (action, changes = {}) => ({ ...state, batchSize: size, delayMs: 0,
     rateCount: 0, networkCount: 0, ...changes, action });
+  if (code === "REASONING_EXHAUSTED_FINAL" || code === "ABORTED") return decision("STOP");
+  if (isUncertainTimeout(errInfo, status)) return decision("UNCERTAIN", { uncertain: true });
   if (code === "AUTH_OR_SECRET_MISMATCH" || status === 401 || status === 403)
     return decision("TRIP_CIRCUIT", { pauseAuto: true });
   if (budget.callsUsed >= budget.maxCallsPerRun)
@@ -69,15 +71,22 @@ export function parseRetryAfterMs(value, nowMs = Date.now(), { minMs = 1000, max
   return Math.min(maxMs, Math.max(minMs, ms));
 }
 
+function isUncertainTimeout(err, status) {
+  const code = err?.summaryError?.code ?? err?.code;
+  return err?.uncertain || err?.summaryError?.uncertain || code === "TIMEOUT_CLIENT" ||
+    code === "TIMEOUT_GATEWAY" || ([408, 504, 524].includes(status) && err?.executed !== false);
+}
+
 export function classifyBatchError(err, { nowMs, isHidden, isOffline, wasDispatched = false } = {}) {
-  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
+  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status ?? err?.httpStatus ?? err?.code);
   const headers = err?.response?.headers ?? err?.headers;
   const retryAfter = err?.retryAfter ?? headers?.get?.("Retry-After") ??
     headers?.["Retry-After"] ?? headers?.["retry-after"];
   const network = err?.name === "TypeError" || err?.code === "ECONNRESET" ||
     (err?.code === "ETIMEDOUT" && err.phase !== "connect");
   let kind = "fatal";
-  if (wasDispatched && (network || err?.executed === true && !status)) kind = "uncertain_in_flight";
+  if (isUncertainTimeout(err, status)) kind = "uncertain_in_flight";
+  else if (wasDispatched && (network || err?.executed === true && !status)) kind = "uncertain_in_flight";
   else if (status === 401 || status === 403) kind = "auth_fatal";
   else if (status === 429) kind = "rate_limit";
   else if ([502, 503, 504].includes(status)) kind = "transient_gateway";

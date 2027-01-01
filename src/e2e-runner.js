@@ -36,6 +36,19 @@ export function classifyDeviceUA(ua = "") {
 const number = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
 const measured = n => number(n) || "-";
 
+function touchSize(el, win) {
+  const rect = el.getBoundingClientRect?.();
+  if (!(rect?.width > 0 && rect.height > 0)) return 0;
+  const base = Math.min(rect.width, rect.height);
+  if (base >= 44) return base;
+  const p = read(() => win.getComputedStyle(el, "::before"));
+  if (!p?.content || ["none", "normal"].includes(p.content) || p.pointerEvents === "none" ||
+      p.display === "none" || ["hidden", "collapse"].includes(p.visibility) || p.opacity === "0") return base;
+  const px = value => typeof value === "string" && value.endsWith("px") ? parseFloat(value) || 0 : 0;
+  return Math.min(Math.max(rect.width, px(p.width), px(p.minWidth)),
+    Math.max(rect.height, px(p.height), px(p.minHeight)));
+}
+
 export function checkTouchAndViewport(doc, win) {
   const width = number(Math.round(win.visualViewport?.width || win.innerWidth));
   const height = number(Math.round(win.visualViewport?.height || win.innerHeight));
@@ -53,8 +66,8 @@ export function checkTouchAndViewport(doc, win) {
       !!(rect?.width && width && (rect.width > width + 1 || rect.left < -1 || rect.right > width + 1));
   });
   const tinyButtons = nodes(".sj-panel button, #sj-journal button").filter(el => {
-    const r = el.getBoundingClientRect?.();
-    return r?.width > 0 && r.height > 0 && Math.min(r.width, r.height) < 44;
+    const size = touchSize(el, win);
+    return size > 0 && size < 44;
   }).length;
   const status = docOverflowX || popupOverflowX ? "FAIL" : tinyButtons || !width || !root ? "WARN" : "PASS";
   return { status, width, height, docOverflowX, popupOverflowX, tinyButtons };
@@ -273,8 +286,7 @@ export function auditTouchTargetsAnonymous(rootEl = globalThis.document, win = g
     const style = win?.getComputedStyle?.(el);
     if (style?.display === "none" || ["hidden", "collapse"].includes(style?.visibility) ||
         style?.opacity === "0") continue;
-    const rect = el.getBoundingClientRect?.();
-    const size = Math.min(rect?.width, rect?.height);
+    const size = touchSize(el, win);
     if (!Number.isFinite(size) || size <= 0) continue;
     const tag = el.tagName?.toLowerCase();
     const role = ["button", "a", "input", "select"].includes(tag) ? tag : "button";

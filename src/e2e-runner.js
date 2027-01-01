@@ -1,3 +1,9 @@
+import { assembleDualZones, computeFreezeWatermark } from "./cache-split.js";
+import { resolveGroupPresenceAndSpeaker } from "./group-presence.js";
+import { SECRET_CHANNELS, evaluateSecretAccess } from "./secrets.js";
+import { makeBookmarkScopeKey, resolveBookmarkFloor } from "./shelf-bookmarks.js";
+import { createStatsRunner } from "./stats-engine.js";
+import { probeStorageHealth, summarizeStorageHealth } from "./storage-health.js";
 import { runHostContractProbe, toSafeExtensionPath } from "./host-probe.js";
 import { mountAnnotations, unmountAnnotations } from "./ui-annotations.js";
 import { buildWorldbookBackupEntry, planPrequelRecovery } from "./prequel-recovery.js";
@@ -229,7 +235,19 @@ export async function runE2EAcceptance(deps = {}) {
   const T3 = await timed(() => annotations(doc, mode), timeout);
   const idb = mode === "sandbox" ? deps.idb ?? read(() => win.indexedDB) : null;
   const T4 = await timed(signal => storage(win, idb, mode, signal), timeout);
-  const checks = { T1, T2, T3, T4 };
+  const dualZoneStability = await timed(checkDualZones, timeout);
+  const secretGuardCanary = await timed(checkSecrets, timeout);
+  const statsAndBookmarkSafety = await timed(checkStatsAndBookmarks, timeout);
+  const touchTargets = await timed(() => ({
+    status: T2.status, ...auditTouchTargetsAnonymous(doc, win),
+  }), timeout);
+  const storageHealth = await timed(async () => {
+    const snapshot = await probeStorageHealth({ nav: read(() => win.navigator) ?? null, win,
+      getPrequelBackupCounts: deps.getPrequelBackupCounts });
+    return { status: snapshot.needsBackupWarning ? "WARN" : "PASS", ...summarizeStorageHealth(snapshot) };
+  }, timeout);
+  const checks = { T1, T2, T3, T4, dualZoneStability, secretGuardCanary,
+    statsAndBookmarkSafety, touchTargets, storageHealth };
   const statuses = Object.values(checks).map(item => item.status);
   const status = statuses.includes("FAIL") ? "FAIL" : statuses.includes("WARN") ? "WARN" : "PASS";
   const elapsedMs = number(Date.now() - start);
@@ -237,4 +255,109 @@ export async function runE2EAcceptance(deps = {}) {
   const summary = Object.entries(checks).map(([id, item]) => id + "=" + item.status).join(" ");
   const oneLineMd = `[${status}] ${device} ${protocol} ${mode} ${elapsedMs}ms ${summary} hot=${T1.modules ?? "-"} modules/${T1.bytes ?? "-"} B`;
   return { report, oneLineMd };
+}
+
+export function auditTouchTargetsAnonymous(rootEl = globalThis.document, win = globalThis.window) {
+  const doc = rootEl?.ownerDocument ?? rootEl;
+  const root = doc?.documentElement;
+  const w = number(Math.round(win?.visualViewport?.width || win?.innerWidth));
+  const h = number(Math.round(win?.visualViewport?.height || win?.innerHeight));
+  const overflowX = root?.scrollWidth > (root?.clientWidth || w) + 1;
+  // Reuse the viewport module's existing sensor without attaching any nodes.
+  const sensor = read(() => doc.querySelector('body > div[style*="safe-area-inset-bottom"]'));
+  const safeAreaBottom = number(Math.round(parseFloat(read(() => win.getComputedStyle(sensor).paddingBottom))));
+  const buckets = {};
+  for (const el of rootEl?.querySelectorAll?.('button, a, input, select, [role="button"]') ?? []) {
+    if (el.hidden || el.closest?.("[hidden]") ||
+        el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue;
+    const style = win?.getComputedStyle?.(el);
+    if (style?.display === "none" || ["hidden", "collapse"].includes(style?.visibility) ||
+        style?.opacity === "0") continue;
+    const rect = el.getBoundingClientRect?.();
+    const size = Math.min(rect?.width, rect?.height);
+    if (!Number.isFinite(size) || size <= 0) continue;
+    const tag = el.tagName?.toLowerCase();
+    const role = ["button", "a", "input", "select"].includes(tag) ? tag : "button";
+    const row = buckets[role] ??= { "<32": 0, "32-39": 0, "40-43": 0, ">=44": 0 };
+    row[size < 32 ? "<32" : size < 40 ? "32-39" : size < 44 ? "40-43" : ">=44"]++;
+  }
+  return { viewport: { w, h, overflowX, safeAreaBottom }, buckets };
+}
+
+function checkDualZones() {
+  const group = { groupId: 0, groups: [{ id: 0, members: ["off"], disabled_members: ["off"] }] };
+  const watermark = computeFreezeWatermark({ bookId: "fixture" }, [], group);
+  let prevState;
+  const hashes = new Set();
+  const rounds = ["on", "off", ""].map((activeSpeaker, i) => {
+    const presence = resolveGroupPresenceAndSpeaker({ ...group, activeSpeaker });
+    const zones = assembleDualZones({ ...presence, stableText: "base", watermark, prevState,
+      recallText: "recall" + i, privateText: "private" });
+    hashes.add(zones.stableHash);
+    prevState = zones;
+    return presence.groupId === 0 && presence.isGroupChat && zones.zoneAText === "base" &&
+      (i === 0 ? !presence.failClosed && zones.zoneBText.includes("private")
+        : presence.failClosed && zones.zoneBText === "" && zones.prefixHit);
+  });
+  const stable = hashes.size === 1, failClosed = rounds[1] && rounds[2];
+  return { status: stable && rounds[0] && failClosed ? "PASS" : "FAIL",
+    rounds: rounds.length, stable, failClosed };
+}
+
+function checkSecrets() {
+  const canary = "__SJ_CANARY_SECRET__";
+  const db = { bookId: "fixture", secrets: { items: { s: { bookId: "fixture", facts: [
+    { factId: "private", text: canary, restricted: true },
+    { factId: "negative", text: "不要告诉旁人", restricted: false },
+  ] } } } };
+  // Authors may inspect their own book. Exercise that positive control separately,
+  // then check author isolation across books and no-evidence access everywhere else.
+  const control = evaluateSecretAccess(db, { channel: "ui_author" });
+  let canaryHits = 0, negativePromptHits = 0, filtered = 0;
+  for (const channel of SECRET_CHANNELS) {
+    const author = channel === "ui_author";
+    const result = evaluateSecretAccess(db, { channel, viewerEntityId: "viewer",
+      bookId: author ? "other" : db.bookId });
+    const output = JSON.stringify(result);
+    if (output.includes(canary)) canaryHits++;
+    if (/不要告诉|别告诉|不得提及|禁止提及|切勿透露|不得泄露/.test(output)) negativePromptHits++;
+    if (!result.allowed.length && (author || result.filteredCount > 0)) filtered++;
+  }
+  const ok = control.allowed.some(f => f.text === canary) && filtered === 7 &&
+    SECRET_CHANNELS.length === 7 && !canaryHits && !negativePromptHits;
+  return { status: ok ? "PASS" : "FAIL", channels: SECRET_CHANNELS.length, canaryHits, negativePromptHits };
+}
+
+// The production bookmark singleton owns global storage. Use only isolated
+// adapters here, never swap the host storage or contaminate its memory cache.
+function simulateBookmarkFailure(name) {
+  const fail = () => { throw Object.assign(new Error(), { name }); };
+  const localStorage = { getItem: name === "SecurityError" ? fail : () => null, setItem: fail };
+  const memory = new Map();
+  const key = makeBookmarkScopeKey({ groupId: 0, chatId: "fixture" });
+  const item = { savedFloor: 1 };
+  try {
+    localStorage.getItem(key);
+    localStorage.setItem(key, JSON.stringify(item));
+    return false;
+  } catch (error) {
+    if (error.name !== name) return false;
+    memory.set(key, item);
+  }
+  return !!key && resolveBookmarkFloor([{}, {}, {}], memory.get(key)) === 1;
+}
+
+async function checkStatsAndBookmarks() {
+  const quotaFallback = simulateBookmarkFailure("QuotaExceededError");
+  const securityFallback = simulateBookmarkFailure("SecurityError");
+  let crossArchiveReads = 0, currentReads = 0;
+  const controller = new AbortController();
+  // Cancel during the first load. A speculative parallel read would hit the second loader.
+  const result = await createStatsRunner().run([
+    { id: "current", loadMessages() { currentReads++; controller.abort(); return []; } },
+    { id: "other", loadMessages() { crossArchiveReads++; return []; } },
+  ], { signal: controller.signal });
+  const ok = quotaFallback && securityFallback && currentReads === 1 &&
+    result.status === "aborted" && crossArchiveReads === 0;
+  return { status: ok ? "PASS" : "FAIL", quotaFallback, securityFallback, crossArchiveReads };
 }

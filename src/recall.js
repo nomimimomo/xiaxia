@@ -1,3 +1,4 @@
+import { groupSpeaker } from "./cache-guard.js";
 import { blockedArchive, filterConsolidatedForSpeaker, visibleFloor } from "./epistemic-partition.js";
 import { getOrBuildDerived } from "./derived-cache.js";
 import { buildRecallIndex, queryRecallIndex } from "./recall-index.js";
@@ -310,11 +311,12 @@ export function recallNaturalMemories({
       ? store.allRecallableItems : collectRecallItems(store);
     return buildRecallIndex(items, previous, store);
   }, "recall");
-  const recordsById = new Map();
-  for (const r of store.records ?? []) {
-    if (r?.id && !r.displayOnly && r.valid !== false) recordsById.set(r.id, r);
-  }
-  const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker || store.isGroup || store.failClosedOnMissingSpeaker || context?.isGroupChat || (store.groupId != null && store.groupId !== "") || (context?.groupId != null && context.groupId !== "")) };
+  // Most hits are individual floors. Build a live ACL lookup only for
+  // consolidated rows, never cache a speaker decision across queries.
+  let recordsById;
+  const epOpts = { failClosedOnMissingSpeaker: Boolean(failClosedOnMissingSpeaker || store.isGroupChat || store.isGroup || store.failClosedOnMissingSpeaker || context?.isGroupChat || (store.groupId != null && store.groupId !== "") || (context?.groupId != null && context.groupId !== "")) };
+  if (epOpts.failClosedOnMissingSpeaker && (!Array.isArray(activeSpeakers) || !activeSpeakers.length ||
+      activeSpeakers.some(who => !groupSpeaker(store, context, who)))) return [];
   const currentFloor = chat.length - 1;
   const secretsActive = hasSecrets(store);
   let secEvals = null;
@@ -334,14 +336,15 @@ export function recallNaturalMemories({
     ? alreadyDeliveredFloors
     : new Set(alreadyDeliveredFloors ?? []);
 
+  const branch = activeBranchId(store);
   const candidates = [];
   queryRecallIndex(index, queryEntities, (item, entityScore) => {
+    const origin = item.raw ?? item;
+    if (origin.branchId && origin.branchId !== branch) return;
+    if (origin.bookId && store.bookId && origin.bookId !== store.bookId) return;
     if (item.raw?.displayOnly || item.displayOnly || item.raw?.valid === false) return;
     if (item.maxFloor >= 0 && item.maxFloor >= currentFloor - minActiveGap) return;
     if (item.tier === "floor" && delivered.has(item.floor) && !item.hasPendingErrata) return;
-    if (!respectsEpistemicVisibility(item, activeSpeakers, recordsById, epOpts)) return;
-    if (secEvals && secEvals.some((ev) => isItemBlockedBySecrets(item, store, ev))) return;
-    if (!verifyBranchAncestry(item, chat)) return;
     const age = Math.max(1, currentFloor - Math.max(0, item.maxFloor));
     const decay = 1 / (1 + Math.log1p(age / 120));
     const importance = Number.isFinite(item.importance) ? item.importance : 0.5;
@@ -354,6 +357,17 @@ export function recallNaturalMemories({
   const picked = [];
   const covered = new Set(), coveredIds = new Set();
   for (const cand of candidates) {
+    // Authorize in rank order. Rejected hits never consume a Top-K slot.
+    const item = cand.item, target = item.raw ?? item;
+    if (!recordsById && (target.sources?.length || target.sourceFloors?.length)) {
+      recordsById = new Map();
+      for (const r of store.records ?? []) {
+        if (r?.id && !r.displayOnly && r.valid !== false) recordsById.set(r.id, r);
+      }
+    }
+    if (!respectsEpistemicVisibility(item, activeSpeakers, recordsById, epOpts)) continue;
+    if (secEvals && secEvals.some(ev => isItemBlockedBySecrets(item, store, ev))) continue;
+    if (!verifyBranchAncestry(item, chat)) continue;
     const refs = cand.item.sources ?? cand.item.raw?.sources;
     const ids = refs?.length ? refs.map(ref => ref?.id ?? ref) : [cand.item.id];
     if (ids.some(id => id && coveredIds.has(id))) continue;

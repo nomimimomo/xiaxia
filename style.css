@@ -345,3 +345,6 @@ dialog#sj-journal.sj-book,dialog#sj-journal.sj-book>main{overscroll-behavior:con
 #sj-journal .sj-daily label{display:flex;align-items:center;gap:4px;margin:0;font-size:12px}
 #sj-journal .sj-daily+div{overflow-wrap:anywhere;max-height:16em;overflow:auto;font-variant-numeric:tabular-nums}
 #sj-journal .sj-book-card small.sj-badge{align-self:start;max-width:100%;overflow-wrap:anywhere;white-space:normal}
+
+:is(#sj-journal,#chat) .is-sj-jump-target{scroll-margin-top:16px;outline:2px solid var(--SmartThemeQuoteColor);outline-offset:-4px}
+#sj-journal .sj-status-note{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;padding:4px 0;color:var(--SmartThemeBodyColor)}

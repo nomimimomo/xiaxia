@@ -406,6 +406,10 @@ export function renderTelemetry(preview) {
   const line = ["稳定","召回","前传"].map((name,i) => name + " ~" + parts[i] + " tk");
   line.push(t.prefixHit === null ? "待采样" : t.prefixHit ? "前缀命中 连续 " + t.prefixStreak + " 次" : "前缀已刷新");
   if (t.watermarkFloor >= 0) line.push("冻结 #" + t.watermarkFloor);
+  const cw = preview?.cacheWatermark;
+  if ((cw?.level === "warn" || cw?.level === "critical") && Number.isFinite(cw.usageRatio)) {
+    line.push("水位 " + Math.round(cw.usageRatio * 100) + "%" + (cw.level === "critical" ? "（建议封卷）" : ""));
+  }
   const bar = E("div", null, "sj-budget-bar");
   bar.setAttribute?.("role", "img");
   bar.setAttribute?.("aria-label", "预算 " + t.budgetTokens + " tk · " + line.join(" · "));
@@ -531,6 +535,24 @@ export function renderDiagnosticsView(ui, p) {
       clearTimeout(timer);
       acceptance.disabled = false;
     }
+  });
+  ui.button(bar, "申请持久存储", async () => {
+    const loaded = await getLazy(ui).load("./storage-health.js");
+    if (!loaded.ok || loaded.stale) return;
+    const req = await loaded.mod.requestPersistentStorage();
+    const snap = await loaded.mod.probeStorageHealth({
+      getPrequelBackupCounts: () => {
+        const refs = ui.j.db?.prequelRefs ?? ui.j.db?.prequels ?? [];
+        const items = Array.isArray(refs) ? refs : Object.values(refs ?? {});
+        const total = items.length;
+        const backedUp = items.filter((x) => x?.backupEntryUid != null || x?.worldbookUid != null || x?.backedUp === true).length;
+        return { total, backedUp };
+      },
+    });
+    const summary = loaded.mod.summarizeStorageHealth(snap);
+    selfCheckOut.textContent = JSON.stringify({ request: req, storage: summary }, null, 2);
+    selfCheckOut.hidden = false;
+    copyCheckBtn.hidden = false;
   });
   ui.button(bar, "导出脱敏诊断", async () => {
     const ctx = ui.j.context?.() ?? {};

@@ -3,7 +3,7 @@ export { resolveInterceptorPolicy, filterRecordsForInterceptorChat } from "./aut
 import { hasActiveChat } from "./host-bridge.js";
 import { KEY } from "./model.js";
 
-import { RECALL_KEY } from "./cache-split.js";
+import { RECALL_KEY, previewWatermark } from "./cache-split.js";
 
 export function enqueuePromptWrite(j, fn) {
   const prev = j._promptWriteChain ?? Promise.resolve();
@@ -58,7 +58,7 @@ export async function writePrompts(j, c, plan, placement, enabled, split, curren
 
 export async function handoff(j, chat, contextSize, type, options = {}) {
   const c = j.context(), s = j.db?.settings;
-  const policy = resolveInterceptorPolicy(options?.dryRun ? "dry_run" : type, chat, c.chat);
+  const policy = resolveInterceptorPolicy(options?.dryRun || options?.dry_run === true || type?.dry_run === true ? "dry_run" : type, chat, c.chat);
   if (policy.dryRun) {
     if (type === "quiet" || type === "impersonate" || !s?.inject || !hasActiveChat(c))
       return { text: "", tokens: 0, chosen: [], registered: false, scope: planScope(j) };
@@ -121,6 +121,7 @@ export async function handoff(j, chat, contextSize, type, options = {}) {
       j.preview = {
         ...plan,
         elapsedMs,
+        cacheWatermark: previewWatermark(c, plan, contextSize, s),
         label: !plan.registered ? "未登记扩展槽，实发未核实" : "已登记记忆注入通道（仍不等同网络发送成功）",
         replacedSources: [], contextSize, mode: s.injectMode,
       };

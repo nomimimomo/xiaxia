@@ -1,3 +1,4 @@
+import { groupSpeaker } from "./cache-guard.js";
 import { auditSummaryQuality } from "./summary-quality.js";
 import { DEFAULT_BRANCH_ID, activeBranchId, buildRpTurns, stripThinkAndReasoning } from "./model-core.js";
 import { getOrBuildDerived, invalidateDerivedCache, estimateFastTokenBounds, lruValue } from "./derived-cache.js";
@@ -188,17 +189,29 @@ function floorVisibility(index, db, speaker, opts) {
   const visible = lruValue(index.scopes, scope, () => new WeakMap());
   return r => {
     const ep = r.epistemic;
+    if (group && !ep && r.knownBy === undefined && !r.restricted && !r.scopeKind) return true;
     const sig = JSON.stringify([r.valid, r.displayOnly, r.restricted, r.scopeKind,
       r.knownBy === undefined, r.knownBy, r.participants, !!ep, ep?.restricted,
       ep && Object.hasOwn(ep, "knownBy"), ep?.knownBy === undefined, ep?.knownBy, ep?.participants]);
     const cached = visible.get(r);
     if (cached?.sig === sig) return cached.ok;
     const ok = group
-      ? (!ep && r.knownBy === undefined && !r.restricted && !r.scopeKind) || visibleFloor(r, speaker)
+      ? visibleFloor(r, speaker)
       : canSpeakerKnow(r, speaker, opts);
     visible.set(r, { sig, ok });
     return ok;
   };
+}
+
+// The plain replay cache contains exactly one source and one revision per
+// segment. Keep nested arrays private, including for non-scalar legacy data.
+function copyFloorSegment(row) {
+  const object = x => x !== null && typeof x === "object";
+  if (object(row.id) || object(row.date) || object(row.index) || object(row.orderKey) ||
+      object(row.structured.time) || object(row.sourceIds[0]) || object(row.revisions[0][1]))
+    return structuredClone(row);
+  return { ...row, structured: { ...row.structured }, sourceIds: row.sourceIds.slice(),
+    ranges: [row.ranges[0].slice()], revisions: [row.revisions[0].slice()] };
 }
 
 // Select representations as one coverage chain. Coverage is committed only after a
@@ -206,9 +219,13 @@ function floorVisibility(index, db, speaker, opts) {
 // Inject the journal mutation hooks once, keeping the dependency graph one-way.
 export function createSelection({ reconcileSources, reconcile, pending }) {
   function selectionIndex(db, src) {
-    const read = () => getOrBuildDerived(db, src, () => reconcileSources(db, src), "selection");
+    let fresh = false;
+    const read = () => getOrBuildDerived(db, src, () => {
+      fresh = true;
+      return reconcileSources(db, src);
+    }, "selection");
     const index = read();
-    if (index.current()) return index;
+    if (fresh || index.current()) return index;
     invalidateDerivedCache(db);
     return read();
   }
@@ -267,8 +284,9 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
     }
 
     const {sortTimeline} = await import("./reading.js");
-    const activeSpeaker = db.activeSpeaker ?? null;
     const epOpts = { failClosedOnMissingSpeaker: Boolean(db.failClosedOnMissingSpeaker || db.isGroupChat || db.isGroup || (db.groupId != null && db.groupId !== "")) };
+    const activeSpeaker = epOpts.failClosedOnMissingSpeaker
+      ? groupSpeaker(db, null, db.activeSpeaker) : db.activeSpeaker ?? null;
     const checkSpeaker = Boolean(activeSpeaker || epOpts.failClosedOnMissingSpeaker);
     const excludedSet = new Set(db.settings.excludedSourceIds ?? []);
 
@@ -294,11 +312,11 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
         })) {
       const measured = await count(saved.text);
       if (measured === saved.tokens && measured <= budgetLimit) {
-        const rows = structuredClone(saved.segments);
+        const rows = saved.segments.map(copyFloorSegment);
         return {
           text: saved.text, tokens: measured, segments: rows, chosen: rows.map(x => x.id),
-          sourceIds: [...new Set(rows.flatMap(x => x.sourceIds))],
-          omitted: saved.omitted.map(x => ({ ...x })), emptyReason: "",
+          sourceIds: [...new Set(rows.map(x => x.sourceIds[0]))],
+          omitted: saved.omitted.map(x => ({ id: x.id, reason: x.reason })), emptyReason: "",
           label: "预计层级承接；以生成时请求副本的覆盖核验为准",
           position: db.settings.position, depth: db.settings.depth, role: db.settings.role,
         };
@@ -306,12 +324,18 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
       index.counters.delete(count);
       index.fills.delete(count);
     }
-    const rs = db.records.filter(r => r.valid && !r.retired);
-    const eligibleIds = new Set();
+    const rs = [], rsById = db.events.length ? new Map() : null;
+    // Store the single-source lookup alongside membership. Multi-source rows
+    // and duplicate ids always use the full coverage path below.
+    const eligibleIds = new Map();
     const records = new Map();
     const epistemicBlocked = [];
     for (const r of db.records) {
       records.set(r.id, r);
+      if (r.valid && !r.retired) {
+        rs.push(r);
+        rsById?.set(r.id, r);
+      }
       // Unmarked legacy floors retain their original public delivery contract.
       const speakerOk = allowed(r);
       if (checkSpeaker && r.valid && !speakerOk) {
@@ -324,18 +348,18 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
         r.sourceIds.every(id => indices.has(id) && !recent.has(id) &&
           (available === null || available.has(id)) && !excludedSet.has(id))
       ) {
-        eligibleIds.add(r.id);
+        eligibleIds.set(r.id, r.sourceIds.length === 1 ? indices.get(r.sourceIds[0])?.index : null);
       }
     }
-    const rsById = db.events.length ? new Map(rs.map(r => [r.id, r])) : null;
-    const eligible = orderedFloors(index, rs).filter(r =>
-      eligibleIds.has(r.id) ||
-      (r.imported && !r.displayOnly && (!checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts))),
-    );
-    const now =
-      rs
-        .filter((r) => !r.imported && r.date.value)
-        .sort((a, b) => b.index - a.index)[0]?.date.value ?? "";
+    // Reuse the descending stable order for the date anchor and candidate priority.
+    const eligible = [];
+    let now = "";
+    for (const r of orderedFloors(index, rs)) {
+      if (!now && !r.imported && r.date.value) now = r.date.value;
+      if (eligibleIds.has(r.id) ||
+          (r.imported && !r.displayOnly && (!checkSpeaker || canSpeakerKnow(r, activeSpeaker, epOpts))))
+        eligible.push(r);
+    }
     const monthNumber = (v) =>
       Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7) || 1);
     // Legacy standalone month projections have no replacement authority.
@@ -381,13 +405,9 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
     );
     const archivesSet = new Set(archives);
     const eventsSet = new Set(events);
-    const candidates = [
-      ...archives,
-      ...(db.settings.injectFloors === false
-        ? []
-        : eligible),
-      ...events,
-    ];
+    const floors = db.settings.injectFloors === false ? [] : eligible;
+    const candidates = !archives.length && !events.length && !db.settings.anniversaryInject
+      ? floors : [...archives, ...floors, ...events];
 
     const covered = new Set(), omitted = [...epistemicBlocked];
     let segments = [], text = "", tokens = 0;
@@ -488,7 +508,7 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
       // In a descending single-floor run the next undated floor is
       // prepended. Probe the exact chronological block before allocating
       // ranges, revision arrays and segments for thousands of rejected rows.
-      const floor = simple && probing && !date ? indices.get(r.sourceIds[0])?.index : null;
+      const floor = simple && probing && !date ? eligibleIds.get(r.id) : null;
       if (Number.isInteger(floor) && floor < segments[0]?.index && !segments[0].date) {
         const body = floorBody(r, date);
         if (!body) continue;
@@ -515,9 +535,9 @@ export function createSelection({ reconcileSources, reconcile, pending }) {
         omitted.push({id:r.id,reason:"已由上级归档覆盖"});
         continue;
       }
-      const refs = ids.map(id => records.get(id)).filter(Boolean);
-      const sourceIds = supplemental ? [] : [...new Set(refs.flatMap(x => x.sourceIds))];
-      const floors = sourceIds.map(id => indices.get(id)?.index).sort((a,b)=>a-b);
+      const refs = simple ? [r] : ids.map(id => records.get(id)).filter(Boolean);
+      const sourceIds = simple ? [r.sourceIds[0]] : supplemental ? [] : [...new Set(refs.flatMap(x => x.sourceIds))];
+      const floors = simple ? [eligibleIds.get(r.id)] : sourceIds.map(id => indices.get(id)?.index).sort((a,b)=>a-b);
       const ranges = [];
       for (const floor of floors) {
         if (ranges.at(-1)?.[1]+1 === floor) ranges.at(-1)[1] = floor;

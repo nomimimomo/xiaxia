@@ -1,9 +1,10 @@
+import { outletPosition } from "./cache-guard.js";
 const protocols = ["http/1.0", "http/1.1", "h2", "h3"];
 const counts = ["mesCount", "withDetailsTag", "withStyleTag", "withIframe", "withCustomStatusClass"];
 const methods = ["saveMetadata", "saveChatConditional", "setExtensionPrompt", "saveWorldInfo",
   "loadWorldInfo", "generateRaw", "generateQuietPrompt"];
 const apiKeys = ["getContext", "event_types", "ConnectionManagerRequestService", ...methods,
-  "macros2", "toolManager", "toolCallingEnabled", "mediaArrayPresent"];
+  "macros2", "toolManager", "toolCallingEnabled", "mediaArrayPresent", "namedOutletsSupported"];
 const flags = ["isSecureContext", "navigatorLocks", "cryptoSubtle", "broadcastChannel", "visualViewport"];
 const integer = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
 const safe = fn => { try { return fn(); } catch { return undefined; } };
@@ -152,6 +153,7 @@ export async function runHostContractProbe({
     toolManager: safe(() => typeof ctx.registerFunctionTool === "function"),
     toolCallingEnabled: safe(() => Boolean(ctx.isToolCallingSupported?.())),
     mediaArrayPresent: hasMediaArray(ctx),
+    namedOutletsSupported: safe(() => outletPosition(ctx) !== null),
   };
   for (const key of methods) hostApi[key] = safe(() => typeof ctx[key] === "function");
   const runtime = {

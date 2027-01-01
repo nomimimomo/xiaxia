@@ -55,7 +55,17 @@ export async function readPrequelHealthStatus(db, store) {
   return statuses;
 }
 
-export function runJournalHealthCheck(db, srcLen, prequelStatusMap, src = []) {
+export function runJournalHealthCheck(db, srcLen, prequelStatusMap, src = [], opts = {}) {
+  // Keep the length/status-map form used by Journal and repair rechecks.
+  if (Array.isArray(srcLen)) {
+    src = srcLen;
+    srcLen = src.length;
+    opts = prequelStatusMap ?? {};
+    prequelStatusMap = opts.prequelStatusMap;
+  } else if (prequelStatusMap?.storageHealth && arguments.length === 3) {
+    opts = prequelStatusMap;
+    prequelStatusMap = opts.prequelStatusMap;
+  }
   const issues = [];
   const add = (code,collection,index) => issues.push({
     code,collection,index,revision:db.revision ?? 0,autoFixable:code !== "MISSING_PREQUEL_REF",
@@ -133,6 +143,14 @@ export function runJournalHealthCheck(db, srcLen, prequelStatusMap, src = []) {
         predicate: conflict.predicate, count: conflict.count,
       });
     }
+  }
+  const health = opts?.storageHealth;
+  if (health?.needsBackupWarning === true) {
+    const { total, backedUp } = health.prequelBackup ?? {};
+    const count = Number.isSafeInteger(total) && Number.isSafeInteger(backedUp) &&
+      backedUp >= 0 && total > backedUp ? total - backedUp : 1;
+    issues.push({ code: "STORAGE_EVICTION_RISK", severity: "warn", autoFixable: false,
+      count, message: "本地存储可能被清理，请及时备份前传。" });
   }
   return issues;
 }

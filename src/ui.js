@@ -23,6 +23,7 @@ const loadLazyModule = (spec) => {
     case "./host-tools.js": return import("./host-tools.js");
     case "./runtime-self-check.js": return import("./runtime-self-check.js");
     case "./journal-markdown.js": return import("./journal-markdown.js");
+    case "./storage-health.js": return import("./storage-health.js");
     case "./stats-engine.js": return import("./stats-engine.js");
     case "./ui-stats-view.js": return import("./ui-stats-view.js");
     case "./ui-characters-view.js": return import("./ui-characters-view.js");

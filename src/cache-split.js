@@ -1,3 +1,4 @@
+import { evaluateContextWatermark, probeNamedOutlets } from "./cache-guard.js";
 import { activeBranchId } from "./model-core.js";
 import { floorScope } from "./epistemic-partition.js";
 import { resolveGroupPresenceAndSpeaker } from "./group-presence.js";
@@ -114,4 +115,20 @@ export function splitCandidates(db, src, options) {
     baseline: { ...db, records: stable, archives, events: [], anniversaries: [], errata: {},
       settings: { ...db.settings, window: 0 } },
     dynamic: { ...recallDb, records: dynamic } };
+}
+
+// Named outlets are diagnostic only. Never send a WI enum to setExtensionPrompt.
+export function previewWatermark(c, plan, contextSize, settings) {
+  try {
+    const estimated = c.estimatedTokens ?? plan.tokens;
+    const mark = evaluateContextWatermark(estimated, plan.capacity?.contextLimit ?? contextSize,
+      c.reservedReplyTokens);
+    if (settings.cacheSplitMode === true && settings.namedOutlets === true) {
+      const probe = probeNamedOutlets(c, settings.outletName);
+      mark.outletReady = probe.supported && probe.nameValid && !probe.misplacements.length;
+    }
+    return Object.freeze({ ...mark, memoryOnly: c.estimatedTokens == null });
+  } catch {
+    return Object.freeze({ ...evaluateContextWatermark(plan.tokens, contextSize), memoryOnly: true });
+  }
 }

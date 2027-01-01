@@ -2,12 +2,14 @@ import { E } from "./ui-dom.js";
 import { bindShelfListing, createLibraryReader, fetchBookRows, shelfConcurrency } from "./library.js";
 import { chatIdentity } from "./host-bridge.js";
 import { bookmarkSnapshot, makeBookmarkScopeKey, resolveBookmarkFloor, saveReadingBookmark } from "./shelf-bookmarks.js";
+import { resumeRatio } from "./reading-anchor.js";
+import { resolveNearestVisible } from "./jump-router.js";
 
 const shelves = new WeakMap();
 
 export function cancelShelf(ui) {
   shelves.get(ui)?.controller?.abort();
-  shelves.get(ui)?.reading?.abort();
+  delete ui.pendingReadingJump;
 }
 
 function startShelf(ui, parent) {
@@ -65,57 +67,21 @@ async function enterBook(ui, book, key, bookmark) {
   const ctx = journal.context();
   if (makeBookmarkScopeKey(ctx) !== key) return;
   const chat = ctx.chat;
-  let floor = resolveBookmarkFloor(chat, bookmark);
-  while (floor >= 0 && chat[floor]?.is_system && chat[floor].extra?.storyJournalHidden !== true) floor--;
-  if (floor < 0) return;
-  const remember = savedFloor => {
-    const message = journal.context().chat?.[savedFloor];
-    if (!message || (message.is_system && message.extra?.storyJournalHidden !== true)) return;
-    saveReadingBookmark(key, { savedFloor, sourceId: message.extra?.storyJournalId });
+  if (!bookmark) return;
+  const target = resolveBookmarkFloor(chat, bookmark);
+  const hit = resolveNearestVisible(chat, target);
+  const sourceId = chat?.[target]?.extra?.storyJournalId ?? chat?.[target]?.sourceId;
+  // JournalUI.run will render again when the view changes. Resolve only after
+  // the selected book has opened, never while listing or searching the shelf.
+  ui.pendingReadingJump = {
+    journal, key, epoch: journal.epoch, savedFloor: target, sourceId: bookmark.sourceId,
+    scrollRatio: resumeRatio(key, bookmark),
+    missing: bookmark.sourceId ? sourceId !== bookmark.sourceId : target !== bookmark.savedFloor,
   };
-  remember(floor);
-  if (!ui.root?.querySelector || typeof requestAnimationFrame !== "function") return;
-  const state = shelves.get(ui);
-  state.reading?.abort();
-  const controller = state.reading = new AbortController();
-  const { signal } = controller;
-  const valid = () => !signal.aborted && generation === ui.panelGeneration &&
-    ui.view === "memories" && ui.j === journal && makeBookmarkScopeKey(journal.context()) === key;
-  // JournalUI.run renders again after openBook. Wait for its final reading window.
-  requestAnimationFrame(() => {
-    if (!valid()) return;
-    const records = new Map((journal.db?.records ?? []).map(r => [String(r.id), r]));
-    const cards = () => ui.root.querySelectorAll("main .sj-reading-window [data-sj-record-id]");
-    const record = card => records.get(card.dataset.sjRecordId);
-    if (bookmark) {
-      const target = Array.from(cards()).find(card => {
-        const r = record(card);
-        return r?.index === floor || (r?.floorRange?.[0] <= floor && r.floorRange[1] >= floor);
-      });
-      target?.scrollIntoView({ block: "center" });
-    }
-    let timer;
-    signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
-    ui.root.addEventListener("close", () => controller.abort(), { once: true, signal });
-    ui.root.addEventListener("scroll", event => {
-      if (!valid() || !event.target.matches?.("main,.sj-scroll")) return;
-      clearTimeout(timer);
-      const panel = event.target;
-      timer = setTimeout(() => {
-        if (!valid() || !panel.isConnected) return;
-        const bounds = panel.getBoundingClientRect();
-        for (const card of cards()) {
-          const r = record(card);
-          if (!Number.isInteger(r?.index)) continue;
-          const rect = card.getBoundingClientRect();
-          if (rect.bottom > bounds.top && rect.top < bounds.bottom) {
-            remember(r.index);
-            break;
-          }
-        }
-      }, 160);
-    }, { capture: true, signal });
-  });
+  if (hit.status === "visible") {
+    const msg = chat[hit.floor];
+    saveReadingBookmark(key, { savedFloor: hit.floor, sourceId: msg.extra?.storyJournalId ?? msg.sourceId });
+  }
 }
 
 export function renderShelf(ui, parent) {

@@ -1,8 +1,11 @@
+import { createAnchorTracker, rememberRatio } from "./reading-anchor.js";
+import { makeBookmarkScopeKey, saveReadingBookmark } from "./shelf-bookmarks.js";
+import { externalHidden, resolveNearestVisible, routeJump } from "./jump-router.js";
 import { memoryRows, sortTimeline } from "./reading.js";
 import { captureAnchor, restoreAnchor } from "./reading-nav.js";
 import { filterSummariesForView } from "./pov-promises.js";
 import { filterAuthorizedEntries, extractQuickFilterFacets, applyMemoryQuickFilter } from "./memory-filter.js";
-import { ReadingNavHost, SLIDING_THRESHOLD, buildReadingNavIndex, resolveReaderPresentation } from "./reading-nav-host.js";
+import { ReadingNavHost, SLICE_SIZE, MAX_SLICES, SLIDING_THRESHOLD, buildReadingNavIndex, resolveReaderPresentation } from "./reading-nav-host.js";
 import { E, disclosure } from "./ui-dom.js";
 import {
   bindNarrativeToggle,
@@ -30,6 +33,147 @@ const PAGE_SIZE = 60;
 
 // UI.render disconnects view resources before replacing main. Capture the
 // visible card there so scrolling never writes to the journal or host.
+const plans = new WeakMap();
+const wired = new WeakSet();
+
+function installAnnotationJump(ui) {
+  const journal = ui.liveJournal;
+  if (!journal || wired.has(ui) || !ui.onJump) return;
+  const ownsCallback = journal.onAnnotationJump === ui.onJump;
+  wired.add(ui);
+  // Keep the paired references used by JournalUI.destroy for ownership checks.
+  ui.onJump = ({ recordId, floor }) => {
+    if (ui.destroyed) return;
+    ui.j = journal;
+    ui.activeBook = null;
+    ui.view = "memories";
+    ui.showPanel();
+    ui.pendingReadingJump = {
+      journal, epoch: journal.epoch, key: makeBookmarkScopeKey(journal.context()),
+      recordId, savedFloor: floor,
+    };
+    ui.render();
+  };
+  // The lazy entry point can own this callback. Never displace its scheduler.
+  if (ownsCallback) journal.onAnnotationJump = ui.onJump;
+}
+
+function note(parent, text) {
+  let el = parent.querySelector?.(".sj-status-note");
+  if (!el) {
+    el = E("small", undefined, "sj-status-note");
+    el.setAttribute("role", "status");
+    parent.prepend(el);
+  }
+  el.textContent = text;
+}
+
+// Narrative order can differ from floor order. Search a separate sorted
+// projection of the currently filtered rows, then return to narrative order.
+function planReading(ui, rows, parent) {
+  plans.delete(ui);
+  const request = ui.pendingReadingJump;
+  delete ui.pendingReadingJump;
+  if (!request || request.journal !== ui.j || request.epoch !== ui.j.epoch) return;
+  const ctx = ui.j.context();
+  if (request.key !== makeBookmarkScopeKey(ctx)) return;
+  const chat = ctx.chat ?? [];
+  const record = request.recordId && ui.j.db.records.find(r => r.id === request.recordId);
+  const target = record?.index ?? request.savedFloor;
+  const choices = [];
+  for (const row of rows) {
+    const range = row.value.floorRange;
+    const floor = range && range[0] <= target && target <= range[1] ? target : row.index;
+    if (!Number.isSafeInteger(floor) || floor < 0 || !chat[floor]) continue;
+    choices.push({ floor, row, msg: chat[floor] });
+  }
+  choices.sort((a, b) => a.floor - b.floor);
+  const hit = resolveNearestVisible(choices, target);
+  const hidden = externalHidden(chat[target]);
+  const reason = hidden ? "目标楼层被外部隐藏" : "目标记忆缺失或已筛除";
+  if (hit.status === "empty") return note(parent, reason + "，暂无可定位记忆");
+  const fallback = hidden || request.missing || hit.reason !== "visible";
+  const message = fallback ? reason + "，已定位到第 " + hit.floor + " 楼" : "";
+  const exact = request.recordId && choices.find(c => c.floor === hit.floor && c.row.value.id === request.recordId);
+  plans.set(ui, { request, hit, message, row: (exact || choices[hit.index]).row });
+}
+
+function bindReader(ui, root, rows, scope) {
+  if (!root || !ui.observers || (scope !== "memories" && !scope.startsWith("day:"))) return;
+  const journal = ui.j;
+  const ctx = journal.context?.() ?? {};
+  const key = makeBookmarkScopeKey(ctx);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const epoch = () => !signal.aborted && ui.j === journal &&
+    key === makeBookmarkScopeKey(journal.context?.()) ? journal.epoch ?? 0 : null;
+  const initial = epoch();
+  // An initial intersection after mounting or resizing is not reading progress.
+  let scrolled = false;
+  const moved = () => { scrolled = true; };
+  root.addEventListener?.("scroll", moved);
+  signal.addEventListener("abort", () => root.removeEventListener?.("scroll", moved), { once: true });
+  const tracker = createAnchorTracker({
+    getContainer: () => root, getSession: epoch,
+    onCommit({ savedFloor, sourceId, scrollRatio }) {
+      if (!scrolled || !key || initial !== epoch() || !Number.isSafeInteger(savedFloor) || savedFloor < 0) return;
+      scrolled = false;
+      const msg = journal.context().chat?.[savedFloor];
+      if (!msg || externalHidden(msg)) return;
+      const actual = msg.extra?.storyJournalId ?? msg.sourceId ?? journal.src?.[savedFloor]?.id;
+      if (sourceId && actual && sourceId !== actual) return;
+      const mark = { savedFloor, sourceId: actual ?? null, scrollRatio };
+      saveReadingBookmark(key, mark);
+      rememberRatio(key, mark);
+    },
+  });
+  const busCtx = ui.liveJournal?.context?.() ?? ctx;
+  const bus = busCtx.eventSource, changed = busCtx.eventTypes?.CHAT_CHANGED;
+  const off = bus?.off ?? bus?.removeListener;
+  const cancel = () => controller.abort();
+  if (changed && bus?.on && off) {
+    bus.on(changed, cancel);
+    signal.addEventListener("abort", () => off.call(bus, changed, cancel), { once: true });
+  }
+  signal.addEventListener("abort", tracker.detach, { once: true });
+  ui.observers.push({ disconnect() { tracker.detach(); cancel(); } });
+
+  const plan = scope === "memories" && plans.get(ui);
+  const jump = (prepareWindow, cards) => {
+    if (!plan) return;
+    const rowIndex = rows.indexOf(plan.row);
+    tracker.setSuspended(true);
+    routeJump(plan.request, {
+      owner: ui, getEpoch: epoch, pageSize: PAGE_SIZE,
+      resolveTarget: () => ({ ...plan.hit, rowIndex, monthKey: plan.monthKey }),
+      prepareWindow, container: root,
+      findTarget: () => cards().find(el => el.dataset.entryId === plan.row.kind + ":" + plan.row.value.id),
+    }, signal).then(() => tracker.setSuspended(false));
+  };
+  function decorate(card, row) {
+    if (!card?.dataset || row.value.imported) return;
+    if (Number.isSafeInteger(row.index) && row.index >= 0) card.dataset.sjFloor = row.index;
+    if (row.value.sourceId) card.dataset.sourceId = row.value.sourceId;
+    if (plan?.row === row && plan.message) note(card, plan.message);
+    if (row.kind !== "record") return;
+    const meta = card.querySelector?.(".sj-entry-meta");
+    if (!meta || !meta.onclick) return;
+    meta.onclick = async () => {
+      if (signal.aborted || initial !== epoch()) return;
+      if (ui.isReadonly()) return note(card, "只读存档，请先切换到该聊天");
+      const result = await routeJump({ floor: row.value.floorRange?.[0] ?? row.index }, {
+        owner: ui, getEpoch: epoch, floorsMeta: journal.context().chat,
+      }, signal);
+      if (signal.aborted || result.status === "aborted") return;
+      const why = result.reason === "external_hidden" ? "外部隐藏" : "楼层缺失";
+      if (result.status !== "ok") note(card, result.status === "empty" ? why + "，暂无可见楼层" : "目标楼层未加载");
+      else if (result.reason !== "visible") note(card, why + "，已定位到第 " + result.floor + " 楼");
+      else card.querySelector(".sj-status-note")?.remove();
+    };
+  }
+  return { tracker, decorate, jump, signal, plan };
+}
+
 const positions = new WeakMap();
 export function renderReadingWindow(ui, parent, rows, scope, draw) {
   if (!rows.length) return;
@@ -41,6 +185,7 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
   const at = last ? rows.findIndex(row => id(row) === last.id) : -1;
   let start = at < 0 ? Math.max(0, rows.length - PAGE_SIZE) : Math.max(0, at - last.slot);
   let limit = at < 0 ? PAGE_SIZE : last.limit;
+  const main = ui.root?.querySelector?.("main");
   if (
     rows.length > SLIDING_THRESHOLD &&
     typeof globalThis.IntersectionObserver === "function" &&
@@ -66,12 +211,16 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
     stage.append(baseLayer, floorLayer);
     shell.append(stage);
     parent.append(shell);
+    const reader = bindReader(ui, scroll, rows, scope);
     const navHost = new ReadingNavHost(shell, {
+      // Share the scroll surface without creating a second sentinel IO.
+      IntersectionObserverImpl: null,
       renderCard: (row) => {
         const holder = E("div");
         draw(holder, row);
         const card = holder.children[0] ?? holder;
         if (card?.dataset) {
+          reader?.decorate(card, row);
           card.dataset.cardId = id(row);
           card.dataset.entryId = id(row);
         }
@@ -79,15 +228,39 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
       },
     });
     navHost.mountMonthItems(rows);
-    if (ui.observers) {
-      ui.observers.push({ disconnect: () => navHost.destroy() });
-    }
+    const cards = () => Array.from(winEl.children);
+    const track = () => { if (!reader?.signal.aborted) reader?.tracker.attach(cards()); };
+    if (!reader?.plan) track();
+    reader?.jump(({ index }) => {
+      reader.tracker.detach();
+      const max = Math.ceil(rows.length / SLICE_SIZE) - MAX_SLICES;
+      navHost.state.startSlice = Math.max(0, Math.min(max, Math.floor(index / SLICE_SIZE) - 1));
+      navHost.renderCurrentWindow(true);
+      track();
+    }, cards);
+    const shift = () => {
+      if (navHost.isShifting || reader?.signal.aborted) return;
+      const dir = scroll.scrollTop < 140 ? "prev" :
+        scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 140 ? "next" : null;
+      if (!dir || (dir === "prev" ? !navHost.state.startSlice :
+        (navHost.state.startSlice + MAX_SLICES) * SLICE_SIZE >= rows.length)) return;
+      reader?.tracker.detach();
+      navHost.shiftWindow(dir);
+      track();
+    };
+    scroll.addEventListener?.("scroll", shift);
+    ui.observers?.push({ disconnect() {
+      scroll.removeEventListener?.("scroll", shift);
+      navHost.destroy();
+    }});
     return;
   }
   const page = E("div", undefined, "sj-reading-window");
   parent.append(page);
+  const reader = bindReader(ui, main, rows, scope);
   let cards = [];
   const render = () => {
+    reader?.tracker.detach();
     page.replaceChildren?.();
     if (start) ui.button(page, "上一页", () => {
       limit = Math.min(start, PAGE_SIZE);
@@ -99,6 +272,7 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
       draw(page, row);
       const card = page.children[page.children.length - 1];
       if (card?.dataset) card.dataset.entryId = id(row);
+      reader?.decorate(card, row);
       return card;
     });
     if (start + limit < rows.length) ui.button(page, "下一页", () => {
@@ -107,10 +281,15 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
       render();
       page.scrollIntoView?.({block:"start"});
     });
+    if (!reader?.signal.aborted) reader?.tracker.attach(cards);
   };
-  render();
+  if (reader?.plan) reader.jump(({ pageIndex }) => {
+    start = pageIndex * PAGE_SIZE;
+    limit = PAGE_SIZE;
+    render();
+  }, () => cards);
+  else render();
   if (scope !== "memories" && !scope.startsWith("day:")) return;
-  const main = ui.root?.querySelector?.("main");
   if (!main || !ui.observers) return;
   ui.observers.push({disconnect() {
     if (!main.clientHeight || !main.getBoundingClientRect || !cards.length) return;
@@ -138,7 +317,7 @@ export function renderReadingWindow(ui, parent, rows, scope, draw) {
     saved.set(key, { id: id(rows[start + slot]), slot, limit, anchor });
   }});
   queueMicrotask(() => {
-    if (!page.isConnected || !main.clientHeight || !main.getBoundingClientRect || !cards.length) return;
+    if (reader?.plan || reader?.signal.aborted || !page.isConnected || !main.clientHeight || !main.getBoundingClientRect || !cards.length) return;
     if (at >= 0 && last?.anchor) {
       restoreAnchor(main, last.anchor, {
         findCard: () => cards[at - start],
@@ -362,6 +541,8 @@ export function renderMemories(ui, parent) {
     }
   }
 
+  installAnnotationJump(ui);
+  planReading(ui, visibleRows, parent);
   if (visibleRows.length) {
     let rowsToRender = visibleRows;
     const isAllTab = !ui.memFilterState || ui.memFilterState.tab === "all";
@@ -383,6 +564,12 @@ export function renderMemories(ui, parent) {
           navState.bookId = db.bookId;
           navState.mode = "auto";
           navState.key = null;
+        }
+        const plan = plans.get(ui);
+        if (plan) {
+          plan.monthKey = navIndex.months.find(m => m.items.includes(plan.row))?.key;
+          navState.mode = plan.monthKey ? "month" : "all";
+          navState.key = plan.monthKey;
         }
         const activeMonthKey =
           navState.mode === "month" && navState.key
@@ -423,6 +610,7 @@ export function renderMemories(ui, parent) {
       }
     }
     renderMemoryRows(ui, parent, rowsToRender);
+    plans.delete(ui);
   } else if (activeRows.length) {
     parent.append(E("p", "暂无匹配记录", "sj-empty"));
   } else {
